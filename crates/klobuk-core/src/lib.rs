@@ -40,7 +40,9 @@ pub use plan::{
     PlanParseError,
 };
 pub use ports::{ExportOpts, ImportMode, ImportReport, IssueStore};
-pub use redact::{redact_home_paths, scan_findings, FindingKind};
+pub use redact::{
+    redact_home_paths, redact_watched_words, scan_findings, FindingKind, PrivateLists, WATCH_MARKER,
+};
 pub use run::*;
 pub use runtime::*;
 pub use vcs::*;

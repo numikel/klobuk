@@ -1,9 +1,11 @@
 //! Scrubbing of text that goes into the committable export (`.factory/issues.jsonl`).
 //!
-//! Two pure functions, no IO and no environment: [`redact_home_paths`] rewrites a path under a home
-//! directory so the account name is gone (`C:\Users\anna\src\a.rs` becomes `~\src\a.rs`), and
-//! [`scan_findings`] names the kinds of e-mail address and secret-like string a text holds. A finding
-//! never carries the matched value.
+//! Pure functions, no IO and no environment: [`redact_home_paths`] rewrites a path under a home
+//! directory so the account name is gone (`C:\Users\anna\src\a.rs` becomes `~\src\a.rs`),
+//! [`redact_watched_words`] replaces the words one owner keeps private with a neutral marker, and
+//! [`scan_findings`] names the kinds of watched word, e-mail address and secret-like string a text
+//! holds. A finding never carries the matched value. The caller reads the private file and the
+//! environment and passes the lists in.
 
 use std::borrow::Cow;
 
@@ -198,11 +200,114 @@ pub fn redact_home_paths<'a>(text: &'a str, homes: &[&str]) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
+// ---- watched words ----
+
+/// What replaces a watched word in the export: the same for every word, so neither which word was
+/// hit nor how long it was can be read back.
+pub const WATCH_MARKER: &str = "[redacted]";
+
+/// A letter, a digit or a combining mark: what a watched word may not be glued to. `_`, `-` and `.`
+/// separate words, so `anna_k` and `anna-maria` hold the word `anna` while `annals` and `anna2` do not.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c)
+}
+
+/// The entries as lowercase characters (so a match needs no byte arithmetic on a lowercased copy of
+/// the text, whose length can differ), longest first so `anna maria` wins over `anna`.
+fn watch_patterns(words: &[&str]) -> Vec<Vec<char>> {
+    let mut pats: Vec<Vec<char>> = words
+        .iter()
+        .map(|w| {
+            w.trim()
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<Vec<char>>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    pats.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    pats.dedup();
+    pats
+}
+
+/// Byte length of the start of `text` that equals `pat` when both are lowercased, or `None`.
+fn folded_prefix_len(text: &str, pat: &[char]) -> Option<usize> {
+    let (mut k, mut end) = (0, 0);
+    for (off, c) in text.char_indices() {
+        if k == pat.len() {
+            break;
+        }
+        for lc in c.to_lowercase() {
+            if pat.get(k) != Some(&lc) {
+                return None;
+            }
+            k += 1;
+        }
+        end = off + c.len_utf8();
+    }
+    (k == pat.len()).then_some(end)
+}
+
+/// Byte length of the watched word that starts at byte `i` of `text` as a whole word, or `None`.
+/// An entry that begins (or ends) with a non-letter has no word boundary to check on that side.
+fn watched_at(text: &str, i: usize, pats: &[Vec<char>]) -> Option<usize> {
+    let before_ok = text[..i].chars().next_back().is_none_or(|c| !is_word_char(c));
+    pats.iter().find_map(|pat| {
+        let len = folded_prefix_len(&text[i..], pat)?;
+        let start_ok = before_ok || !is_word_char(pat[0]);
+        let end_ok =
+            !is_word_char(*pat.last()?) || text[i + len..].chars().next().is_none_or(|c| !is_word_char(c));
+        (start_ok && end_ok).then_some(len)
+    })
+}
+
+/// Replaces every watched word in `text` with [`WATCH_MARKER`].
+///
+/// `words` are the entries of the owner's private list (and the account name); the function reads
+/// no file and no environment. A word matches as a whole word, case-insensitively, with Unicode
+/// letters: `anna` matches `Anna,` and `ANNA`, but not `annals`, `anna2` or the domain `annalsk.example`.
+/// An entry may hold several words (`anna maria`); blank entries are ignored. Text without a watched
+/// word comes back borrowed and unchanged.
+pub fn redact_watched_words<'a>(text: &'a str, words: &[&str]) -> Cow<'a, str> {
+    let pats = watch_patterns(words);
+    if pats.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::new();
+    let (mut last, mut i) = (0, 0);
+    while let Some(c) = text[i..].chars().next() {
+        if let Some(len) = watched_at(text, i, &pats) {
+            out.push_str(&text[last..i]);
+            out.push_str(WATCH_MARKER);
+            i += len;
+            last = i;
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    if last == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
 // ---- e-mail addresses and secret-like strings ----
+
+/// What the owner keeps private, passed in by the caller. The default holds nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrivateLists<'a> {
+    /// Words that are redacted from the export and reported as [`FindingKind::WatchedWord`].
+    pub words: &'a [&'a str],
+    /// E-mail addresses (`me@corp.example`) and whole domains (`corp.example`) that do not warn.
+    pub allowed_emails: &'a [&'a str],
+}
 
 /// What a scanned text holds. The match itself is never kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FindingKind {
+    /// A word from the private watch list (or the account name).
+    WatchedWord,
     Email,
     /// A well-known key prefix (`sk-`, `ghp_`, `AKIA`, ...) followed by a long token.
     ApiKey,
@@ -216,6 +321,7 @@ impl FindingKind {
     /// Stable slug for JSON and human output.
     pub fn label(self) -> &'static str {
         match self {
+            FindingKind::WatchedWord => "watched-word",
             FindingKind::Email => "email",
             FindingKind::ApiKey => "api-key",
             FindingKind::PrivateKey => "private-key",
@@ -270,7 +376,23 @@ fn is_exempt_domain(domain: &str) -> bool {
         || d.ends_with(".example.org")
 }
 
-fn has_email(text: &str) -> bool {
+/// Whether `local@domain` is on the owner's allow list: an entry with a local part is one exact
+/// address, an entry without one (`corp.example` or `@corp.example`) is that whole domain only, not
+/// its subdomains. Case does not matter.
+fn is_allowed(local: &str, domain: &str, allowed: &[&str]) -> bool {
+    allowed.iter().map(|a| a.trim()).any(|a| match a.rfind('@') {
+        Some(p) if p > 0 => {
+            a[..p].eq_ignore_ascii_case(local)
+                && a[p + 1..].trim_end_matches('.').eq_ignore_ascii_case(domain)
+        }
+        _ => a
+            .trim_start_matches('@')
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(domain),
+    })
+}
+
+fn has_email(text: &str, allowed: &[&str]) -> bool {
     text.match_indices('@').any(|(at, _)| {
         let local = text[..at]
             .chars()
@@ -296,6 +418,7 @@ fn has_email(text: &str) -> bool {
             && tld.len() >= 2
             && tld.chars().all(|c| c.is_ascii_alphabetic())
             && !is_exempt_domain(domain)
+            && !is_allowed(&text[at - local..at], domain, allowed)
     })
 }
 
@@ -352,11 +475,14 @@ fn has_secret_assignment(text: &str) -> bool {
     })
 }
 
-/// The kinds of e-mail address and secret-like string `text` holds: each kind at most once, in a
-/// fixed order, so the same text always gives the same list. The values are not returned.
-pub fn scan_findings(text: &str) -> Vec<FindingKind> {
+/// The kinds of watched word, e-mail address and secret-like string `text` holds: each kind at most
+/// once, in a fixed order, so the same text always gives the same list. The values are not returned.
+/// Scan the text before [`redact_watched_words`] takes the words out.
+pub fn scan_findings(text: &str, lists: &PrivateLists) -> Vec<FindingKind> {
+    let watched = matches!(redact_watched_words(text, lists.words), Cow::Owned(_));
     [
-        (FindingKind::Email, has_email(text)),
+        (FindingKind::WatchedWord, watched),
+        (FindingKind::Email, has_email(text, lists.allowed_emails)),
         (FindingKind::ApiKey, has_api_key(text)),
         (FindingKind::PrivateKey, has_private_key(text)),
         (FindingKind::SecretAssignment, has_secret_assignment(text)),
@@ -517,7 +643,21 @@ mod tests {
     // ---- findings ----
 
     fn kinds(t: &str) -> Vec<&'static str> {
-        scan_findings(t).into_iter().map(FindingKind::label).collect()
+        scan_findings(t, &PrivateLists::default())
+            .into_iter()
+            .map(FindingKind::label)
+            .collect()
+    }
+
+    fn kinds_with(t: &str, words: &[&str], allowed: &[&str]) -> Vec<&'static str> {
+        let lists = PrivateLists {
+            words,
+            allowed_emails: allowed,
+        };
+        scan_findings(t, &lists)
+            .into_iter()
+            .map(FindingKind::label)
+            .collect()
     }
 
     #[test]
@@ -602,19 +742,196 @@ mod tests {
     fn each_kind_is_reported_once_in_a_fixed_order() {
         let t = "a@corp.io b@corp.io token=abcdef0123456789abcdef sk-abcdefghijklmnopqrstuvwxyz";
         assert_eq!(kinds(t), ["email", "api-key", "secret-assignment"]);
-        assert_eq!(scan_findings(t), scan_findings(t));
+        let lists = PrivateLists::default();
+        assert_eq!(scan_findings(t, &lists), scan_findings(t, &lists));
     }
 
     #[test]
     fn a_finding_never_holds_the_value() {
         // FindingKind has no payload, so there is nothing to print: pin the label set
         let all = [
+            FindingKind::WatchedWord,
             FindingKind::Email,
             FindingKind::ApiKey,
             FindingKind::PrivateKey,
             FindingKind::SecretAssignment,
         ];
         let labels: Vec<_> = all.iter().map(|k| k.label()).collect();
-        assert_eq!(labels, ["email", "api-key", "private-key", "secret-assignment"]);
+        assert_eq!(
+            labels,
+            [
+                "watched-word",
+                "email",
+                "api-key",
+                "private-key",
+                "secret-assignment"
+            ]
+        );
+    }
+
+    // ---- watched words ----
+
+    fn watch(text: &str, words: &[&str]) -> String {
+        redact_watched_words(text, words).into_owned()
+    }
+
+    #[test]
+    fn a_watched_word_is_replaced_whole_and_ignoring_case() {
+        assert_eq!(
+            watch("Anna, ANNA's and anna.", &["anna"]),
+            "[redacted], [redacted]'s and [redacted]."
+        );
+        assert_eq!(
+            watch("Hi anna", &["ANNA"]),
+            "Hi [redacted]",
+            "the entry's case does not matter either"
+        );
+        assert_eq!(watch("by anna.k@corp.io", &["anna"]), "by [redacted].k@corp.io");
+        assert_eq!(
+            watch("anna_k and anna-maria", &["anna"]),
+            "[redacted]_k and [redacted]-maria"
+        );
+    }
+
+    /// The point of the whole-word rule: a longer word, or a domain that holds the word, stays.
+    #[test]
+    fn longer_words_and_domains_that_contain_the_word_are_untouched() {
+        for t in [
+            "annals of history",
+            "see annalsk.example",
+            "write to bob@annalsk.example",
+            "banna and hanna",
+            "anna2 and 2anna",
+            "annalena",
+        ] {
+            let out = redact_watched_words(t, &["anna"]);
+            assert!(matches!(out, Cow::Borrowed(_)), "{t}");
+            assert_eq!(out, t);
+        }
+        // a whole label of a domain is still the word
+        assert_eq!(
+            watch("mail anna.example.org", &["anna"]),
+            "mail [redacted].example.org"
+        );
+    }
+
+    #[test]
+    fn unicode_letters_match_ignoring_case_and_bound_the_word() {
+        assert_eq!(
+            watch("Łukasz i ŁUKASZ, łukasz.", &["łukasz"]),
+            "[redacted] i [redacted], [redacted]."
+        );
+        assert_eq!(watch("Zoë and ZOË", &["zoë"]), "[redacted] and [redacted]");
+        for t in ["Łukaszewski", "éanna", "Annaé", "Żółć"] {
+            assert_eq!(watch(t, &["łukasz", "anna"]), t, "{t}");
+        }
+        // a combining mark glued to the word makes it another word
+        assert_eq!(watch("zoe\u{308}", &["zoe"]), "zoe\u{308}");
+        // lowercasing that grows the text (İ becomes i + a dot) does not shift the replacement
+        assert_eq!(watch("x İ y", &["i\u{307}"]), "x [redacted] y");
+    }
+
+    #[test]
+    fn every_word_gets_the_same_marker_whatever_its_length() {
+        let out = watch("anna and kowalczyk-nowak", &["anna", "kowalczyk"]);
+        assert_eq!(out, "[redacted] and [redacted]-nowak");
+        assert_eq!(WATCH_MARKER, "[redacted]");
+    }
+
+    #[test]
+    fn an_entry_of_several_words_wins_over_its_first_word() {
+        assert_eq!(
+            watch("Anna Maria Kowal", &["anna", "anna maria"]),
+            "[redacted] Kowal"
+        );
+        assert_eq!(
+            watch("Anna  Maria", &["anna maria"]),
+            "Anna  Maria",
+            "inner spacing must match"
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_not_a_word_needs_no_boundary_on_that_side() {
+        assert_eq!(watch("mail <x>@host", &["<x>"]), "mail [redacted]@host");
+        assert_eq!(watch("a.b-c and a.b-cd", &["a.b-c"]), "[redacted] and a.b-cd");
+    }
+
+    #[test]
+    fn blank_entries_and_an_empty_list_change_nothing() {
+        for words in [&[][..], &[""][..], &["  ", "\t"][..]] {
+            let out = redact_watched_words("anna was here", words);
+            assert!(matches!(out, Cow::Borrowed(_)), "{words:?}");
+            assert_eq!(out, "anna was here");
+        }
+        assert_eq!(
+            watch("anna", &["", " anna "]),
+            "[redacted]",
+            "entries are trimmed"
+        );
+    }
+
+    #[test]
+    fn redaction_is_deterministic_and_stable_when_applied_again() {
+        let words = ["anna", "kowalczyk", "anna"];
+        let once = watch("Anna Kowalczyk wrote; anna again", &words);
+        assert_eq!(once, "[redacted] [redacted] wrote; [redacted] again");
+        assert_eq!(watch(&once, &words), once);
+        assert_eq!(
+            watch("kowalczyk anna", &words),
+            watch("kowalczyk anna", &["kowalczyk", "anna"])
+        );
+    }
+
+    #[test]
+    fn a_watched_word_is_reported_once_and_never_by_value() {
+        let words = ["anna"];
+        assert_eq!(kinds_with("anna and Anna", &words, &[]), ["watched-word"]);
+        assert!(kinds_with("annals", &words, &[]).is_empty());
+        assert!(kinds_with("anna", &[], &[]).is_empty());
+        assert_eq!(
+            kinds_with("anna@corp.io token=abcdef0123456789abcdef", &words, &[]),
+            ["watched-word", "email", "secret-assignment"]
+        );
+    }
+
+    // ---- the e-mail allow list ----
+
+    #[test]
+    fn an_allowed_address_or_whole_domain_does_not_warn() {
+        let allowed = ["me@corp.example", "Team.Example"];
+        assert!(kinds_with("ping ME@corp.example now", &[], &allowed).is_empty());
+        assert!(kinds_with("a@team.example and b@TEAM.example.", &[], &allowed).is_empty());
+        assert!(kinds_with("c@x.team.example", &[], &["@x.team.example"]).is_empty());
+    }
+
+    #[test]
+    fn the_allow_list_is_not_wider_than_its_entries() {
+        let allowed = ["me@corp.example", "team.example"];
+        // another mailbox on a domain that is allowed only as one address
+        assert_eq!(kinds_with("you@corp.example", &[], &allowed), ["email"]);
+        // a subdomain of an allowed domain is another domain
+        assert_eq!(kinds_with("a@mail.team.example", &[], &allowed), ["email"]);
+        // a domain that merely ends with the allowed one
+        assert_eq!(kinds_with("a@myteam.example", &[], &allowed), ["email"]);
+        // one allowed and one not in the same text still warns
+        assert_eq!(
+            kinds_with("me@corp.example, you@corp.example", &[], &allowed),
+            ["email"]
+        );
+        // blank and bare-@ entries allow nothing
+        assert_eq!(kinds_with("a@corp.io", &[], &["", "@", " "]), ["email"]);
+    }
+
+    #[test]
+    fn the_built_in_allowances_stay_with_an_allow_list_in_force() {
+        let allowed = ["me@corp.example"];
+        for t in [
+            "12345+anna@users.noreply.github.com",
+            "t@example.com",
+            "x@sub.example.org",
+        ] {
+            assert!(kinds_with(t, &[], &allowed).is_empty(), "{t}");
+        }
     }
 }
