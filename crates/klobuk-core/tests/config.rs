@@ -85,6 +85,24 @@ fn the_template_documents_notify_and_still_parses_to_the_defaults() {
 }
 
 #[test]
+fn the_planner_budget_defaults_to_five_usd_and_an_existing_file_keeps_its_own() {
+    assert_eq!(Config::default().planner.budget_usd, 5.0);
+    let t = Config::default_toml();
+    assert!(
+        t.contains("budget_usd = 5.0          # per planning step"),
+        "the template must state the planner budget: {t}"
+    );
+    assert_eq!(Config::from_toml(t).unwrap().planner.budget_usd, 5.0);
+    // a configuration written by an earlier release carries its value on
+    let old = Config::from_toml("[planner]\nbudget_usd = 1.0\n").unwrap();
+    assert_eq!(old.planner.budget_usd, 1.0);
+    assert_eq!(
+        old.planner.max_turns, 15,
+        "the other planner keys keep their defaults"
+    );
+}
+
+#[test]
 fn clean_after_defaults_to_the_worktree_and_the_review_worktrees() {
     let want = [CleanKind::Worktree, CleanKind::ReviewWorktrees];
     assert_eq!(Config::default().merge.clean_after, want);

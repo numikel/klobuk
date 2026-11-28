@@ -291,7 +291,7 @@ fn field_kinds_are_choice_bool_number_or_text() {
 #[test]
 fn field_defaults_are_read_from_config_default() {
     let get = |key: &str| fields().iter().find(|f| f.key == key).unwrap();
-    assert_eq!(get("planner.budget_usd").default_value().as_deref(), Some("1.0"));
+    assert_eq!(get("planner.budget_usd").default_value().as_deref(), Some("5.0"));
     assert_eq!(get("worker.budget_usd").default_value().as_deref(), Some("5.0"));
     assert_eq!(
         get("scheduler.max_parallel").default_value().as_deref(),

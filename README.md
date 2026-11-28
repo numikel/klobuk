@@ -219,7 +219,10 @@ klobuk issue show mp-3
 ```
 
 The planner runs `claude -p` twice (idea → PRD, PRD → issues) with JSON schemas, using the model
-and budget from `[planner]` (default `claude-haiku-5-5`, 1 USD per step). Each issue comes with a
+and budget from `[planner]` (default `claude-haiku-5-5`, 5 USD per step). A step that reaches its
+budget or its turn limit stops the plan with a message that names the limit and the command that
+raises it (`klobuk config set planner.budget_usd 10`); steps that finished are kept under
+`.factory/plan/<slug>/`. Each issue comes with a
 title, a body, acceptance criteria, a `file_scope` (the globs the worker may edit) and
 dependencies. Review them: a tight `file_scope` is what lets two workers run in parallel without
 stepping on each other, and the scheduler refuses to run an issue with an empty scope next to
@@ -593,7 +596,7 @@ max_reading_age_minutes = 5 # an older reading counts as unknown; a window at it
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)
 model = "claude-haiku-5-5"
-budget_usd = 1.0          # per planning step
+budget_usd = 5.0          # per planning step
 max_turns = 15
 ```
 

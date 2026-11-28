@@ -6,12 +6,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use klobuk_core::config::PlannerCfg;
 use klobuk_core::*;
-use klobuk_runtime::llm::{planner_from_config, StructuredRequest};
+use klobuk_runtime::llm::{planner_from_config, Structured, StructuredRequest};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::method::{active_prompts, PromptStage};
+use super::method::{active_prompts, ActivePrompts};
 use crate::cli::{Cli, PlanCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
@@ -274,50 +275,138 @@ fn tasks_from_value(v: &Value) -> Result<ParsedPlan, AppError> {
     })
 }
 
-fn new(
-    cli: &Cli,
-    from: &Path,
-    dry_run: bool,
-    no_epic: bool,
-    slug: Option<&str>,
-) -> Result<Rendered, AppError> {
-    let idea = read_md(from)?;
-    let ctx = Ctx::load(cli)?;
-    let method = active_prompts(&ctx)?;
-    let cfg = &ctx.config.planner;
-    let llm = planner_from_config(&cfg.runner, &ctx.root)
-        .map_err(|e| AppError::new(ErrorCode::Backend, e.to_string()))?;
-    let request = |stage: &PromptStage, stdin: String| StructuredRequest {
-        schema_name: stage.schema_name.clone(),
-        instruction: stage.prompt.replace("{{language}}", &method.language),
-        stdin,
-        schema: stage.schema.clone(),
-        model: cfg.model.clone(),
-        max_turns: cfg.max_turns,
-        budget_usd: cfg.budget_usd,
-        add_dirs: vec![],
-    };
-    let backend = |e: RuntimeError| AppError::new(ErrorCode::Backend, e.to_string());
-    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
+/// The facts of a `claude -p` run that ended on a limit, read back from the `Protocol` message that
+/// `klobuk_runtime::llm::parse_result` builds (`claude run ended with <subtype> after <n> turn(s),
+/// $<cost>: <errors>`). A test feeds `parse_result` a real result object, so a reworded message fails
+/// there instead of silently turning these errors back into a bare `backend` one.
+struct StoppedRun<'a> {
+    subtype: &'a str,
+    turns: &'a str,
+    cost: &'a str,
+}
 
-    // Each prompt stage reads the previous stage's output (the idea for the first one): its
-    // `prd_markdown` when it has one, the JSON otherwise. The last stage must yield the task list.
-    let mut input = idea.clone();
+fn stopped_run(message: &str) -> Option<StoppedRun<'_>> {
+    let rest = message.strip_prefix("claude run ended with ")?;
+    let (subtype, rest) = rest.split_once(" after ")?;
+    let (turns, rest) = rest.split_once(" turn(s), $")?;
+    let (cost, _) = rest.split_once(':')?;
+    Some(StoppedRun { subtype, turns, cost })
+}
+
+/// Where the artifacts of the steps that finished are, for the limit messages.
+fn artifacts_note(plan_dir: Option<&Path>) -> String {
+    match plan_dir {
+        Some(dir) => format!(
+            "The steps that finished kept their artifacts in {} (the stopped step wrote none); no issues were created.",
+            dir.to_string_lossy().replace('\\', "/")
+        ),
+        None => "No step finished, so nothing was written under .factory/plan/ and no issues were created.".into(),
+    }
+}
+
+/// Turns the failure of one planning step into an error. A step ends on a limit of `claude -p`
+/// (`--max-budget-usd`, `--max-turns`, the retries for schema-valid output): each gets its own code,
+/// names the step, what it cost, the configuration key and the command that changes it. There is no
+/// wall-clock limit: `ClaudeCli` waits for the process without a timeout, so none can end a step.
+fn step_error(
+    step: &str,
+    position: (usize, usize),
+    cfg: &PlannerCfg,
+    plan_dir: Option<&Path>,
+    e: RuntimeError,
+) -> AppError {
+    let RuntimeError::Protocol(message) = &e else {
+        return AppError::new(ErrorCode::Backend, e.to_string());
+    };
+    let Some(run) = stopped_run(message) else {
+        return AppError::new(ErrorCode::Backend, e.to_string());
+    };
+    let (n, of) = position;
+    let artifacts = artifacts_note(plan_dir);
+    let raised = |current: f64, floor: f64| if current > 0.0 { current * 2.0 } else { floor };
+    let (code, text) = match run.subtype {
+        "error_max_budget_usd" => (
+            ErrorCode::BudgetExceeded,
+            format!(
+                "planning step `{step}` ({n} of {of}) ran out of budget: it cost ${} after {} turn(s) and the limit is ${:.2} per step (`planner.budget_usd`). Raise it with `klobuk config set planner.budget_usd {}`, then run `klobuk plan new` again. {artifacts}",
+                run.cost,
+                run.turns,
+                cfg.budget_usd,
+                raised(cfg.budget_usd, 5.0)
+            ),
+        ),
+        "error_max_turns" => (
+            ErrorCode::TurnsExceeded,
+            format!(
+                "planning step `{step}` ({n} of {of}) ran out of turns: it used {} turn(s), cost ${}, and the limit is {} per step (`planner.max_turns`). Raise it with `klobuk config set planner.max_turns {}`, then run `klobuk plan new` again. {artifacts}",
+                run.turns,
+                run.cost,
+                cfg.max_turns,
+                raised(f64::from(cfg.max_turns), 15.0)
+            ),
+        ),
+        "error_max_structured_output_retries" => (
+            ErrorCode::OutputRetriesExceeded,
+            format!(
+                "planning step `{step}` ({n} of {of}) gave up: after {} turn(s) and ${} the model never produced output that matches the step's JSON schema, and Claude Code's retry limit for that is fixed. Run `klobuk plan new` again, or plan with a stronger model: `klobuk config set planner.model opus`. {artifacts}",
+                run.turns, run.cost
+            ),
+        ),
+        _ => return AppError::new(ErrorCode::Backend, e.to_string()),
+    };
+    AppError::new(code, text)
+}
+
+/// What the prompt stages produced.
+struct Staged {
+    slug: String,
+    prd_path: String,
+    cost: f64,
+    last: Value,
+}
+
+/// Runs the prompt stages of `method` through `llm`, saving each stage's output under
+/// `<root>/.factory/plan/<slug>/`. Each stage reads the previous stage's output (the idea for the
+/// first one): its `prd_markdown` when it has one, the JSON otherwise. The last stage must yield the
+/// task list.
+fn run_stages(
+    llm: &dyn Structured,
+    root: &Path,
+    cfg: &PlannerCfg,
+    method: &ActivePrompts,
+    idea: &str,
+    slug: Option<&str>,
+) -> Result<Staged, AppError> {
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
+    let mut input = idea.to_string();
     let mut cost = 0.0;
     let mut dir: Option<(String, PathBuf)> = None;
     let mut prd_path = String::new();
     let mut last = Value::Null;
-    for stage in &method.stages {
-        let out = llm.run(&request(stage, input.clone())).map_err(backend)?;
+    for (i, stage) in method.stages.iter().enumerate() {
+        let request = StructuredRequest {
+            schema_name: stage.schema_name.clone(),
+            instruction: stage.prompt.replace("{{language}}", &method.language),
+            stdin: input.clone(),
+            schema: stage.schema.clone(),
+            model: cfg.model.clone(),
+            max_turns: cfg.max_turns,
+            budget_usd: cfg.budget_usd,
+            add_dirs: vec![],
+        };
+        let out = llm.run(&request).map_err(|e| {
+            let finished = dir.as_ref().map(|(_, d)| d.as_path());
+            step_error(&stage.schema_name, (i + 1, method.stages.len()), cfg, finished, e)
+        })?;
         cost += out.cost_usd;
         let (_, plan_dir) = match &dir {
             Some(d) => d,
             None => {
                 let title = out.output.get("title").and_then(Value::as_str).unwrap_or("plan");
                 let slug = slug.map(str::to_string).unwrap_or_else(|| slugify(title));
-                let plan_dir: PathBuf = ctx.root.join(FACTORY_DIR).join("plan").join(&slug);
+                let plan_dir: PathBuf = root.join(FACTORY_DIR).join("plan").join(&slug);
                 std::fs::create_dir_all(&plan_dir)?;
-                std::fs::write(plan_dir.join("idea.md"), &idea)?;
+                std::fs::write(plan_dir.join("idea.md"), idea)?;
                 dir.insert((slug, plan_dir))
             }
         };
@@ -341,6 +430,33 @@ fn new(
         last = out.output;
     }
     let (slug, _) = dir.expect("active_prompts guarantees at least one prompt stage");
+    Ok(Staged {
+        slug,
+        prd_path,
+        cost,
+        last,
+    })
+}
+
+fn new(
+    cli: &Cli,
+    from: &Path,
+    dry_run: bool,
+    no_epic: bool,
+    slug: Option<&str>,
+) -> Result<Rendered, AppError> {
+    let idea = read_md(from)?;
+    let ctx = Ctx::load(cli)?;
+    let method = active_prompts(&ctx)?;
+    let cfg = &ctx.config.planner;
+    let llm = planner_from_config(&cfg.runner, &ctx.root)
+        .map_err(|e| AppError::new(ErrorCode::Backend, e.to_string()))?;
+    let Staged {
+        slug,
+        prd_path,
+        cost,
+        last,
+    } = run_stages(llm.as_ref(), &ctx.root, cfg, &method, &idea, slug)?;
     let plan = tasks_from_value(&last)?;
     if dry_run {
         return dry_run_view(&plan, Some(prd_path));
@@ -359,4 +475,189 @@ fn new(
             .unwrap_or_default()
     );
     Rendered::new(&res, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use klobuk_runtime::llm::{parse_result, FakeLlm, StructuredResult};
+    use serde_json::json;
+
+    /// The fake planner for the steps that succeed; the `failing` step ends the way `claude -p`
+    /// ends on a limit: the real result object goes through `parse_result`, as in production.
+    struct StopsAt {
+        fake: FakeLlm,
+        failing: &'static str,
+        stdout: String,
+    }
+
+    impl Structured for StopsAt {
+        fn run(&self, req: &StructuredRequest) -> Result<StructuredResult, RuntimeError> {
+            if req.schema_name == self.failing {
+                return parse_result(&self.stdout, "");
+            }
+            self.fake.run(req)
+        }
+    }
+
+    fn claude_result(subtype: &str, cost: f64, turns: u32, errors: &[&str]) -> String {
+        json!({
+            "type": "result", "subtype": subtype, "is_error": true, "num_turns": turns,
+            "total_cost_usd": cost, "session_id": "s-1", "errors": errors,
+        })
+        .to_string()
+    }
+
+    fn two_stages() -> ActivePrompts {
+        let stage = |name: &str| super::super::method::PromptStage {
+            prompt: "Language: {{language}}".into(),
+            schema_name: name.into(),
+            schema: json!({}),
+        };
+        ActivePrompts {
+            language: "en".into(),
+            stages: vec![stage("prd"), stage("issues")],
+        }
+    }
+
+    /// Runs both stages in a fresh repo root; `failing` is the step that hits a limit.
+    fn run_into(
+        failing: &'static str,
+        stdout: String,
+        cfg: &PlannerCfg,
+    ) -> (tempfile::TempDir, Result<Staged, AppError>) {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("fake-llm.json");
+        let canned = json!({ "responses": {
+            "prd": { "title": "Greeting feature", "prd_markdown": "# Greeting feature\n" },
+            "issues": { "tasks": [] },
+        }});
+        std::fs::write(&state, canned.to_string()).unwrap();
+        let llm = StopsAt {
+            fake: FakeLlm::new(&state),
+            failing,
+            stdout,
+        };
+        let res = run_stages(&llm, root.path(), cfg, &two_stages(), "an idea", None);
+        (root, res)
+    }
+
+    fn cfg(budget_usd: f64, max_turns: u32) -> PlannerCfg {
+        PlannerCfg {
+            budget_usd,
+            max_turns,
+            ..PlannerCfg::default()
+        }
+    }
+
+    fn failure(res: Result<Staged, AppError>) -> AppError {
+        match res {
+            Err(e) => e,
+            Ok(_) => panic!("the planner was expected to stop on a limit"),
+        }
+    }
+
+    #[test]
+    fn a_step_that_runs_out_of_budget_names_the_key_the_command_and_what_is_kept() {
+        // the failure the owner met on 2026-11-28, with the budget the default was then
+        let stdout = claude_result("error_max_budget_usd", 1.045, 1, &["Reached maximum budget ($1)"]);
+        let (root, res) = run_into("issues", stdout, &cfg(1.0, 15));
+        let e = failure(res);
+        assert_eq!(e.code, ErrorCode::BudgetExceeded);
+        assert_eq!(e.exit_code(), 1);
+        let m = &e.message;
+        for fact in [
+            "`issues` (2 of 2)",
+            "$1.045",
+            "$1.00 per step",
+            "`planner.budget_usd`",
+            "`klobuk config set planner.budget_usd 2`",
+            "no issues were created",
+        ] {
+            assert!(m.contains(fact), "missing `{fact}` in: {m}");
+        }
+        let dir = root.path().join(".factory/plan/greeting-feature");
+        assert!(
+            m.contains(&dir.to_string_lossy().replace('\\', "/")),
+            "the plan directory is named: {m}"
+        );
+        assert!(dir.join("prd.md").exists(), "the finished step's artifacts stay");
+        assert!(!dir.join("issues.json").exists(), "the stopped step wrote none");
+        // what a script reads from the JSON envelope
+        let env = serde_json::to_value(&e).unwrap();
+        assert_eq!(env["code"], "budget_exceeded");
+    }
+
+    #[test]
+    fn a_first_step_that_stops_leaves_nothing_behind_and_says_so() {
+        let stdout = claude_result("error_max_budget_usd", 5.01, 3, &[]);
+        let (root, res) = run_into("prd", stdout, &cfg(5.0, 15));
+        let e = failure(res);
+        assert_eq!(e.code, ErrorCode::BudgetExceeded);
+        assert!(e.message.contains("`prd` (1 of 2)"), "{}", e.message);
+        assert!(
+            e.message.contains("klobuk config set planner.budget_usd 10`"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("nothing was written"), "{}", e.message);
+        assert!(!root.path().join(".factory/plan").exists());
+    }
+
+    #[test]
+    fn a_step_that_runs_out_of_turns_names_its_own_key_and_command() {
+        let stdout = claude_result(
+            "error_max_turns",
+            0.42,
+            15,
+            &["Reached maximum number of turns (15)"],
+        );
+        let (_root, res) = run_into("prd", stdout, &cfg(5.0, 15));
+        let e = failure(res);
+        assert_eq!(e.code, ErrorCode::TurnsExceeded);
+        let m = &e.message;
+        for fact in [
+            "`prd` (1 of 2)",
+            "15 turn(s)",
+            "$0.42",
+            "`planner.max_turns`",
+            "`klobuk config set planner.max_turns 30`",
+        ] {
+            assert!(m.contains(fact), "missing `{fact}` in: {m}");
+        }
+        assert!(!m.contains("budget"), "{m}");
+    }
+
+    #[test]
+    fn a_step_that_never_yields_schema_valid_output_says_the_limit_is_fixed() {
+        let stdout = claude_result("error_max_structured_output_retries", 0.9, 4, &[]);
+        let (_root, res) = run_into("issues", stdout, &cfg(5.0, 15));
+        let e = failure(res);
+        assert_eq!(e.code, ErrorCode::OutputRetriesExceeded);
+        assert!(
+            e.message.contains("klobuk config set planner.model opus"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("is fixed"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_limit_stays_a_backend_error_with_its_text() {
+        let stdout = claude_result("error_during_execution", 0.0, 0, &["API Error: 529"]);
+        let (_root, res) = run_into("prd", stdout, &cfg(5.0, 15));
+        let e = failure(res);
+        assert_eq!(e.code, ErrorCode::Backend);
+        assert!(e.message.contains("error_during_execution"), "{}", e.message);
+        assert!(e.message.contains("API Error: 529"), "{}", e.message);
+    }
+
+    #[test]
+    fn the_raise_suggestion_never_proposes_zero() {
+        let e = RuntimeError::Protocol(
+            "claude run ended with error_max_budget_usd after 1 turn(s), $0.000: x".into(),
+        );
+        let err = step_error("prd", (1, 2), &cfg(0.0, 15), None, e);
+        assert!(err.message.contains("planner.budget_usd 5`"), "{}", err.message);
+    }
 }

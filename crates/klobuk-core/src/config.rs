@@ -303,7 +303,7 @@ impl Default for PlannerCfg {
         PlannerCfg {
             runner: "claude".into(),
             model: "claude-haiku-5-5".into(),
-            budget_usd: 1.0,
+            budget_usd: 5.0,
             max_turns: 15,
         }
     }
@@ -519,7 +519,7 @@ on_labels = []            # e.g. ["risky"]: labels that force a review worker be
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)
 model = "claude-haiku-5-5"  # fable | opus | sonnet | haiku, or a full model id
-budget_usd = 1.0          # per planning step; cost as reported by Claude Code (see [worker] budget_usd)
+budget_usd = 5.0          # per planning step; cost as reported by Claude Code (see [worker] budget_usd)
 max_turns = 15
 
 [notify]                  # `klobuk serve` tells you when something starts to wait for you and reminds you while it still does (blocked issue, failed merge, stalled run, question)

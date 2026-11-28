@@ -16,6 +16,9 @@ fn init_creates_factory_config_db_and_ignore_lines() {
     assert!(cfg.contains("prefix = \"law\""), "{cfg}");
     assert!(!cfg.starts_with('\u{feff}'));
     assert!(!cfg.contains('\r'));
+    // a fresh repository plans out of the box: the first planning step must fit the budget
+    let planner = cfg.split("[planner]").nth(1).expect("template has [planner]");
+    assert!(planner.contains("\nbudget_usd = 5.0 "), "{planner}");
     for f in [".gitignore", ".git/info/exclude"] {
         let s = std::fs::read_to_string(r.path().join(f)).unwrap();
         for line in [

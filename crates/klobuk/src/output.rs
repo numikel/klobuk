@@ -18,6 +18,12 @@ pub enum ErrorCode {
     Validation,
     Io,
     Backend,
+    /// A planning step reached `[planner] budget_usd` (exit 1).
+    BudgetExceeded,
+    /// A planning step reached `[planner] max_turns` (exit 1).
+    TurnsExceeded,
+    /// A planning step never produced output that matches its schema (exit 1).
+    OutputRetriesExceeded,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,5 +179,14 @@ mod tests {
             serde_json::to_string(&ErrorCode::NotFound).unwrap(),
             "\"not_found\""
         );
+        // scripts match these three on `klobuk plan new`
+        for (code, text) in [
+            (ErrorCode::BudgetExceeded, "budget_exceeded"),
+            (ErrorCode::TurnsExceeded, "turns_exceeded"),
+            (ErrorCode::OutputRetriesExceeded, "output_retries_exceeded"),
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{text}\""));
+            assert_eq!(AppError::new(code, "x").exit_code(), 1);
+        }
     }
 }
