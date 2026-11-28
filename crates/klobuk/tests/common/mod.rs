@@ -148,7 +148,13 @@ pub fn assert_same_path(printed: &str, expected: &Path) {
     );
 }
 
+/// Runs `git` in `cwd` and fails the test when it exits non-zero. The message carries no arguments
+/// (they can be an identity or a path); `#[track_caller]` makes the panic point at the calling line.
+#[track_caller]
 pub fn git(cwd: &Path, args: &[&str]) {
     let st = Command::new("git").args(args).current_dir(cwd).status().unwrap();
-    assert!(st.success(), "git {args:?} failed");
+    assert!(
+        st.success(),
+        "a git call failed (see the source location of this panic for which one)"
+    );
 }
