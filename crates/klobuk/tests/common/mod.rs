@@ -47,19 +47,7 @@ impl Repo {
     }
 
     pub fn klobuk_in(&self, cwd: &Path) -> Command {
-        let mut c = Command::cargo_bin("klobuk").unwrap();
-        c.current_dir(cwd);
-        c.env_remove("KLOBUK_ISSUE");
-        c.env_remove("KLOBUK_RUN");
-        c.env_remove("KLOBUK_LANE");
-        // No test reads a real private file or watches the real account name: the file path points at
-        // a file that does not exist and the account variables are gone. A test that needs either sets
-        // them again on the command it builds.
-        c.env(ENV_PRIVATE_FILE, self.path().join("no-private-file.toml"));
-        for account in ["USERNAME", "USER", "LOGNAME"] {
-            c.env_remove(account);
-        }
-        c
+        klobuk_at(cwd, self.path())
     }
 
     /// Like `klobuk()` but with the private file at `file` (the override variable, as in production).
@@ -126,6 +114,24 @@ impl Repo {
         );
         wt
     }
+}
+
+/// A `klobuk` command that runs in `cwd` and cannot see the real user: no worker variables, the
+/// private file pointed at a file under `root` that does not exist, and no account variables. So no
+/// test reads a real private file or watches the real account name; a test that needs either sets it
+/// again on the command it gets. Use it for every command a test spawns by hand (threads, `'static`
+/// closures) instead of `Command::new(env!("CARGO_BIN_EXE_klobuk"))`.
+pub fn klobuk_at(cwd: &Path, root: &Path) -> Command {
+    let mut c = Command::cargo_bin("klobuk").unwrap();
+    c.current_dir(cwd);
+    c.env_remove("KLOBUK_ISSUE");
+    c.env_remove("KLOBUK_RUN");
+    c.env_remove("KLOBUK_LANE");
+    c.env(ENV_PRIVATE_FILE, root.join("no-private-file.toml"));
+    for account in ["USERNAME", "USER", "LOGNAME"] {
+        c.env_remove(account);
+    }
+    c
 }
 
 /// Asserts that a path printed by `klobuk` and a path built from the temp directory name the same

@@ -153,6 +153,29 @@ fn doctor_reports_checks() {
     assert_eq!((code, ecode.as_str()), (1, "not_found"));
 }
 
+/// Review round 1: the commands of the parallel tests were built by hand and so read the real user's
+/// private file and watched the real account name. Every command now comes from `common::klobuk_at`.
+#[test]
+fn a_command_built_for_a_parallel_test_never_sees_the_real_user() {
+    let r = Repo::initialised();
+    let cmd = common::klobuk_at(r.path(), r.path());
+    let env = |name: &str| {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(name))
+            .map(|(_, v)| v.map(|v| v.to_os_string()))
+    };
+    let file = env(common::ENV_PRIVATE_FILE)
+        .flatten()
+        .expect("the private file path is overridden");
+    assert!(
+        !std::path::Path::new(&file).exists(),
+        "the override points at a missing file"
+    );
+    for account in ["USERNAME", "USER", "LOGNAME"] {
+        assert_eq!(env(account), Some(None), "{account} is removed from the child");
+    }
+}
+
 fn parallel<F>(n: usize, f: F) -> Vec<(i32, String)>
 where
     F: Fn(usize) -> std::process::Command + Send + Sync + 'static,
@@ -183,11 +206,8 @@ fn parallel_comments_no_lock_errors() {
     let a = r.create_issue("a", &["--ready"]);
     let root = r.path().to_path_buf();
     let results = parallel(8, move |i| {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_klobuk"));
-        c.env_remove("KLOBUK_RUN")
-            .env_remove("KLOBUK_ISSUE")
-            .env_remove("KLOBUK_LANE");
-        c.current_dir(&root).args([
+        let mut c = common::klobuk_at(&root, &root);
+        c.args([
             "--lane", "human", "issue", "comment", "asf-1", "--type", "FYI", "--body",
         ]);
         c.arg(format!("note {i}"));
@@ -213,11 +233,8 @@ fn parallel_exports_all_succeed_and_leave_one_complete_file() {
     seed(&r);
     let root = r.path().to_path_buf();
     let results = parallel(8, move |_| {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_klobuk"));
-        c.env_remove("KLOBUK_RUN")
-            .env_remove("KLOBUK_ISSUE")
-            .env_remove("KLOBUK_LANE");
-        c.current_dir(&root).args(["export", "--json"]);
+        let mut c = common::klobuk_at(&root, &root);
+        c.args(["export", "--json"]);
         c
     });
     let failures: Vec<_> = results.iter().filter(|(code, _)| *code != 0).collect();
@@ -245,12 +262,8 @@ fn parallel_claims_exactly_one_winner() {
     r.create_issue("a", &["--ready"]);
     let root = r.path().to_path_buf();
     let results = parallel(8, move |i| {
-        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_klobuk"));
-        c.env_remove("KLOBUK_RUN")
-            .env_remove("KLOBUK_ISSUE")
-            .env_remove("KLOBUK_LANE");
-        c.current_dir(&root)
-            .args(["issue", "claim", "asf-1", "--worker"])
+        let mut c = common::klobuk_at(&root, &root);
+        c.args(["issue", "claim", "asf-1", "--worker"])
             .arg(format!("w{i}"))
             .arg("--json");
         c
