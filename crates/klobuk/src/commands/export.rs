@@ -9,17 +9,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use klobuk_core::{
-    redact_home_paths, scan_findings, ExportOpts, ImportMode, ImportReport, IssueStore, Record,
+    redact_home_paths, redact_watched_words, scan_findings, ExportOpts, ImportMode, ImportReport, IssueStore,
+    PrivateLists, Record,
 };
 use serde::Serialize;
 
 use crate::cli::{Cli, ExportArgs, ImportArgs};
-use crate::ctx::{Ctx, FACTORY_DIR};
+use crate::ctx::{Ctx, Private, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 
 pub const EXPORT_FILE: &str = "issues.jsonl";
 
-/// One e-mail address or secret-like string in the export. Names the record and the kind, never the value.
+/// One watched word, e-mail address or secret-like string in the export. Names the record, the field
+/// and the kind, never the value.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct ExportWarning {
     pub issue: String,
@@ -43,6 +45,8 @@ struct ExportResult {
     path: String,
     records: usize,
     warnings: Vec<ExportWarning>,
+    /// Remarks that belong to no record, such as a private list kept inside a repository.
+    notices: Vec<String>,
 }
 
 /// The home directories of the current user, as the environment spells them. They go to the pure
@@ -58,14 +62,26 @@ fn home_dirs() -> Vec<String> {
     homes
 }
 
-/// Rewrites home paths in `s` in place; with `warnings`, also records what the (rewritten) text holds.
+/// What the export takes out of a text: the home directories of the current user, the words the owner
+/// watches and the e-mail addresses that do not warn. All of it is read by the caller; the redaction
+/// itself is pure.
+#[derive(Default)]
+struct Rules<'a> {
+    homes: &'a [&'a str],
+    lists: PrivateLists<'a>,
+}
+
+/// Rewrites home paths in `s` in place, then replaces watched words with the marker. With `warnings`,
+/// also records what the text holds: e-mail addresses, secret-like strings and watched words. The scan
+/// runs on the text with its home paths already rewritten (the account name is gone from them, so they
+/// do not count as a hit) and before the words are taken out (afterwards there would be nothing to find).
 fn scrub(
     s: &mut String,
-    homes: &[&str],
+    rules: &Rules,
     at: (&str, Option<i64>, &str),
     warnings: Option<&mut Vec<ExportWarning>>,
 ) {
-    let rewritten = match redact_home_paths(s, homes) {
+    let rewritten = match redact_home_paths(s, rules.homes) {
         Cow::Owned(n) => Some(n),
         Cow::Borrowed(_) => None,
     };
@@ -73,21 +89,28 @@ fn scrub(
         *s = n;
     }
     if let Some(out) = warnings {
-        out.extend(scan_findings(s).into_iter().map(|k| ExportWarning {
+        out.extend(scan_findings(s, &rules.lists).into_iter().map(|k| ExportWarning {
             issue: at.0.to_string(),
             comment: at.1,
             field: at.2.to_string(),
             kind: k.label(),
         }));
     }
+    let masked = match redact_watched_words(s, rules.lists.words) {
+        Cow::Owned(n) => Some(n),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(n) = masked {
+        *s = n;
+    }
 }
 
 /// Redacts the text fields of a raw export (title, body, acceptance text and check, source, file scope,
 /// labels, comment body).
 /// Every line is parsed and written back with the same serializer the store used, so the bytes of a
-/// line without a home path do not change. With `scan`, e-mail addresses and secret-like strings are
-/// listed too. The store is not touched.
-fn redact_export(raw: &[u8], homes: &[&str], scan: bool) -> Result<(Vec<u8>, Vec<ExportWarning>), AppError> {
+/// line without a home path or a watched word do not change. With `scan`, watched words, e-mail
+/// addresses and secret-like strings are listed too. The store is not touched.
+fn redact_export(raw: &[u8], rules: &Rules, scan: bool) -> Result<(Vec<u8>, Vec<ExportWarning>), AppError> {
     let text = std::str::from_utf8(raw)
         .map_err(|e| AppError::new(ErrorCode::Backend, format!("export is not UTF-8: {e}")))?;
     let mut out = Vec::with_capacity(raw.len());
@@ -100,27 +123,27 @@ fn redact_export(raw: &[u8], homes: &[&str], scan: bool) -> Result<(Vec<u8>, Vec
                 let id = i.id.to_string();
                 scrub(
                     &mut i.title,
-                    homes,
+                    rules,
                     (&id, None, "title"),
                     scan.then_some(&mut found),
                 );
                 scrub(
                     &mut i.body,
-                    homes,
+                    rules,
                     (&id, None, "body"),
                     scan.then_some(&mut found),
                 );
                 for (k, a) in i.acceptance.iter_mut().enumerate() {
                     scrub(
                         &mut a.text,
-                        homes,
+                        rules,
                         (&id, None, &format!("acceptance[{k}].text")),
                         scan.then_some(&mut found),
                     );
                     if let Some(v) = a.verify.as_mut() {
                         scrub(
                             v,
-                            homes,
+                            rules,
                             (&id, None, &format!("acceptance[{k}].verify")),
                             scan.then_some(&mut found),
                         );
@@ -128,12 +151,12 @@ fn redact_export(raw: &[u8], homes: &[&str], scan: bool) -> Result<(Vec<u8>, Vec
                 }
                 // `plan import <file>` stores the absolute path of the plan as `source`
                 if let Some(s) = i.source.as_mut() {
-                    scrub(s, homes, (&id, None, "source"), scan.then_some(&mut found));
+                    scrub(s, rules, (&id, None, "source"), scan.then_some(&mut found));
                 }
                 for (k, s) in i.file_scope.iter_mut().enumerate() {
                     scrub(
                         s,
-                        homes,
+                        rules,
                         (&id, None, &format!("file_scope[{k}]")),
                         scan.then_some(&mut found),
                     );
@@ -141,7 +164,7 @@ fn redact_export(raw: &[u8], homes: &[&str], scan: bool) -> Result<(Vec<u8>, Vec
                 for (k, s) in i.labels.iter_mut().enumerate() {
                     scrub(
                         s,
-                        homes,
+                        rules,
                         (&id, None, &format!("labels[{k}]")),
                         scan.then_some(&mut found),
                     );
@@ -151,7 +174,7 @@ fn redact_export(raw: &[u8], homes: &[&str], scan: bool) -> Result<(Vec<u8>, Vec
                 let id = c.issue.to_string();
                 scrub(
                     &mut c.body,
-                    homes,
+                    rules,
                     (&id, Some(c.n), "body"),
                     scan.then_some(&mut found),
                 );
@@ -317,12 +340,18 @@ fn open_new_tmp(next_name: &mut dyn FnMut() -> PathBuf) -> Result<(fs::File, Pat
 }
 
 /// Writes the export atomically (own temp file + rename) and returns the number of records and, with
-/// `scan`, the e-mail and secret-like findings. Home paths are rewritten to `~` in the file, never in
-/// the store. Every call writes to a temp file of its own, so parallel exports never share one;
+/// `scan`, the watched-word, e-mail and secret-like findings. Home paths are rewritten to `~` and
+/// watched words (`private`) to a marker in the file, never in the store. Every call writes to a temp
+/// file of its own, so parallel exports never share one;
 /// whichever rename finishes last wins, and each wrote a complete snapshot, so any winner is a valid
 /// file. Neither the destination nor the temp file may be a symlink; the fallback never writes through
 /// the destination path directly.
-pub fn write_export(ctx: &Ctx, path: &Path, scan: bool) -> Result<(usize, Vec<ExportWarning>), AppError> {
+pub fn write_export(
+    ctx: &Ctx,
+    path: &Path,
+    scan: bool,
+    private: &Private,
+) -> Result<(usize, Vec<ExportWarning>), AppError> {
     let mut raw: Vec<u8> = Vec::new();
     ctx.store.export_jsonl(
         &mut raw,
@@ -332,7 +361,15 @@ pub fn write_export(ctx: &Ctx, path: &Path, scan: bool) -> Result<(usize, Vec<Ex
     )?;
     let homes = home_dirs();
     let homes: Vec<&str> = homes.iter().map(String::as_str).collect();
-    let (buf, warnings) = redact_export(&raw, &homes, scan)?;
+    let (words, allowed) = (private.words(), private.allowed());
+    let rules = Rules {
+        homes: &homes,
+        lists: PrivateLists {
+            words: &words,
+            allowed_emails: &allowed,
+        },
+    };
+    let (buf, warnings) = redact_export(&raw, &rules, scan)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -353,10 +390,12 @@ pub fn write_export(ctx: &Ctx, path: &Path, scan: bool) -> Result<(usize, Vec<Ex
 }
 
 /// Called after every mutating command when `[store] auto_export = true`. Redacts like an explicit
-/// export but never scans: a finding must not fail or slow a command that only wrote to the store.
+/// export (home paths and the private watch list) but never scans: a finding must not fail or slow a
+/// command that only wrote to the store. A private file that cannot be read still fails it, because
+/// writing the export without the list would publish what the list is there to hide.
 pub fn auto(ctx: &Ctx) -> Result<(), AppError> {
     if ctx.config.store.auto_export {
-        write_export(ctx, &default_path(ctx), false)?;
+        write_export(ctx, &default_path(ctx), false, &Private::load()?)?;
     }
     Ok(())
 }
@@ -364,13 +403,18 @@ pub fn auto(ctx: &Ctx) -> Result<(), AppError> {
 pub fn export(cli: &Cli, a: &ExportArgs) -> Result<Rendered, AppError> {
     let ctx = Ctx::load(cli)?;
     let path = a.out.clone().unwrap_or_else(|| default_path(&ctx));
-    let (records, warnings) = write_export(&ctx, &path, true)?;
+    let private = Private::load()?;
+    let (records, warnings) = write_export(&ctx, &path, true, &private)?;
     let res = ExportResult {
         path: path.to_string_lossy().replace('\\', "/"),
         records,
         warnings,
+        notices: private.repository_warning().into_iter().collect(),
     };
     let mut text = format!("exported {} records to {}", res.records, res.path);
+    for n in &res.notices {
+        text.push_str(&format!("\nwarning: {n}"));
+    }
     if !res.warnings.is_empty() {
         for w in &res.warnings {
             text.push('\n');
@@ -638,9 +682,9 @@ mod tests {
 
 #[cfg(test)]
 mod redact_tests {
-    use super::redact_export;
+    use super::{redact_export, Rules};
     use klobuk_core::jsonl::IssueRecord;
-    use klobuk_core::{IssueType, Record, Status};
+    use klobuk_core::{IssueType, PrivateLists, Record, Status};
 
     fn issue_line(source: &str, scope: &str, label: &str) -> Vec<u8> {
         let rec = Record::Issue(IssueRecord {
@@ -673,12 +717,64 @@ mod redact_tests {
             "/home/bob/src/**",
             "mail:dev@corp.io",
         );
-        let (out, found) = redact_export(&raw, &[], true).unwrap();
+        let (out, found) = redact_export(&raw, &Rules::default(), true).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(r#""source":"~/plans/x.md#task-1""#), "{text}");
         assert!(text.contains(r#""file_scope":["~/src/**"]"#), "{text}");
         assert!(!text.contains("anna") && !text.contains("bob"), "{text}");
         let got: Vec<_> = found.iter().map(|w| (w.field.as_str(), w.kind)).collect();
         assert_eq!(got, [("labels[0]", "email")]);
+    }
+
+    #[test]
+    fn watched_words_are_masked_in_every_text_field_and_reported_by_field_and_kind() {
+        let raw = issue_line("plans/zed-notes.md", "docs/zed/**", "owner:zed");
+        let (words, allowed) = (["zed"], ["dev@corp.example"]);
+        let rules = Rules {
+            homes: &[],
+            lists: PrivateLists {
+                words: &words,
+                allowed_emails: &allowed,
+            },
+        };
+        let (out, found) = redact_export(&raw, &rules, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("zed"), "{text}");
+        assert!(text.contains(r#""source":"plans/[redacted]-notes.md""#), "{text}");
+        assert!(text.contains(r#""file_scope":["docs/[redacted]/**"]"#), "{text}");
+        assert!(text.contains(r#""labels":["owner:[redacted]"]"#), "{text}");
+        let got: Vec<_> = found.iter().map(|w| (w.field.as_str(), w.kind)).collect();
+        assert_eq!(
+            got,
+            [
+                ("source", "watched-word"),
+                ("file_scope[0]", "watched-word"),
+                ("labels[0]", "watched-word")
+            ]
+        );
+        // the same input twice gives the same bytes
+        let (again, _) = redact_export(&raw, &rules, false).unwrap();
+        assert_eq!(again, text.as_bytes());
+    }
+
+    #[test]
+    fn an_allowed_address_does_not_warn_and_another_one_does() {
+        let allowed = ["dev@corp.example", "corp.test"];
+        let rules = Rules {
+            homes: &[],
+            lists: PrivateLists {
+                words: &[],
+                allowed_emails: &allowed,
+            },
+        };
+        for (label, warns) in [
+            ("mail:dev@corp.example", false),
+            ("mail:x@corp.test", false),
+            ("mail:x@corp.example", true),
+        ] {
+            let raw = issue_line("s", "f", label);
+            let (_, found) = redact_export(&raw, &rules, true).unwrap();
+            assert_eq!(!found.is_empty(), warns, "{label}: {found:?}");
+        }
     }
 }

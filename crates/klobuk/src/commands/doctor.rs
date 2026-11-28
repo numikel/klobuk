@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::repo::IGNORE_LINES;
 use crate::cli::Cli;
-use crate::ctx::{Ctx, CONFIG_FILE, FACTORY_DIR};
+use crate::ctx::{Ctx, Private, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, Rendered};
 
@@ -170,6 +170,59 @@ fn gitignore_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// The private file of watched words and allowed e-mail addresses: its path and how many entries each
+/// list holds, never an entry. Advisory (`required: false`): the export works without the file, but a
+/// file that cannot be read stops it, and a file inside a git work tree can be committed by accident.
+fn private_check() -> Check {
+    let name = "private";
+    let p = match Private::load() {
+        Ok(p) => p,
+        Err(e) => {
+            return Check {
+                name,
+                ok: false,
+                required: false,
+                detail: format!("{}; the export refuses to run until this is fixed", e.message),
+            }
+        }
+    };
+    let account = if p.account.is_empty() {
+        "account name not watched (not set, or shorter than 3 characters)"
+    } else {
+        "account name watched"
+    };
+    let Some(path) = p.display_path() else {
+        return Check {
+            name,
+            ok: true,
+            required: false,
+            detail: format!(
+                "no private file: no location is set (KLOBUK_PRIVATE_FILE, APPDATA, HOME); {account}"
+            ),
+        };
+    };
+    if !p.present {
+        return Check {
+            name,
+            ok: true,
+            required: false,
+            detail: format!("no private file at {path} (optional); {account}"),
+        };
+    }
+    let warning = p.repository_warning();
+    Check {
+        name,
+        ok: warning.is_none(),
+        required: false,
+        detail: format!(
+            "{path}: {} watched word(s), {} allowed e-mail entr(ies); {account}{}",
+            p.file_words.len(),
+            p.allowed_emails.len(),
+            warning.map(|w| format!("; {w}")).unwrap_or_default()
+        ),
+    }
+}
+
 /// The state of the `klobuk serve` loop, worded like the TUI banner. Advisory (`required: false`): a repo
 /// is healthy without a loop, it just does nothing on its own. Unlike the TUI this also looks the
 /// pid up, so a loop killed a moment ago is reported at once.
@@ -251,6 +304,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(tool("claude", "claude", &["--version"], false));
     checks.push(github_check(&ctx));
     checks.push(gitignore_check(&ctx));
+    checks.push(private_check());
     checks.push(loop_check(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);
     let report = Report { ok, checks };

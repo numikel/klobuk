@@ -102,16 +102,73 @@ An explicit `klobuk export` also checks the same fields for e-mail addresses and
 long value). It prints one warning per record, field and kind, for example
 `warning: asf-203 comment 4 body: api-key`, and never the value; `--json` carries the same list in
 `result.warnings`. Addresses on `users.noreply.github.com` and `example.com`/`example.org` do not
-warn. Warnings leave the exit code at 0; `klobuk export --strict` exits 1 when there is at least one
-(the file is still written, and the message lists them), so a script can stop before the commit:
+warn, and neither does an address or domain on your private allow list (below). Warnings leave the
+exit code at 0; `klobuk export --strict` exits 1 when there is at least one (the file is still
+written, and the message lists them), so a script can stop before the commit. In Git Bash, bash and
+zsh:
 
 ```
 klobuk export --strict && git add .factory/issues.jsonl
 ```
 
-The automatic export redacts but never warns and never fails because of a finding. Secret-like
-strings and addresses are only reported, not removed: fix the comment or the issue in the store, then
-export again.
+Windows PowerShell 5.1 has no `&&` (`The token '&&' is not a valid statement separator`); there,
+test the exit code yourself (PowerShell 7 accepts both forms):
+
+```powershell
+klobuk export --strict; if ($LASTEXITCODE -eq 0) { git add .factory/issues.jsonl }
+```
+
+The automatic export redacts (home paths and watched words) but never warns and never fails because
+of a finding. Secret-like strings and addresses are only reported, not removed: fix the comment or
+the issue in the store, then export again.
+
+#### Words only you know to hide: the private watch list
+
+A surname, a client or a project name is private for one person, so the list of such words cannot
+live in the repository. Put it in one TOML file in your user configuration directory, outside every
+repository and shared by all your projects:
+
+| System | Location |
+|---|---|
+| Windows | `%APPDATA%\klobuk\private.toml` |
+| Linux | `$XDG_CONFIG_HOME/klobuk/private.toml`, else `~/.config/klobuk/private.toml` |
+| macOS | `~/Library/Application Support/klobuk/private.toml` |
+
+The environment variable `KLOBUK_PRIVATE_FILE` replaces the whole path (the tests use only this).
+The file has two lists, both optional (the words and addresses here are invented):
+
+```toml
+# Words to hide from every export.
+watch = ["zedwick", "quillan"]
+
+# E-mail addresses or whole domains that must not warn.
+allow_emails = ["me@corp.example", "team.example"]
+```
+
+- A missing file is not an error and changes nothing. A file that exists but cannot be read or
+  parsed (also an unknown key, so a typo does not switch a list off silently) stops `klobuk export`
+  and the automatic export; the error names the file and the line, never an entry.
+- A watched word is matched as a whole word, case-insensitively, with Unicode letters: `zedwick`
+  hides `Zedwick,` and `ZEDWICK`, but not `zedwicks`, `zedwick2` or the domain `zedwickfarm.example`.
+  A letter, digit or combining mark next to the word makes it another word; `_`, `-` and `.` do not.
+  An entry may hold several words (`anna maria`); blank entries are ignored.
+- The account name of the current user (the environment variables `USERNAME`, `USER` and `LOGNAME`)
+  is watched automatically, without any file. A name shorter than three characters is not watched
+  automatically, because it would hit ordinary words; list it in the file if you want it hidden.
+- In every exported text field (the same ones as the path redaction) each watched word becomes the
+  same marker, `[redacted]`, so the export reveals neither which word was hit nor how long it was.
+  This is one-way, like the path redaction: the store keeps the original text, but an export that is
+  imported again does not bring the word back.
+- An explicit `klobuk export` adds one warning per record, field and kind, with the kind
+  `watched-word`, and never the word; `--strict` exits 1 on it like on the other kinds.
+- An entry in `allow_emails` with an `@` is one exact address, one without is that whole domain
+  (not its subdomains). The built-in exceptions stay.
+- `klobuk repo doctor` reports whether a private file is in use: its path and how many entries each
+  list holds, never an entry, and whether the account name is watched. If the file lies inside a
+  git work tree, `doctor` and `klobuk export` warn that a private list must not be kept in a
+  repository.
+
+Two exports of the same store are identical apart from the `exported_at` time on the first line.
 
 ### Platforms
 
@@ -532,7 +589,7 @@ reported and never fatal.
 | Command | Purpose |
 | --- | --- |
 | `klobuk repo init [--prefix p]` | Create `.factory/` (config + database); idempotent, adopts a committed config |
-| `klobuk repo status` / `klobuk repo doctor` | Counts per status and claims / environment and store health (git, config, database, herdr, claude, github, gitignore) |
+| `klobuk repo status` / `klobuk repo doctor` | Counts per status and claims / environment and store health (git, config, database, herdr, claude, github, gitignore, private) |
 | `klobuk config show` / `klobuk config set <key> <value>` | Read and change the editable settings in `.factory/config.toml` (validated, comments kept) |
 | `klobuk issue list [--status s] [--type t] [--label l] [--ready]` | List issues |
 | `klobuk issue show <id> [--dossier]` | One issue with dependencies; `--dossier` adds comments and hand-offs |
@@ -560,7 +617,7 @@ reported and never fatal.
 | `klobuk gh sync [--dry-run]` | Mirror issues to GitHub |
 | `klobuk serve [--interval s] [--once] [--dispatch] [--until-done [--max-ticks N] [--exit-when-waiting]]` | The orchestrator loop; `--until-done` stops with `all_done` (exit 0), `max_ticks` (0) or `stuck` (3), and waits for you while something asks for you unless `--exit-when-waiting` |
 | `klobuk tui [--view board\|agents\|inbox\|queue\|log\|config] [--once]` | Terminal UI |
-| `klobuk export [--out f] [--strict]` / `klobuk import <f> [--mode upsert\|replace]` | JSONL export and import; the export rewrites home paths to `~` and warns about e-mail addresses and secret-like strings, `--strict` exits 1 on a warning |
+| `klobuk export [--out f] [--strict]` / `klobuk import <f> [--mode upsert\|replace]` | JSONL export and import; the export rewrites home paths to `~`, replaces the words of your private watch list with `[redacted]`, and warns about those words, e-mail addresses and secret-like strings; `--strict` exits 1 on a warning |
 | `klobuk hook pre-tool\|post-tool\|stop\|status` | Claude Code hooks (called by the worker's settings, not by you) |
 
 Global options: `--repo <path>`, `--lane <id|orchestrator|human>`, `--json`, `-q`.
@@ -632,7 +689,8 @@ stored token.
 1. Bump the version in the root `Cargo.toml`: `[workspace.package]` and the four `klobuk-*` entries
    in `[workspace.dependencies]`; commit the updated `Cargo.lock` too.
 2. Merge to `main` and wait for green CI.
-3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`.
+3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. In Windows
+   PowerShell 5.1, which has no `&&`: `git tag v0.1.2; if ($LASTEXITCODE -eq 0) { git push origin v0.1.2 }`.
 4. The run checks that the tag equals the workspace version, runs the three gates on Windows and
    Linux, then waits for a required reviewer of the `release` environment: approve it in the
    Actions tab.

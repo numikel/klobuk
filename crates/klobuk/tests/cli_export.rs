@@ -464,3 +464,290 @@ fn export_redacts_the_source_of_an_imported_plan() {
         "the store keeps the path"
     );
 }
+
+// ---- the private watch list (asf-236); every word, address and name below is invented ----
+
+/// Writes a private file with `text` into a fresh directory outside any repository.
+fn private_file(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("klobuk-private-")
+        .tempdir()
+        .unwrap();
+    let file = dir.path().join("private.toml");
+    std::fs::write(&file, text).unwrap();
+    (dir, file)
+}
+
+/// `klobuk <args> --json` with the private file at `file`; returns the envelope and exit code.
+fn json_private(r: &Repo, file: &std::path::Path, args: &[&str]) -> (serde_json::Value, i32) {
+    let out = r.klobuk_private(file).args(args).arg("--json").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("not json: {e}\n{stdout}"));
+    (v, out.status.code().unwrap_or(-1))
+}
+
+fn kinds_of(v: &serde_json::Value) -> Vec<(String, String)> {
+    v["result"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            (
+                w["field"].as_str().unwrap().to_string(),
+                w["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+const WATCH_TEXT: &str = "watch = [\"zedwick\"]\nallow_emails = [\"me@corp.example\", \"team.example\"]\n";
+
+#[test]
+fn a_watched_word_is_masked_in_the_export_warned_about_and_kept_in_the_store() {
+    let r = Repo::initialised();
+    let (_dir, file) = private_file(WATCH_TEXT);
+    let (v, code) = json_private(
+        &r,
+        &file,
+        &[
+            "issue",
+            "create",
+            "--title",
+            "Ask Zedwick about it",
+            "--body",
+            "ZEDWICK's notes, zedwicks and mail@zedwickfarm.example",
+            "--ready",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+
+    // the automatic export after the create redacts too: the longer words and the domain stay
+    let path = r.path().join(".factory/issues.jsonl");
+    let auto = std::fs::read_to_string(&path).unwrap();
+    assert!(auto.contains(r#""title":"Ask [redacted] about it""#), "{auto}");
+    assert!(
+        auto.contains("[redacted]'s notes, zedwicks and mail@zedwickfarm.example"),
+        "{auto}"
+    );
+    assert!(!auto.contains("Zedwick") && !auto.contains("ZEDWICK"), "{auto}");
+
+    // the store keeps what was written
+    let shown = r.ok(&["issue", "show", &id]);
+    assert_eq!(shown["issue"]["title"], "Ask Zedwick about it");
+
+    // the explicit export warns by field and kind, never by word, and writes the same bytes
+    let (v, code) = json_private(&r, &file, &["export"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        kinds_of(&v),
+        [
+            ("title".to_string(), "watched-word".to_string()),
+            ("body".to_string(), "watched-word".to_string()),
+            ("body".to_string(), "email".to_string()),
+        ]
+    );
+    assert_eq!(v["result"]["warnings"][0]["issue"], id.as_str());
+    assert!(!v.to_string().to_lowercase().contains("zedwick"), "{v}");
+    // (the first line is the meta record with the export time; the other lines are byte for byte equal)
+    assert_eq!(body(&std::fs::read_to_string(&path).unwrap()), body(&auto));
+
+    // human output: the same lines, no word
+    let out = r.klobuk_private(&file).arg("export").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains(&format!("warning: {id} title: watched-word")),
+        "{text}"
+    );
+    assert!(!text.to_lowercase().contains("zedwick"), "{text}");
+}
+
+#[test]
+fn two_exports_with_a_private_file_are_byte_identical() {
+    let r = Repo::initialised();
+    let (_dir, file) = private_file(WATCH_TEXT);
+    let a = r.create_issue("Zedwick and friends", &["--ready"]);
+    r.ok(&[
+        "--lane",
+        "human",
+        "issue",
+        "comment",
+        &a,
+        "--type",
+        "FYI",
+        "--body",
+        "zedwick said so",
+    ]);
+    let (first, second) = (r.path().join("one.jsonl"), r.path().join("two.jsonl"));
+    for out in [&first, &second] {
+        let (v, code) = json_private(&r, &file, &["export", "--out", out.to_str().unwrap()]);
+        assert_eq!(code, 0, "{v}");
+    }
+    // the meta record on the first line carries the export time; every other line is byte for byte equal
+    let (one, two) = (
+        std::fs::read_to_string(&first).unwrap(),
+        std::fs::read_to_string(&second).unwrap(),
+    );
+    assert_eq!(body(&one), body(&two));
+    let text = one;
+    assert!(
+        text.contains("[redacted] and friends") && text.contains("[redacted] said so"),
+        "{text}"
+    );
+    assert!(!text.to_lowercase().contains("zedwick"), "{text}");
+}
+
+#[test]
+fn strict_fails_on_a_watched_word_and_the_message_never_holds_it() {
+    let r = Repo::initialised();
+    let (_dir, file) = private_file(WATCH_TEXT);
+    r.create_issue("about zedwick", &["--ready"]);
+    let (v, code) = json_private(&r, &file, &["export", "--strict"]);
+    assert_eq!(code, 1, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("title: watched-word") && msg.contains("--strict"),
+        "{msg}"
+    );
+    assert!(!msg.to_lowercase().contains("zedwick"), "{msg}");
+    // the file was still written, with the marker in place of the word
+    let written = std::fs::read_to_string(r.path().join(".factory/issues.jsonl")).unwrap();
+    assert!(
+        written.contains("about [redacted]") && !written.to_lowercase().contains("zedwick"),
+        "{written}"
+    );
+
+    // without a hit the same command passes
+    let clean = Repo::initialised();
+    clean.create_issue("nothing private here", &["--ready"]);
+    let (v, code) = json_private(&clean, &file, &["export", "--strict"]);
+    assert_eq!(
+        (code, &v["result"]["warnings"]),
+        (0, &serde_json::json!([])),
+        "{v}"
+    );
+}
+
+#[test]
+fn an_allowed_address_or_domain_does_not_warn() {
+    let r = Repo::initialised();
+    let a = r.create_issue("mail", &["--ready"]);
+    let body = "me@corp.example, x@team.example, other@corp.example";
+    r.ok(&[
+        "--lane", "human", "issue", "comment", &a, "--type", "FYI", "--body", body,
+    ]);
+
+    // no file: the addresses warn (once per field and kind)
+    let (v, _) = r.json(&["export"]);
+    assert_eq!(kinds_of(&v), [("body".to_string(), "email".to_string())]);
+
+    // with the allow list `other@corp.example` is still not allowed, so --strict fails
+    let (_dir, file) = private_file("allow_emails = [\"me@corp.example\", \"team.example\"]\n");
+    let (v, code) = json_private(&r, &file, &["export", "--strict"]);
+    assert_eq!(code, 1, "{v}");
+
+    // and once every address is on the list the export is clean
+    let all =
+        private_file("allow_emails = [\"me@corp.example\", \"team.example\", \"other@corp.example\"]\n");
+    let (v, code) = json_private(&r, &all.1, &["export", "--strict"]);
+    assert_eq!(
+        (code, &v["result"]["warnings"]),
+        (0, &serde_json::json!([])),
+        "{v}"
+    );
+}
+
+#[test]
+fn the_account_name_is_watched_without_a_file_when_it_has_three_characters() {
+    let r = Repo::initialised();
+    r.create_issue("kimball broke it", &["--ready"]);
+    r.create_issue("jo broke it", &["--ready"]);
+    let run = |name: &str| {
+        let out = r
+            .klobuk()
+            .env("USERNAME", name)
+            .args(["export", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let file = std::fs::read_to_string(r.path().join(".factory/issues.jsonl")).unwrap();
+        (v, file)
+    };
+    let (v, text) = run("kimball");
+    assert!(
+        text.contains("[redacted] broke it") && !text.contains("kimball"),
+        "{text}"
+    );
+    assert_eq!(kinds_of(&v), [("title".to_string(), "watched-word".to_string())]);
+    assert!(!v.to_string().contains("kimball"), "{v}");
+    assert!(text.contains("jo broke it"), "{text}");
+
+    // two characters: not watched, so nothing is hidden
+    let (v, text) = run("jo");
+    assert!(
+        text.contains("kimball broke it") && text.contains("jo broke it"),
+        "{text}"
+    );
+    assert_eq!(kinds_of(&v), []);
+}
+
+#[test]
+fn a_missing_file_changes_nothing() {
+    let r = Repo::initialised();
+    r.create_issue("zedwick stays", &["--ready"]);
+    let dir = tempfile::Builder::new()
+        .prefix("klobuk-private-")
+        .tempdir()
+        .unwrap();
+    let absent = dir.path().join("absent.toml");
+    let (v, code) = json_private(&r, &absent, &["export"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(kinds_of(&v), []);
+    assert_eq!(v["result"]["notices"], serde_json::json!([]));
+    let text = std::fs::read_to_string(r.path().join(".factory/issues.jsonl")).unwrap();
+    assert!(text.contains("zedwick stays"), "{text}");
+}
+
+#[test]
+fn a_broken_file_stops_the_export_and_the_error_quotes_nothing() {
+    let r = Repo::initialised();
+    r.create_issue("quiet", &["--ready"]);
+    for text in [
+        "watch = [zedwick\n",
+        "watch = \"zedwick\"\n",
+        "wacth = [\"zedwick\"]\n",
+    ] {
+        let (_dir, file) = private_file(text);
+        let (v, code) = json_private(&r, &file, &["export"]);
+        assert_eq!(code, 1, "{text}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("private.toml") && msg.contains("not valid"), "{msg}");
+        assert!(!msg.contains("zedwick"), "{msg}");
+    }
+}
+
+#[test]
+fn a_private_file_inside_a_git_work_tree_is_warned_about_by_export() {
+    let r = Repo::initialised();
+    r.create_issue("quiet", &["--ready"]);
+    let inside = r.path().join("private.toml");
+    std::fs::write(&inside, WATCH_TEXT).unwrap();
+    let (v, code) = json_private(&r, &inside, &["export"]);
+    assert_eq!(code, 0, "{v}");
+    let notices = v["result"]["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{v}");
+    assert!(notices[0].as_str().unwrap().contains("git work tree"), "{v}");
+    assert!(!v.to_string().contains("zedwick"), "{v}");
+    let out = r.klobuk_private(&inside).arg("export").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("warning: the private file") && text.contains("git work tree"),
+        "{text}"
+    );
+
+    // outside any repository: nothing to say
+    let (_dir, outside) = private_file(WATCH_TEXT);
+    let (v, _) = json_private(&r, &outside, &["export"]);
+    assert_eq!(v["result"]["notices"], serde_json::json!([]), "{v}");
+}

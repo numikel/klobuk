@@ -1,11 +1,13 @@
 //! Per-invocation context: repository root, config, store and lane.
 
 use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use klobuk_core::{lane, Config, IssueStore};
 use klobuk_store::SqliteStore;
+use serde::Deserialize;
 
 use crate::cli::Cli;
 use crate::commands::hook::ENV_RUN;
@@ -158,6 +160,199 @@ impl ConfigWatch {
     }
 }
 
+// ---- the private file ----
+
+/// Environment variable that replaces the location of the private file. The tests use only this.
+pub const ENV_PRIVATE_FILE: &str = "KLOBUK_PRIVATE_FILE";
+/// Name of the private file inside the configuration directory (`<config dir>/klobuk/`).
+pub const PRIVATE_FILE: &str = "private.toml";
+/// Shortest account name that is watched without being listed: a shorter one would hit ordinary words.
+pub const MIN_ACCOUNT_NAME: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Os {
+    Windows,
+    Mac,
+    Other,
+}
+
+impl Os {
+    fn current() -> Os {
+        if cfg!(windows) {
+            Os::Windows
+        } else if cfg!(target_os = "macos") {
+            Os::Mac
+        } else {
+            Os::Other
+        }
+    }
+}
+
+/// An environment lookup: the name of a variable to its value, `None` when unset or empty.
+type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+fn process_env(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|v| !v.is_empty())
+}
+
+/// The user's configuration directory for klobuk, from the environment alone (no dependency):
+/// `%APPDATA%\klobuk`, `~/Library/Application Support/klobuk`, `$XDG_CONFIG_HOME/klobuk` or
+/// `~/.config/klobuk`. `None` when the variables it needs are not set.
+fn config_dir(os: Os, env: Env) -> Option<PathBuf> {
+    let dir = match os {
+        Os::Windows => PathBuf::from(env("APPDATA")?),
+        Os::Mac => PathBuf::from(env("HOME")?)
+            .join("Library")
+            .join("Application Support"),
+        // the XDG spec ignores a relative `XDG_CONFIG_HOME`
+        Os::Other => match env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            Some(xdg) => xdg,
+            None => PathBuf::from(env("HOME")?).join(".config"),
+        },
+    };
+    Some(dir.join("klobuk"))
+}
+
+/// Where the private file is looked for: `KLOBUK_PRIVATE_FILE` when set, else the configuration directory.
+fn private_path(os: Os, env: Env) -> Option<PathBuf> {
+    match env(ENV_PRIVATE_FILE) {
+        Some(p) => Some(PathBuf::from(p)),
+        None => config_dir(os, env).map(|d| d.join(PRIVATE_FILE)),
+    }
+}
+
+/// The account names of the current user, from the environment, that are long enough to be watched.
+fn account_names(env: Env) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for var in ["USERNAME", "USER", "LOGNAME"] {
+        let Some(v) = env(var) else { continue };
+        let name = v.to_string_lossy().trim().to_string();
+        if name.chars().count() >= MIN_ACCOUNT_NAME && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The file's shape. An unknown key is an error: a typo (`wacth = [...]`) must not switch a list off silently.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PrivateToml {
+    #[serde(default)]
+    watch: Vec<String>,
+    #[serde(default)]
+    allow_emails: Vec<String>,
+}
+
+/// Parses the file. The error names the line and never quotes the file: the toml message can repeat
+/// a value (`invalid type: string "anna"`), and the entries are private.
+fn parse_private(raw: &str) -> Result<PrivateToml, String> {
+    let text = raw.trim_start_matches('\u{feff}');
+    toml::from_str(text).map_err(|e| {
+        let line = e.span().map(|s| {
+            let upto = &text.as_bytes()[..s.start.min(text.len())];
+            upto.iter().filter(|b| **b == b'\n').count() + 1
+        });
+        match line {
+            Some(n) => format!("line {n} is not valid"),
+            None => "the file is not valid".to_string(),
+        }
+    })
+}
+
+fn clean(list: Vec<String>) -> Vec<String> {
+    list.into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// What the owner keeps private: the optional file (outside any repository, one for all projects) and
+/// the account name. `klobuk-core` gets the lists as arguments and reads neither.
+#[derive(Debug, Default)]
+pub struct Private {
+    /// Where the file is looked for; `None` when no variable names a location.
+    pub path: Option<PathBuf>,
+    /// Whether the file exists. A missing file is not an error and changes nothing.
+    pub present: bool,
+    /// The `watch` list of the file.
+    pub file_words: Vec<String>,
+    /// The `allow_emails` list of the file.
+    pub allowed_emails: Vec<String>,
+    /// Account names of the current user that are watched without being listed.
+    pub account: Vec<String>,
+}
+
+impl Private {
+    /// Reads the file the environment points at. Fails on a file that exists but cannot be read or
+    /// parsed: a list that was meant to hide something must not be dropped without a word.
+    pub fn load() -> Result<Private, AppError> {
+        Private::load_with(Os::current(), &process_env)
+    }
+
+    fn load_with(os: Os, env: Env) -> Result<Private, AppError> {
+        let path = private_path(os, env);
+        let mut me = Private {
+            account: account_names(env),
+            path: path.clone(),
+            ..Private::default()
+        };
+        let Some(path) = path else { return Ok(me) };
+        let raw = match std::fs::read(&path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|_| AppError::validation(format!("{}: the file is not UTF-8", path.display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(me),
+            Err(e) => return Err(AppError::io(format!("{}: {e}", path.display()))),
+        };
+        let parsed =
+            parse_private(&raw).map_err(|why| AppError::validation(format!("{}: {why}", path.display())))?;
+        me.present = true;
+        me.file_words = clean(parsed.watch);
+        me.allowed_emails = clean(parsed.allow_emails);
+        Ok(me)
+    }
+
+    /// The words to redact: the listed ones, then the account name.
+    pub fn words(&self) -> Vec<&str> {
+        self.file_words
+            .iter()
+            .chain(&self.account)
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn allowed(&self) -> Vec<&str> {
+        self.allowed_emails.iter().map(String::as_str).collect()
+    }
+
+    /// The path of the file with forward slashes, as the other commands print paths.
+    pub fn display_path(&self) -> Option<String> {
+        self.path.as_ref().map(|p| p.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// A warning when the file exists and lies inside a git work tree: a private list kept there can
+    /// be committed by accident.
+    pub fn repository_warning(&self) -> Option<String> {
+        if !self.present {
+            return None;
+        }
+        let dir = self.path.as_deref()?.parent()?;
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        git::common_dir(dir).ok()?;
+        Some(format!(
+            "the private file {} lies inside a git work tree; a private list must not be kept in a repository, move it out",
+            self.display_path()?
+        ))
+    }
+}
+
 /// The running klobuk binary as a forward-slash path (what workers and hooks call).
 pub fn klobuk_bin() -> String {
     std::env::current_exe()
@@ -267,6 +462,192 @@ mod tests {
         std::fs::write(&fx.cfg, with_parallel(2)).unwrap();
         assert_eq!(watch.refresh(&mut fx.ctx), None);
         assert_eq!(fx.ctx.config.scheduler.max_parallel, 2);
+    }
+
+    // ---- the private file: every test feeds an invented environment, never the real one ----
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, v)| *n == k && !v.is_empty())
+                .map(|(_, v)| OsString::from(*v))
+        }
+    }
+
+    #[test]
+    fn the_configuration_directory_follows_the_system() {
+        // `XDG_CONFIG_HOME` counts only when absolute, and `/ex/xdg` is not on Windows (no drive)
+        const XDG: &str = if cfg!(windows) { r"C:\ex\xdg" } else { "/ex/xdg" };
+        let env = env_of(&[
+            ("APPDATA", "/ex/roaming"),
+            ("HOME", "/ex/home"),
+            ("XDG_CONFIG_HOME", XDG),
+        ]);
+        let want = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(
+            config_dir(Os::Windows, &env),
+            want("/ex/roaming").map(|p| p.join("klobuk"))
+        );
+        assert_eq!(
+            config_dir(Os::Mac, &env),
+            want("/ex/home").map(|p| p.join("Library").join("Application Support").join("klobuk"))
+        );
+        assert_eq!(config_dir(Os::Other, &env), want(XDG).map(|p| p.join("klobuk")));
+    }
+
+    #[test]
+    fn xdg_falls_back_to_dot_config_and_ignores_a_relative_value() {
+        let home_only = env_of(&[("HOME", "/ex/home")]);
+        let dot_config = PathBuf::from("/ex/home").join(".config").join("klobuk");
+        assert_eq!(config_dir(Os::Other, &home_only), Some(dot_config.clone()));
+        let relative = env_of(&[("HOME", "/ex/home"), ("XDG_CONFIG_HOME", "rel/dir")]);
+        assert_eq!(config_dir(Os::Other, &relative), Some(dot_config));
+        let blank = env_of(&[("HOME", "/ex/home"), ("XDG_CONFIG_HOME", "")]);
+        assert!(config_dir(Os::Other, &blank).is_some());
+    }
+
+    #[test]
+    fn without_the_variables_there_is_no_directory_and_no_file() {
+        let none = env_of(&[]);
+        for os in [Os::Windows, Os::Mac, Os::Other] {
+            assert_eq!(config_dir(os, &none), None);
+            assert_eq!(private_path(os, &none), None);
+        }
+        let loaded = Private::load_with(Os::Windows, &none).unwrap();
+        assert!(!loaded.present && loaded.path.is_none());
+    }
+
+    #[test]
+    fn the_override_variable_wins_over_the_directory() {
+        let env = env_of(&[
+            ("APPDATA", "/ex/roaming"),
+            (ENV_PRIVATE_FILE, "/ex/elsewhere/mine.toml"),
+        ]);
+        assert_eq!(
+            private_path(Os::Windows, &env),
+            Some(PathBuf::from("/ex/elsewhere/mine.toml"))
+        );
+        let plain = env_of(&[("APPDATA", "/ex/roaming")]);
+        assert_eq!(
+            private_path(Os::Windows, &plain),
+            Some(PathBuf::from("/ex/roaming").join("klobuk").join(PRIVATE_FILE))
+        );
+    }
+
+    #[test]
+    fn the_account_name_is_watched_from_three_characters_up() {
+        let names = |env: &dyn Fn(&str) -> Option<OsString>| account_names(env);
+        assert_eq!(names(&env_of(&[("USERNAME", "kim")])), ["kim"]);
+        assert!(names(&env_of(&[("USERNAME", "jo"), ("USER", " ab ")])).is_empty());
+        assert!(names(&env_of(&[("USERNAME", "   ")])).is_empty());
+        assert!(names(&env_of(&[])).is_empty());
+        // both variables, the same name once; three letters of a non-ASCII name count as three
+        assert_eq!(
+            names(&env_of(&[
+                ("USERNAME", "zoë"),
+                ("USER", "zoë"),
+                ("LOGNAME", "bo")
+            ])),
+            ["zoë"]
+        );
+        assert_eq!(
+            names(&env_of(&[("USERNAME", "ann"), ("USER", "bob")])),
+            ["ann", "bob"]
+        );
+    }
+
+    fn load_text(text: &str) -> (tempfile::TempDir, Result<Private, AppError>) {
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-private-")
+            .tempdir()
+            .unwrap();
+        let file = dir.path().join("p.toml");
+        std::fs::write(&file, text).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let env = move |k: &str| (k == ENV_PRIVATE_FILE).then(|| OsString::from(path.clone()));
+        let loaded = Private::load_with(Os::Other, &env);
+        (dir, loaded)
+    }
+
+    #[test]
+    fn a_file_gives_two_lists_with_blank_entries_dropped() {
+        let (_dir, loaded) = load_text(
+            "watch = [\"anna\", \"  \", \" kowalczyk \"]\nallow_emails = [\"me@corp.example\", \"corp.example\"]\n",
+        );
+        let p = loaded.unwrap();
+        assert!(p.present);
+        assert_eq!(p.file_words, ["anna", "kowalczyk"]);
+        assert_eq!(p.allowed_emails, ["me@corp.example", "corp.example"]);
+    }
+
+    #[test]
+    fn either_list_may_be_missing_and_a_bom_is_ignored() {
+        let (_d, loaded) = load_text("\u{feff}watch = [\"anna\"]\n");
+        let p = loaded.unwrap();
+        assert_eq!((p.file_words.len(), p.allowed_emails.len()), (1, 0));
+        let (_d, loaded) = load_text("");
+        let p = loaded.unwrap();
+        assert!(p.present && p.file_words.is_empty() && p.allowed_emails.is_empty());
+    }
+
+    #[test]
+    fn a_missing_file_is_not_an_error_and_holds_nothing() {
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-private-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("absent.toml").to_string_lossy().into_owned();
+        let env = move |k: &str| (k == ENV_PRIVATE_FILE).then(|| OsString::from(path.clone()));
+        let p = Private::load_with(Os::Other, &env).unwrap();
+        assert!(!p.present && p.file_words.is_empty() && p.allowed_emails.is_empty());
+        assert!(p.path.is_some());
+        assert_eq!(p.repository_warning(), None, "no file, nothing to warn about");
+    }
+
+    /// The error names the line and nothing from the file, whatever toml says about the value.
+    #[test]
+    fn a_bad_file_fails_with_a_line_number_and_never_quotes_an_entry() {
+        for text in [
+            "watch = \"hunter\"\n",
+            "allow_emails = [\"ok@corp.example\"]\nwatch = [hunter\n",
+            "wacth = [\"hunter\"]\n",
+            "watch = [1, \"hunter\"]\n",
+            "watch = [\"hunter\"\n",
+        ] {
+            let (_d, loaded) = load_text(text);
+            let msg = loaded.unwrap_err().to_string();
+            assert!(
+                !msg.contains("hunter") && !msg.contains("ok@corp"),
+                "{text:?}: {msg}"
+            );
+            assert!(msg.contains("p.toml") && msg.contains("not valid"), "{msg}");
+        }
+        let (_d, loaded) = load_text("allow_emails = []\nwatch = [hunter\n");
+        assert!(loaded.unwrap_err().to_string().contains("line 2"));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_read_is_an_error_not_an_empty_list() {
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-private-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().to_string_lossy().into_owned(); // a directory
+        let env = move |k: &str| (k == ENV_PRIVATE_FILE).then(|| OsString::from(path.clone()));
+        assert!(Private::load_with(Os::Other, &env).is_err());
+    }
+
+    #[test]
+    fn words_are_the_listed_ones_then_the_account_name() {
+        let p = Private {
+            file_words: vec!["anna".into()],
+            account: vec!["kim".into()],
+            allowed_emails: vec!["a@b.example".into()],
+            ..Private::default()
+        };
+        assert_eq!(p.words(), ["anna", "kim"]);
+        assert_eq!(p.allowed(), ["a@b.example"]);
     }
 
     #[test]

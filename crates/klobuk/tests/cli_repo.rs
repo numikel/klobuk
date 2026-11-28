@@ -474,3 +474,147 @@ fn a_new_repository_defaults_to_kb_and_a_config_that_says_asf_keeps_asf() {
     assert_eq!(old.ok(&["issue", "create", "--title", "x"])["id"], "asf-1");
     old.ok(&["repo", "doctor"]);
 }
+
+// ---- doctor and the private file (asf-236); the words and the account name are invented ----
+
+/// `repo doctor --json` with the private file at `file` (or none): the exit code, the `private` check
+/// and the whole output, so a test can prove that no entry was printed.
+fn doctor_private(r: &Repo, file: Option<&std::path::Path>) -> (Option<i32>, serde_json::Value, String) {
+    let mut c = r.klobuk();
+    if let Some(f) = file {
+        c.env(common::ENV_PRIVATE_FILE, f);
+    }
+    let out = c.args(["repo", "doctor", "--json"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    let private = check(&v["result"], "private").clone();
+    (out.status.code(), private, text)
+}
+
+fn private_in_tempdir(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("klobuk-private-")
+        .tempdir()
+        .unwrap();
+    let file = dir.path().join("private.toml");
+    std::fs::write(&file, text).unwrap();
+    (dir, file)
+}
+
+#[test]
+fn doctor_says_there_is_no_private_file_when_there_is_none() {
+    let r = Repo::initialised();
+    let (code, c, _) = doctor_private(&r, None);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        (c["ok"].as_bool(), c["required"].as_bool()),
+        (Some(true), Some(false)),
+        "{c}"
+    );
+    let d = c["detail"].as_str().unwrap();
+    assert!(
+        d.contains("no private file at") && d.contains("no-private-file.toml"),
+        "{d}"
+    );
+    assert!(
+        d.contains("account name not watched"),
+        "no account in the test environment: {d}"
+    );
+}
+
+#[test]
+fn doctor_reports_the_private_file_path_and_counts_but_never_an_entry() {
+    let r = Repo::initialised();
+    let (_dir, file) =
+        private_in_tempdir("watch = [\"zedwick\", \"quillan\"]\nallow_emails = [\"zed@corp.example\"]\n");
+    let (code, c, text) = doctor_private(&r, Some(&file));
+    assert_eq!(code, Some(0));
+    assert_eq!(c["ok"], true, "{c}");
+    let d = c["detail"].as_str().unwrap();
+    let path = file.to_string_lossy().replace('\\', "/");
+    assert!(d.starts_with(&path), "the path comes first: {d}");
+    assert!(
+        d.contains("2 watched word(s)") && d.contains("1 allowed e-mail entr"),
+        "{d}"
+    );
+    for entry in ["zedwick", "quillan", "zed@corp", "corp.example"] {
+        assert!(!text.contains(entry), "{entry} printed: {text}");
+    }
+    // the human output has the same line
+    let out = r.klobuk_private(&file).args(["repo", "doctor"]).output().unwrap();
+    let human = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        human.contains("2 watched word(s)") && !human.contains("zedwick"),
+        "{human}"
+    );
+}
+
+#[test]
+fn doctor_says_whether_the_account_name_is_watched() {
+    let r = Repo::initialised();
+    for (name, word) in [
+        ("kimball", "account name watched"),
+        ("jo", "account name not watched"),
+    ] {
+        let out = r
+            .klobuk()
+            .env("USERNAME", name)
+            .args(["repo", "doctor", "--json"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        let d = check(&v["result"], "private")["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(d.contains(word), "{d}");
+        if name.len() > 3 {
+            // (a two-letter name could occur in the random temp path)
+            assert!(!text.contains(name), "the account name is never printed: {text}");
+        }
+    }
+}
+
+#[test]
+fn doctor_warns_when_the_private_file_lies_inside_a_git_work_tree() {
+    let r = Repo::initialised();
+    let inside = r.path().join("private.toml");
+    std::fs::write(&inside, "watch = [\"zedwick\"]\n").unwrap();
+    let (code, c, text) = doctor_private(&r, Some(&inside));
+    assert_eq!(code, Some(0), "advisory only: {text}");
+    assert_eq!(
+        (c["ok"].as_bool(), c["required"].as_bool()),
+        (Some(false), Some(false)),
+        "{c}"
+    );
+    let d = c["detail"].as_str().unwrap();
+    assert!(
+        d.contains("git work tree") && d.contains("must not be kept in a repository"),
+        "{d}"
+    );
+    assert!(
+        d.contains("1 watched word(s)") && !text.contains("zedwick"),
+        "{text}"
+    );
+
+    // outside any repository the same file is fine
+    let (_dir, outside) = private_in_tempdir("watch = [\"zedwick\"]\n");
+    let (_, c, _) = doctor_private(&r, Some(&outside));
+    assert_eq!(c["ok"], true, "{c}");
+}
+
+#[test]
+fn doctor_flags_an_unreadable_private_file_without_quoting_it() {
+    let r = Repo::initialised();
+    let (_dir, file) = private_in_tempdir("watch = [zedwick\n");
+    let (code, c, text) = doctor_private(&r, Some(&file));
+    assert_eq!(code, Some(0), "advisory only: {text}");
+    assert_eq!(
+        (c["ok"].as_bool(), c["required"].as_bool()),
+        (Some(false), Some(false)),
+        "{c}"
+    );
+    assert!(c["detail"].as_str().unwrap().contains("not valid"), "{c}");
+    assert!(!text.contains("zedwick"), "{text}");
+}

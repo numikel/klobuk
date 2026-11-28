@@ -7,6 +7,9 @@ use assert_cmd::prelude::*;
 use serde_json::Value;
 use tempfile::TempDir;
 
+/// The variable that replaces the location of the private watch-list file.
+pub const ENV_PRIVATE_FILE: &str = "KLOBUK_PRIVATE_FILE";
+
 /// A temporary git repository (no spaces in path) with `klobuk` available.
 pub struct Repo {
     pub dir: TempDir,
@@ -49,6 +52,20 @@ impl Repo {
         c.env_remove("KLOBUK_ISSUE");
         c.env_remove("KLOBUK_RUN");
         c.env_remove("KLOBUK_LANE");
+        // No test reads a real private file or watches the real account name: the file path points at
+        // a file that does not exist and the account variables are gone. A test that needs either sets
+        // them again on the command it builds.
+        c.env(ENV_PRIVATE_FILE, self.path().join("no-private-file.toml"));
+        for account in ["USERNAME", "USER", "LOGNAME"] {
+            c.env_remove(account);
+        }
+        c
+    }
+
+    /// Like `klobuk()` but with the private file at `file` (the override variable, as in production).
+    pub fn klobuk_private(&self, file: &Path) -> Command {
+        let mut c = self.klobuk();
+        c.env(ENV_PRIVATE_FILE, file);
         c
     }
 
