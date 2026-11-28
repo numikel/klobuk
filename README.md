@@ -695,6 +695,10 @@ stored token.
    Linux, then waits for a required reviewer of the `release` environment: approve it in the
    Actions tab.
 
+## Security
+
+To report a vulnerability, follow [SECURITY.md](SECURITY.md).
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE).
