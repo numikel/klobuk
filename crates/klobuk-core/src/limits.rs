@@ -86,12 +86,43 @@ impl Reading {
         self.window(kind).filter(|w| w.resets_at > now)
     }
 
+    /// The window of `kind` when it says something at `now`: it has not reset, and it is either not
+    /// older than the maximum age of `cfg` or at its level (use only grows within a window, so an old
+    /// "used up" is still true).
+    pub fn counted(&self, kind: WindowKind, cfg: &LimitsCfg, now: i64) -> Option<Window> {
+        self.valid(kind, now).filter(|w| {
+            at_level(w, reserve(cfg, kind))
+                || now - w.observed_at <= i64::from(cfg.max_reading_age_minutes) * 60
+        })
+    }
+
+    /// When the newest of the windows was read.
+    pub fn observed_at(&self) -> Option<i64> {
+        [self.five_hour, self.seven_day]
+            .into_iter()
+            .flatten()
+            .map(|w| w.observed_at)
+            .max()
+    }
+
     pub fn set(&mut self, kind: WindowKind, window: Window) {
         match kind {
             WindowKind::FiveHour => self.five_hour = Some(window),
             WindowKind::Weekly => self.seven_day = Some(window),
         }
     }
+}
+
+fn reserve(cfg: &LimitsCfg, kind: WindowKind) -> u32 {
+    match kind {
+        WindowKind::FiveHour => cfg.five_hour_reserve_pct,
+        WindowKind::Weekly => cfg.weekly_reserve_pct,
+    }
+}
+
+/// Whether the use of `w` has reached 100 minus `reserve`; never with the brake off (`0`).
+fn at_level(w: &Window, reserve: u32) -> bool {
+    reserve > 0 && w.used_percentage >= 100.0 - f64::from(reserve)
 }
 
 /// Why the loop is paused.
@@ -134,22 +165,18 @@ impl Brake {
 /// off; with both off nothing is ever held back. With both windows at their level the one that resets
 /// later is reported: that is when the loop goes on.
 pub fn judge(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Brake {
-    let reserves = [
-        (WindowKind::FiveHour, cfg.five_hour_reserve_pct),
-        (WindowKind::Weekly, cfg.weekly_reserve_pct),
-    ];
-    if reserves.iter().all(|(_, r)| *r == 0) {
+    let kinds = [WindowKind::FiveHour, WindowKind::Weekly];
+    if kinds.iter().all(|k| reserve(cfg, *k) == 0) {
         return Brake::Open;
     }
     let mut known = false;
     let mut pause: Option<Pause> = None;
-    for (kind, reserve) in reserves {
-        let Some(w) = reading.and_then(|r| r.valid(kind, now)) else {
+    for kind in kinds {
+        let Some(w) = reading.and_then(|r| r.counted(kind, cfg, now)) else {
             continue;
         };
         known = true;
-        let reached = reserve > 0 && w.used_percentage >= 100.0 - f64::from(reserve);
-        if reached && pause.is_none_or(|p| w.resets_at > p.resets_at) {
+        if at_level(&w, reserve(cfg, kind)) && pause.is_none_or(|p| w.resets_at > p.resets_at) {
             pause = Some(Pause {
                 window: kind,
                 used_percentage: w.used_percentage,
@@ -221,7 +248,8 @@ pub fn reset_in_message(line: &str, now: OffsetDateTime) -> Option<i64> {
         .map(OffsetDateTime::unix_timestamp)
 }
 
-/// `epoch` in the offset of `now`: `16:05` on the same day, else `2030-03-04 00:00`.
+/// `epoch` in the offset of `now`: `16:05` on the same day, else `03-04 00:00` (no window lasts longer
+/// than a week; the short form leaves room for the reading's age on the TUI's header line).
 pub fn local_time(epoch: i64, now: OffsetDateTime) -> String {
     let Ok(t) = OffsetDateTime::from_unix_timestamp(epoch) else {
         return "at an unknown time".into();
@@ -231,7 +259,7 @@ pub fn local_time(epoch: i64, now: OffsetDateTime) -> String {
     if t.date() == now.date() {
         clock
     } else {
-        format!("{}-{:02}-{:02} {clock}", t.year(), u8::from(t.month()), t.day())
+        format!("{:02}-{:02} {clock}", u8::from(t.month()), t.day())
     }
 }
 

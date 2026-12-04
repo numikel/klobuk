@@ -89,6 +89,7 @@ fn each_window_has_its_own_reserve_and_zero_turns_it_off() {
     let cfg = |five, week| LimitsCfg {
         five_hour_reserve_pct: five,
         weekly_reserve_pct: week,
+        ..LimitsCfg::default()
     };
     let r = reading(Some(80.0), Some(80.0));
     assert_eq!(judge(Some(&r), &cfg(10, 10), NOW), Brake::Open);
@@ -127,7 +128,9 @@ fn with_both_windows_at_their_level_the_later_reset_is_the_one_waited_for() {
 
 #[test]
 fn a_window_whose_reset_has_passed_is_void() {
-    let r = reading(Some(100.0), Some(10.0));
+    let mut r = reading(Some(100.0), Some(10.0));
+    // read just before the first reset, so that age plays no part here
+    r.seven_day.as_mut().unwrap().observed_at = LATER - 5;
     assert_eq!(judge(Some(&r), &LimitsCfg::default(), LATER), Brake::Open);
     assert_eq!(
         judge(Some(&r), &LimitsCfg::default(), LATER - 1),
@@ -275,7 +278,7 @@ fn the_pause_says_the_window_its_use_and_the_local_reset_time() {
     );
     assert_eq!(
         pause_text(&p(WindowKind::Weekly, datetime!(2030-03-04 00:00 +2)), now),
-        "paused for usage limits: weekly window 92% used, resets 2030-03-04 00:00"
+        "paused for usage limits: weekly window 92% used, resets 03-04 00:00"
     );
 }
 
@@ -305,4 +308,39 @@ fn a_session_limit_is_never_waited_for_longer_than_its_window() {
         ),
         datetime!(2030-03-04 00:00 +2).unix_timestamp()
     );
+}
+
+#[test]
+fn a_reading_just_under_the_maximum_age_counts_and_just_over_it_does_not() {
+    let cfg = LimitsCfg::default();
+    assert_eq!(cfg.max_reading_age_minutes, 5);
+    let seen_ago = |used: f64, age: i64| Reading {
+        five_hour: Some(Window {
+            used_percentage: used,
+            resets_at: LATER,
+            observed_at: NOW - age,
+        }),
+        seven_day: None,
+    };
+    let at = |used, age| judge(Some(&seen_ago(used, age)), &cfg, NOW);
+    assert_eq!(at(20.0, 299), Brake::Open);
+    assert_eq!(at(20.0, 300), Brake::Open, "not older than five minutes");
+    assert_eq!(at(20.0, 301), Brake::NoReading);
+    // a window at its level stays true until it resets: use only grows within a window
+    assert_eq!(at(95.0, 301), paused(WindowKind::FiveHour, 95.0, LATER));
+    assert_eq!(at(95.0, 3_000), paused(WindowKind::FiveHour, 95.0, LATER));
+
+    let longer = LimitsCfg {
+        max_reading_age_minutes: 10,
+        ..LimitsCfg::default()
+    };
+    assert_eq!(judge(Some(&seen_ago(20.0, 301)), &longer, NOW), Brake::Open);
+}
+
+#[test]
+fn the_maximum_age_must_be_at_least_a_minute() {
+    let c = Config::from_toml("[limits]\nmax_reading_age_minutes = 1\n").unwrap();
+    assert_eq!(c.limits.max_reading_age_minutes, 1);
+    assert!(Config::from_toml("[limits]\nmax_reading_age_minutes = 0\n").is_err());
+    assert!(Config::default_toml().contains("max_reading_age_minutes = 5"));
 }

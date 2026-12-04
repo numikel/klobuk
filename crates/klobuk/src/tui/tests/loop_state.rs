@@ -2,6 +2,7 @@
 //! row of the Now view.
 
 use super::*;
+use crate::ctx::LimitsLine;
 use crate::tui::snapshot::LoopInfo;
 use klobuk_store::serve_pulse::{LoopState, PulseWait, ServeMode};
 
@@ -116,6 +117,42 @@ fn a_paused_loop_gets_a_second_header_line_that_says_why() {
     );
     let (_, m) = cell_style(&a, "paused for usage limits", "weekly");
     assert!(!m.contains(Modifier::DIM), "{m:?}");
+}
+
+#[test]
+fn the_second_header_line_shows_the_limits_with_their_age_or_says_unknown() {
+    for text in [
+        "limits: 5-hour 42% · weekly 17% · read 40 s ago",
+        "limits: unknown (last reading 12 min old)",
+        "limits: unknown (no reading)",
+    ] {
+        let mut s = with_loop(snapshot(), running(ServeMode::Dispatch, 4), ServeMode::Dispatch);
+        s.limits = Some(LimitsLine {
+            text: text.into(),
+            age: None,
+        });
+        let frame = render_to_text(&app_on(View::Board, s), 80, 24);
+        assert_eq!(line_of(&frame, 1), format!(" {text}"), "{frame}");
+        assert!(line_of(&frame, 2).contains("[2] Board"), "{frame}");
+    }
+}
+
+#[test]
+fn a_paused_header_line_keeps_the_age_and_fits_80_columns() {
+    let pause = "paused for usage limits: 5-hour window 93% used, resets 14:05";
+    let state = LoopState::Running {
+        mode: ServeMode::Dispatch,
+        age_s: 4,
+        waiting: Vec::new(),
+        paused: Some(pause.into()),
+    };
+    let mut s = with_loop(snapshot(), state, ServeMode::Dispatch);
+    s.limits = Some(LimitsLine {
+        text: "limits: 5-hour 93% · read 2 min ago".into(),
+        age: Some("2 min".into()),
+    });
+    let frame = render_to_text(&app_on(View::Board, s), 80, 24);
+    assert_eq!(line_of(&frame, 1), format!(" {pause} · 2 min old"), "{frame}");
 }
 
 #[test]

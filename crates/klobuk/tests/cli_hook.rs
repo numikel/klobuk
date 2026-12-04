@@ -488,3 +488,33 @@ fn status_records_both_usage_windows_in_the_file_every_repository_shares() {
         .collect();
     assert_eq!(left, ["limits.json"], "no temporary file stays behind");
 }
+
+#[test]
+fn a_status_line_refresh_that_spent_nothing_is_no_sign_of_life() {
+    let f = fixture(None);
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    let status = |cost: f64| {
+        serde_json::json!({
+            "cost": { "total_cost_usd": cost },
+            "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300 }
+        })
+    };
+    let seen = |at: Option<&str>| {
+        if let Some(at) = at {
+            let patch = RunPatch {
+                last_seen_at: Some(at.into()),
+                ..RunPatch::default()
+            };
+            store(&f).update_run(&f.run_id, &patch).unwrap();
+        }
+        store(&f).get_run(&f.run_id).unwrap().unwrap().last_seen_at
+    };
+    hook(&f.wt, "status", &env, &status(0.5));
+    let long_ago = "2020-01-01T00:00:00Z";
+    seen(Some(long_ago));
+    // the timer of `refreshInterval`: the same numbers again
+    hook(&f.wt, "status", &env, &status(0.5));
+    assert_eq!(seen(None).as_deref(), Some(long_ago));
+    hook(&f.wt, "status", &env, &status(0.6));
+    assert_ne!(seen(None).as_deref(), Some(long_ago));
+}

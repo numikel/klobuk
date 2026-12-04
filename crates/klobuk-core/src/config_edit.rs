@@ -39,6 +39,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "limits.weekly_reserve_pct",
         "percent of the account's weekly usage window to leave unused (0 to 50): at 100 minus this the loop pauses until the window resets; 0 turns this brake off",
     ),
+    (
+        "limits.max_reading_age_minutes",
+        "minutes after which a usage reading counts as unknown (>= 1); a window at its level still holds the loop until it resets",
+    ),
     ("scheduler.max_parallel", "workers running at the same time"),
     ("review.required", "run a read-only reviewer before every merge"),
     (
@@ -159,6 +163,7 @@ const APPLIES: &[(&str, Applies)] = &[
     // `Ctx::brake` judges the reading against the refreshed config at every check
     ("limits.five_hour_reserve_pct", Applies::NextTick),
     ("limits.weekly_reserve_pct", Applies::NextTick),
+    ("limits.max_reading_age_minutes", Applies::NextTick),
     ("scheduler.max_parallel", Applies::NextTick),
     ("review.required", Applies::NextTick),
     ("review.max_rounds", Applies::NextTick),
@@ -350,6 +355,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Budgets,
         kind: FieldKind::Number,
         help: "the same for the weekly window (0: off)",
+    },
+    ConfigField {
+        key: "limits.max_reading_age_minutes",
+        label: "Reading age (min)",
+        group: ConfigGroup::Budgets,
+        kind: FieldKind::Number,
+        help: "older usage readings count as unknown",
     },
     ConfigField {
         key: "scheduler.max_parallel",

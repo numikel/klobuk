@@ -409,6 +409,9 @@ pub struct LimitsCfg {
     pub five_hour_reserve_pct: u32,
     /// Percent of the weekly window that stays unused (0 to 50); `0` turns its brake off.
     pub weekly_reserve_pct: u32,
+    /// A window read longer ago than this (>= 1) counts as unknown, unless it was at its level: that
+    /// stays true until the window resets.
+    pub max_reading_age_minutes: u32,
 }
 
 /// The largest reserve: more would leave the factory less than half of a window.
@@ -419,6 +422,7 @@ impl Default for LimitsCfg {
         LimitsCfg {
             five_hour_reserve_pct: 10,
             weekly_reserve_pct: 10,
+            max_reading_age_minutes: 5,
         }
     }
 }
@@ -532,6 +536,7 @@ interval_s = 10           # seconds between ticks; >= 1
 [limits]                  # the account's subscription limits, as factory sessions report them; shared with everything else on the account
 five_hour_reserve_pct = 10 # percent of the 5-hour window that stays unused (0 to 50): at 100 minus this, `klobuk serve` starts and sends nothing until the window resets; 0 turns this brake off
 weekly_reserve_pct = 10   # the same for the weekly window
+max_reading_age_minutes = 5 # a reading older than this counts as unknown (one session at a time); a window at its level still holds the loop until it resets
 "#;
 
 impl Config {
@@ -655,6 +660,11 @@ impl Config {
                     "limits.{key} must be between 0 and {MAX_RESERVE_PCT}"
                 )));
             }
+        }
+        if self.limits.max_reading_age_minutes == 0 {
+            return Err(ConfigError::Invalid(
+                "limits.max_reading_age_minutes must be >= 1".into(),
+            ));
         }
         if !matches!(self.merge.target.as_str(), "local" | "github") {
             return Err(ConfigError::Invalid(format!(

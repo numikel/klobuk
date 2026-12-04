@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use klobuk_core::config::LimitsCfg;
 use klobuk_core::limits::{local_time, WindowKind};
 use klobuk_core::{is_valid_prefix, Config, IssueFilter, IssueStore, Status};
 use klobuk_store::serve_pulse::fmt_age;
@@ -163,10 +164,12 @@ struct WindowStatus {
     age_s: i64,
     /// The window has reset since: the reading no longer counts.
     reset_passed: bool,
+    /// The reading says something now (not reset, and young enough or at its level).
+    known: bool,
 }
 
 /// Both windows of the reading on disk, as far as it has them, and the line that says the same.
-fn usage() -> (Option<BTreeMap<&'static str, WindowStatus>>, String) {
+fn usage(cfg: &LimitsCfg) -> (Option<BTreeMap<&'static str, WindowStatus>>, String) {
     let now = ctx::local_now();
     let unix = now.unix_timestamp();
     let Some(reading) = ctx::limits_path().and_then(|p| ctx::read_limits(&p)) else {
@@ -201,13 +204,23 @@ fn usage() -> (Option<BTreeMap<&'static str, WindowStatus>>, String) {
                 resets_at: w.resets_at,
                 age_s,
                 reset_passed,
+                known: reading.counted(kind, cfg, unix).is_some(),
             },
         );
     }
     if windows.is_empty() {
         return (None, "usage limits: no reading".into());
     }
-    (Some(windows), format!("usage limits: {}", lines.join("; ")))
+    let unknown = if windows.values().any(|w| w.known) {
+        String::new()
+    } else {
+        let line = ctx::limits_line(Some(&reading), cfg, unix);
+        format!("{}; ", line.text.trim_start_matches("limits: "))
+    };
+    (
+        Some(windows),
+        format!("usage limits: {unknown}{}", lines.join("; ")),
+    )
 }
 
 fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
@@ -218,7 +231,7 @@ fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
         *counts.entry(i.status.to_string()).or_default() += 1;
     }
     let claims = ctx.store.active_claims()?.len();
-    let (limits, usage_line) = usage();
+    let (limits, usage_line) = usage(&ctx.config.limits);
     let res = StatusResult {
         root: ctx.root.to_string_lossy().replace('\\', "/"),
         prefix: repo.id_prefix.clone(),

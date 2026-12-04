@@ -2627,3 +2627,51 @@ fn a_limit_message_pauses_the_whole_loop() {
         "{res}"
     );
 }
+
+#[test]
+fn worker_and_reviewer_status_lines_refresh_at_least_once_a_minute() {
+    let repo = Repo::initialised();
+    let a = finished_for_review(&repo);
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    for id in [a, reviewer_of(&repo)] {
+        let path = repo
+            .path()
+            .join(".worktrees")
+            .join(&id)
+            .join(".factory/runs")
+            .join(&id)
+            .join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(settings["statusLine"]["type"], "command", "{id}");
+        assert_eq!(settings["statusLine"]["refreshInterval"], 60, "{id}");
+    }
+}
+
+#[test]
+fn an_old_reading_below_the_level_is_unknown_and_an_old_one_at_the_level_still_pauses() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
+    let read_ago = |used: f64, age: i64| {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let window = serde_json::json!({
+            "used_percentage": used, "resets_at": now + 3_600, "observed_at": now - age
+        });
+        usage_file(&repo, &serde_json::json!({ "five_hour": window }).to_string());
+    };
+    let dispatch = || repo.ok(&["serve", "--once", "--dispatch"]);
+
+    read_ago(95.0, 1_800);
+    let res = dispatch();
+    assert_eq!(res["started"], serde_json::json!([]), "{res}");
+    assert!(res["paused"].is_string(), "{res}");
+    // old and below the level: unknown, so one session although two slots are free
+    read_ago(10.0, 360);
+    let res = dispatch();
+    assert_eq!(res["started"], serde_json::json!([a]), "{res}");
+    assert!(res["paused"].is_null(), "{res}");
+    assert_eq!(dispatch()["started"], serde_json::json!([]));
+}

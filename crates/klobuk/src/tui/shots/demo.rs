@@ -8,6 +8,7 @@ use klobuk_core::config::GateWhen;
 use klobuk_core::*;
 use klobuk_store::serve_pulse::{LoopState, ServeMode};
 
+use crate::ctx::LimitsLine;
 use crate::tui::app::{App, View};
 use crate::tui::chrome::render_to_buffer;
 use crate::tui::snapshot::{config_rows, GateInfo, LoopInfo, Snapshot};
@@ -287,6 +288,10 @@ pub fn snapshot() -> Snapshot {
             },
             mode: ServeMode::Dispatch,
         }),
+        limits: Some(LimitsLine {
+            text: "limits: 5-hour 42% · weekly 17% · read 40 s ago".into(),
+            age: Some("40 s".into()),
+        }),
         ..Snapshot::default()
     };
     snap.derive();
@@ -308,21 +313,21 @@ const SHOTS: [Shot; 3] = [
         file: "board.svg",
         title: "The Board view of klobuk: a kanban of ten demo tasks, one of them waiting for an answer",
         view: View::Board,
-        rows: 20,
+        rows: 21,
         keys: "ll",
     },
     Shot {
         file: "now.svg",
         title: "The Now view of klobuk: one question for the human, two running workers and what comes next",
         view: View::Now,
-        rows: 20,
+        rows: 21,
         keys: "",
     },
     Shot {
         file: "queue.svg",
         title: "The Queue view of klobuk: a branch in the gates of the merge queue and one merged today",
         view: View::Queue,
-        rows: 22,
+        rows: 23,
         keys: "",
     },
 ];

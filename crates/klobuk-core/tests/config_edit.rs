@@ -806,3 +806,19 @@ fn the_two_reserves_are_budget_fields_with_default_ten_and_a_range_of_0_to_50() 
         }
     }
 }
+
+#[test]
+fn the_maximum_reading_age_is_a_budget_field_of_at_least_a_minute() {
+    let key = "limits.max_reading_age_minutes";
+    let f = fields().iter().find(|f| f.key == key).unwrap();
+    assert_eq!(
+        (f.label, f.group, f.kind),
+        ("Reading age (min)", ConfigGroup::Budgets, FieldKind::Number)
+    );
+    assert_eq!(f.default_value().as_deref(), Some("5"));
+    assert_eq!(applies(key), Applies::NextTick);
+    assert!(set_key("", key, "1").is_ok());
+    for bad in ["0", "-1", "soon"] {
+        assert!(set_key("", key, bad).is_err(), "{bad}");
+    }
+}

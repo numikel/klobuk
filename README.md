@@ -322,6 +322,7 @@ alone can use both up. `klobuk serve` therefore keeps a reserve of each:
 | --- | --- | --- |
 | `limits.five_hour_reserve_pct` | `10` | Percent of the 5-hour window that stays unused (0 to 50; `0` turns this brake off) |
 | `limits.weekly_reserve_pct` | `10` | The same for the weekly window |
+| `limits.max_reading_age_minutes` | `5` | A reading older than this counts as unknown (at least 1) |
 
 When a window's use reaches 100 minus its reserve, the loop pauses until that window resets and
 then goes on by itself. During the pause it starts no worker or reviewer, sends no review findings,
@@ -330,7 +331,7 @@ Verifications and queue gates wait too, because their failure would go back to a
 sessions finish their turn, and an already approved branch may still merge. A session that stops on
 `You've hit your session limit` or `You've hit your weekly limit` stays `working` and gets one short
 continue message after the reset. `serve` says `paused for usage limits` with the window, its use
-and the local reset time, the TUI adds a second header line with the same, `klobuk repo status`
+and the local reset time, the TUI shows the same on its second header line, `klobuk repo status`
 shows the latest reading and its age, and you are notified once when the pause starts and once when
 it ends. `--until-done` keeps waiting through a pause.
 
@@ -340,11 +341,20 @@ runs as `klobuk hook status`. klobuk keeps the latest reading in `limits.json` n
 file (see [What the export keeps out of git](#what-the-export-keeps-out-of-git)), one file for all
 repositories of your user. It reads nothing from the network and no credentials.
 
+The factory's sessions set `refreshInterval` to 60 seconds, so Claude Code also runs the command
+while a session only waits. What it passes then is what the session last received: the documentation
+does not promise newer limit numbers without a new response.
+
+The TUI's second header line shows the latest percentages and the age of the reading, or
+`limits: unknown`. A reading older than `max_reading_age_minutes` is unknown, with one exception: a
+window that was at its level keeps the loop paused until it resets, because use only grows within a
+window.
+
 - **The limits are shared** with everything else on the account, your own Claude sessions included.
 - **The brake works only while factory sessions report.** What you use elsewhere is seen with the
   next report of a factory session, not before.
-- **Without a valid reading** (a fresh machine, or every window past its reset) the loop starts at
-  most one session at a time, whatever `max_parallel` says, until a session reports. Claude Code
+- **Without a valid reading** (a fresh machine, every window past its reset, or an old reading
+  below the level) the loop starts at most one session at a time, whatever `max_parallel` says, until a session reports. Claude Code
   sends no `rate_limits` to API-key users: set both reserves to `0` there, which turns the brake and
   this rule off.
 
@@ -578,6 +588,7 @@ max_parallel = 2          # reviewers running at once; the next verified item wa
 [limits]                  # the account's subscription limits, see "Usage limits"
 five_hour_reserve_pct = 10 # percent of the 5-hour window left unused (0 to 50; 0: brake off)
 weekly_reserve_pct = 10    # the same for the weekly window
+max_reading_age_minutes = 5 # an older reading counts as unknown; a window at its level still holds
 
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)

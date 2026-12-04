@@ -25,6 +25,9 @@ use crate::output::{AppError, ErrorCode};
 
 pub const RUNS_DIR: &str = "runs";
 pub const HOOK_TIMEOUT_S: u64 = 30;
+/// `statusLine.refreshInterval` of the sessions the factory starts, in seconds: Claude Code runs
+/// `klobuk hook status` this often also while the session only waits, so the usage reading does not age.
+const STATUS_REFRESH_S: u64 = 60;
 const TRUST_MARKERS: [&str; 2] = ["trust this folder", "Yes, I trust"];
 /// Extra submit-key presses a kick-off gets before the start gives up. The submission inside
 /// `agent prompt` counts as the first press.
@@ -1490,13 +1493,14 @@ impl<'a> Worker<'a> {
         });
         std::fs::write(runs_dir.join("brief.md"), brief)?;
         let w = &self.ctx.config.worker;
-        let settings = render_settings(&SettingsInput {
+        let mut settings = render_settings(&SettingsInput {
             klobuk_bin: &klobuk_bin,
             allowed_tools: &w.allowed_tools,
             deny: &w.deny,
             scope: &issue.file_scope,
             hook_timeout_s: HOOK_TIMEOUT_S,
         });
+        settings["statusLine"]["refreshInterval"] = STATUS_REFRESH_S.into();
         let settings_path = runs_dir.join("settings.json");
         std::fs::write(
             &settings_path,
@@ -2019,6 +2023,7 @@ impl<'a> Worker<'a> {
         if let Some(hooks) = settings.get_mut("hooks").and_then(|h| h.as_object_mut()) {
             hooks.remove("Stop");
         }
+        settings["statusLine"]["refreshInterval"] = STATUS_REFRESH_S.into();
         let settings_path = runs_dir.join("settings.json");
         std::fs::write(
             &settings_path,

@@ -185,6 +185,23 @@ fn status_shows_the_latest_usage_reading_and_its_age() {
     assert_eq!(five["resets_at"], now + 3600, "{v}");
     assert!(five["age_s"].as_i64().unwrap() >= 120, "{v}");
     assert_eq!(v["result"]["limits"]["seven_day"]["reset_passed"], true, "{v}");
+    assert_eq!(v["result"]["limits"]["five_hour"]["known"], true, "{v}");
+
+    // the same file six minutes on: older than the maximum age of five
+    std::fs::write(
+        user.path().join("limits.json"),
+        format!(
+            r#"{{"five_hour":{{"used_percentage":42.4,"resets_at":{},"observed_at":{}}}}}"#,
+            now + 3600,
+            now - 360
+        ),
+    )
+    .unwrap();
+    let text = status(false);
+    assert!(
+        text.contains("usage limits: unknown (last reading 6 min old); 5-hour window 42% used"),
+        "{text}"
+    );
 }
 
 #[test]

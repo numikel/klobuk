@@ -2,7 +2,7 @@
 //! hints in the footer and the too-small gate. Nothing else draws those rows; a view draws only the
 //! area [`render`] hands it.
 //!
-//! Rows from the top: header, why the loop is paused (only while it is), tabs, the banner (only while something needs the human and the view is
+//! Rows from the top: header, the usage limits or why the loop is paused, tabs, the banner (only while something needs the human and the view is
 //! not the Now view, which lists it itself), a rule, the view; from the bottom: a rule, then the hints.
 
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::{Frame, Terminal};
@@ -87,6 +88,22 @@ fn header_line(app: &App) -> Line<'static> {
         spans.push(Span::styled(format!("{} {label}…", spinner(app.clock)), t.busy()));
     }
     Line::from(spans)
+}
+
+/// The second header line: why the loop is paused, with the age of the reading it goes by; otherwise
+/// the usage limits and their age, or that they are unknown.
+fn limits_row(snap: &Snapshot, theme: &Theme) -> Option<(String, Style)> {
+    match snap.serve.as_ref().and_then(|i| i.state.pause_line()) {
+        Some(pause) => {
+            let age = snap.limits.as_ref().and_then(|l| l.age.as_ref());
+            let line = match age {
+                Some(age) => format!("{pause} · {age} old"),
+                None => pause.to_string(),
+            };
+            Some((line, theme.warn()))
+        }
+        None => snap.limits.as_ref().map(|l| (l.text.clone(), theme.dim())),
+    }
 }
 
 /// The tab bar: `[1] Now  [2] Board ...`, the Inbox with its unread count, the open view highlighted.
@@ -186,8 +203,8 @@ fn footer(app: &App) -> Paragraph<'static> {
 /// The rows the chrome leaves to the view, and where each chrome row is.
 struct Rows {
     header: Rect,
-    /// The second header line: why the loop is paused.
-    pause: Option<Rect>,
+    /// The second header line: the usage limits, or why the loop is paused.
+    limits: Option<Rect>,
     tabs: Rect,
     banner: Option<Rect>,
     /// The rule that closes the top chrome (under the banner, or under the tabs without one).
@@ -198,8 +215,8 @@ struct Rows {
     footer: Rect,
 }
 
-fn split(area: Rect, pause: bool, banner: bool) -> Rows {
-    let mut constraints = vec![Constraint::Length(1); 2 + usize::from(pause) + usize::from(banner)];
+fn split(area: Rect, limits: bool, banner: bool) -> Rows {
+    let mut constraints = vec![Constraint::Length(1); 2 + usize::from(limits) + usize::from(banner)];
     constraints.extend([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -208,10 +225,10 @@ fn split(area: Rect, pause: bool, banner: bool) -> Rows {
     ]);
     let rows = Layout::vertical(constraints).split(area);
     let n = rows.len();
-    let tabs = 1 + usize::from(pause);
+    let tabs = 1 + usize::from(limits);
     Rows {
         header: rows[0],
-        pause: pause.then(|| rows[1]),
+        limits: limits.then(|| rows[1]),
         tabs: rows[tabs],
         banner: banner.then(|| rows[tabs + 1]),
         top_rule: rows[n - 4],
@@ -255,12 +272,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         );
         return;
     }
-    let pause = app.snap.serve.as_ref().and_then(|i| i.state.pause_line());
-    let rows = split(area, pause.is_some(), has_banner(&app.snap, app.view));
+    let second = limits_row(&app.snap, &app.theme);
+    let rows = split(area, second.is_some(), has_banner(&app.snap, app.view));
     frame.render_widget(Paragraph::new(header_line(app)), rows.header);
-    if let (Some(line), Some(r)) = (pause, rows.pause) {
+    if let (Some((line, style)), Some(r)) = (second, rows.limits) {
         let line = trunc(&format!(" {line}"), area.width as usize);
-        frame.render_widget(Paragraph::new(Line::styled(line, app.theme.warn())), r);
+        frame.render_widget(Paragraph::new(Line::styled(line, style)), r);
     }
     frame.render_widget(tab_bar(app), rows.tabs);
     if let Some(r) = rows.banner {

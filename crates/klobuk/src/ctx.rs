@@ -5,8 +5,10 @@ use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use klobuk_core::limits::{self, Brake, Pause, Reading};
+use klobuk_core::config::LimitsCfg;
+use klobuk_core::limits::{self, Brake, Pause, Reading, WindowKind};
 use klobuk_core::{lane, Config, IssueStore};
+use klobuk_store::serve_pulse::fmt_age;
 use klobuk_store::SqliteStore;
 use serde::Deserialize;
 use time::{OffsetDateTime, UtcOffset};
@@ -201,6 +203,10 @@ pub const LIMITS_FILE: &str = "limits.json";
 /// Where the usage reading lives: next to the private file (so `KLOBUK_PRIVATE_FILE` moves both).
 /// `None` when no variable names that directory.
 pub fn limits_path() -> Option<PathBuf> {
+    // unit tests run in this process and must never see the real user's reading
+    if cfg!(test) && process_env(ENV_PRIVATE_FILE).is_none() {
+        return None;
+    }
     limits_path_with(Os::current(), &process_env)
 }
 
@@ -230,6 +236,36 @@ pub fn record_limits(path: &Path, newer: Reading) -> std::io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// The reading in words for the TUI header and `klobuk repo status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitsLine {
+    /// `limits: 5-hour 42% · weekly 17% · read 40 s ago`, or that they are unknown and why.
+    pub text: String,
+    /// The age of the newest reading (`40 s`); `None` without a reading.
+    pub age: Option<String>,
+}
+
+/// What `reading` says at `now` under `cfg`. Only the windows that count are named (see
+/// [`Reading::counted`]); with none the limits are unknown.
+pub fn limits_line(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> LimitsLine {
+    let age = reading
+        .and_then(Reading::observed_at)
+        .map(|at| fmt_age((now - at).max(0)));
+    let known: Vec<String> = [WindowKind::FiveHour, WindowKind::Weekly]
+        .into_iter()
+        .filter_map(|kind| {
+            let w = reading?.counted(kind, cfg, now)?;
+            Some(format!("{} {:.0}%", kind.label(), w.used_percentage))
+        })
+        .collect();
+    let text = match (&age, known.is_empty()) {
+        (None, _) => "limits: unknown (no reading)".to_string(),
+        (Some(age), true) => format!("limits: unknown (last reading {age} old)"),
+        (Some(age), false) => format!("limits: {} · read {age} ago", known.join(" · ")),
+    };
+    LimitsLine { text, age }
 }
 
 /// Now, in the local offset of this machine (UTC when it cannot be read): for the times people see.
@@ -626,6 +662,30 @@ mod tests {
             Some(PathBuf::from("/ex/elsewhere").join(LIMITS_FILE))
         );
         assert_eq!(limits_path_with(Os::Windows, &env_of(&[])), None);
+    }
+
+    #[test]
+    fn the_reading_is_put_into_words_with_its_age_or_called_unknown() {
+        let cfg = LimitsCfg::default();
+        let reading = |observed_at| Reading {
+            five_hour: Some(klobuk_core::limits::Window {
+                used_percentage: 42.4,
+                resets_at: 100_000,
+                observed_at,
+            }),
+            seven_day: None,
+        };
+        let text = |r: Option<&Reading>| limits_line(r, &cfg, 10_000).text;
+        assert_eq!(text(None), "limits: unknown (no reading)");
+        assert_eq!(text(Some(&reading(9_701))), "limits: 5-hour 42% · read 4 min ago");
+        assert_eq!(
+            text(Some(&reading(9_699))),
+            "limits: unknown (last reading 5 min old)"
+        );
+        assert_eq!(
+            limits_line(Some(&reading(9_960)), &cfg, 10_000).age.as_deref(),
+            Some("40 s")
+        );
     }
 
     #[test]

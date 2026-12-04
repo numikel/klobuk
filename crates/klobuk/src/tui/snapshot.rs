@@ -20,7 +20,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::app::Action;
 use super::overlays::InputTarget;
 use super::theme::Mark;
-use crate::ctx::{Ctx, CONFIG_FILE, FACTORY_DIR};
+use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::worker::{read_gate_live, GateLive, FIX_SENT_BACK};
 
@@ -156,6 +156,9 @@ pub struct Snapshot {
     /// What the pulse of `klobuk serve` says about the loop; `None` in a snapshot nobody loaded (the header
     /// and the banners then say nothing about the loop).
     pub serve: Option<LoopInfo>,
+    /// The account's usage limits for the second header line; `None` in a snapshot nobody loaded (no
+    /// such line then).
+    pub limits: Option<LimitsLine>,
     /// The gate run in flight in `klobuk serve`'s slot, from the file it writes ([`GateLive`]); `None`
     /// when nothing runs or the file is older than a live loop would leave it.
     pub gate_live: Option<GateLive>,
@@ -882,6 +885,11 @@ pub fn load_snapshot(
         detail: None,
         pane_preview: None,
         serve: None,
+        limits: Some(limits_line(
+            limits_path().and_then(|p| read_limits(&p)).as_ref(),
+            &cfg.limits,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        )),
         gate_live,
         gates: cfg
             .gates

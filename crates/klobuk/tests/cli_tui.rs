@@ -181,7 +181,7 @@ fn tui_once_shows_a_banner_for_an_unanswered_question_and_drops_it_when_answered
 
     let qid = ask(&repo, &a, "Which crate owns the parser?\nsecond line");
     let text = tui_once_text(&repo);
-    let banner = text.lines().nth(2).unwrap_or_default();
+    let banner = text.lines().nth(3).unwrap_or_default();
     assert_eq!(
         banner.trim(),
         format!("■ {a} asks: Which crate owns the parser?"),
@@ -193,7 +193,7 @@ fn tui_once_shows_a_banner_for_an_unanswered_question_and_drops_it_when_answered
     repo.ok(&["--lane", "human", "issue", "inbox"]);
     let text = tui_once_text(&repo);
     assert!(
-        text.lines().nth(2).unwrap_or_default().contains(" asks:"),
+        text.lines().nth(3).unwrap_or_default().contains(" asks:"),
         "{text}"
     );
 
@@ -230,7 +230,7 @@ fn tui_once_banner_shows_in_other_views_too() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             text.lines()
-                .nth(2)
+                .nth(3)
                 .unwrap_or_default()
                 .starts_with(&format!("■ {a} asks: pick one")),
             "{view}:\n{text}"
@@ -376,7 +376,7 @@ fn tui_once_opens_on_the_now_view_and_view_now_shows_the_same_frame() {
         String::from_utf8_lossy(&repo.klobuk().args(["tui", "--once"]).output().unwrap().stdout).to_string();
     let lines: Vec<&str> = first.lines().collect();
     assert!(
-        lines[1].contains("[1] Now") && lines[1].contains("[2] Board"),
+        lines[2].contains("[1] Now") && lines[2].contains("[2] Board"),
         "the tab bar starts with Now:\n{first}"
     );
     for needle in [
@@ -515,12 +515,16 @@ fn tui_once_draws_the_same_frame_around_every_view() {
             lines[0]
         );
         let tab = format!("[{}] ", n + 1);
-        assert!(lines[1].contains(&tab), "{view} tabs: {:?}", lines[1]);
+        assert_eq!(
+            lines[1], " limits: unknown (no reading)",
+            "{view}: the usage limits under the header"
+        );
+        assert!(lines[2].contains(&tab), "{view} tabs: {:?}", lines[2]);
         // a full-width rule closes the top chrome: under the tabs, or under the waiting banner
-        let top = if lines[2].trim_start().starts_with('■') {
-            3
+        let top = if lines[3].trim_start().starts_with('■') {
+            4
         } else {
-            2
+            3
         };
         assert_eq!(
             lines[top],
@@ -585,7 +589,7 @@ fn tui_once_without_a_pulse_says_the_loop_is_not_running_everywhere() {
     );
     let board = tui_once_view(&repo, "board");
     assert!(
-        line_with(&board, 2).contains("the loop is not running — start it: klobuk serve --dispatch"),
+        line_with(&board, 3).contains("the loop is not running — start it: klobuk serve --dispatch"),
         "{board}"
     );
 }
@@ -596,14 +600,14 @@ fn tui_once_shows_why_a_stopped_loop_stopped_in_the_header_and_the_banner() {
     write_pulse(&repo, "2020-01-01T00:00:00Z", Some("max_ticks"));
     let board = tui_once_view(&repo, "board");
     assert!(line_with(&board, 0).contains("LOOP STOPPED"), "{board}");
-    let banner = line_with(&board, 2);
+    let banner = line_with(&board, 3);
     assert!(
         banner.contains("max_ticks (633) — start it again: klobuk serve --dispatch"),
         "{board}"
     );
     // a pulse that just went silent without a stop is "without a reason"
     write_pulse(&repo, "2020-01-01T00:00:00Z", None);
-    assert!(line_with(&tui_once_view(&repo, "agents"), 2).contains("without a reason"));
+    assert!(line_with(&tui_once_view(&repo, "agents"), 3).contains("without a reason"));
 }
 
 /// The gate run in flight the way `klobuk serve` writes it (`.factory/runs/gate-live.json`).

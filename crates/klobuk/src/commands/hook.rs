@@ -327,11 +327,16 @@ fn status(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
     let outp = input
         .pointer("/context_window/total_output_tokens")
         .and_then(Value::as_i64);
+    // the status line also runs on a timer (`refreshInterval`) while a session only waits: it counts as a
+    // sign of life only when the session has spent something since the last one
+    let spent = cost.is_some_and(|c| c != run.cost_usd)
+        || inp.is_some_and(|n| n != run.input_tokens)
+        || outp.is_some_and(|n| n != run.output_tokens);
     let mut patch = RunPatch {
         cost_usd: cost,
         input_tokens: inp,
         output_tokens: outp,
-        last_seen_at: Some(now_rfc3339()),
+        last_seen_at: spent.then(now_rfc3339),
         ..RunPatch::default()
     };
     let cost_now = cost.unwrap_or(run.cost_usd);
