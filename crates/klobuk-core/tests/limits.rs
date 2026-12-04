@@ -40,9 +40,15 @@ fn paused(window: WindowKind, used: f64, resets_at: i64) -> Brake {
 #[test]
 fn both_reserves_default_to_ten_and_values_outside_0_to_50_are_rejected() {
     let c = Config::from_toml("").unwrap();
-    assert_eq!((c.limits.five_hour_reserve_pct, c.limits.weekly_reserve_pct), (10, 10));
+    assert_eq!(
+        (c.limits.five_hour_reserve_pct, c.limits.weekly_reserve_pct),
+        (10, 10)
+    );
     let c = Config::from_toml("[limits]\nfive_hour_reserve_pct = 0\nweekly_reserve_pct = 50\n").unwrap();
-    assert_eq!((c.limits.five_hour_reserve_pct, c.limits.weekly_reserve_pct), (0, 50));
+    assert_eq!(
+        (c.limits.five_hour_reserve_pct, c.limits.weekly_reserve_pct),
+        (0, 50)
+    );
     for bad in [
         "five_hour_reserve_pct = 51",
         "weekly_reserve_pct = 51",
@@ -191,7 +197,10 @@ fn a_newer_reading_replaces_the_windows_it_has_and_keeps_the_others() {
     let newer = reading(Some(30.0), None);
     let merged = old.clone().updated(newer);
     assert_eq!(merged.five_hour.unwrap().used_percentage, 30.0);
-    assert_eq!(merged.seven_day, old.seven_day, "an absent window erases no brake");
+    assert_eq!(
+        merged.seven_day, old.seven_day,
+        "an absent window erases no brake"
+    );
 }
 
 #[test]

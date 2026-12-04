@@ -231,12 +231,7 @@ pub fn local_time(epoch: i64, now: OffsetDateTime) -> String {
     if t.date() == now.date() {
         clock
     } else {
-        format!(
-            "{}-{:02}-{:02} {clock}",
-            t.year(),
-            u8::from(t.month()),
-            t.day()
-        )
+        format!("{}-{:02}-{:02} {clock}", t.year(), u8::from(t.month()), t.day())
     }
 }
 
