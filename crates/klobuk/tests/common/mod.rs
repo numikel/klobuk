@@ -136,15 +136,16 @@ pub fn klobuk_at(cwd: &Path, root: &Path) -> Command {
 
 /// Asserts that a path printed by `klobuk` and a path built from the temp directory name the same
 /// existing file or directory. It compares what both resolve to, not their spelling: `TEMP` can hold
-/// the 8.3 short form (`RUNNER~1`) while git, and so `klobuk`, reports the long form.
+/// the 8.3 short form (`RUNNER~1`) while git, and so `klobuk`, reports the long form. The messages
+/// carry neither path: the temp directory can lie under the home directory.
+#[track_caller]
 pub fn assert_same_path(printed: &str, expected: &Path) {
-    let resolve =
-        |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|e| panic!("cannot resolve {}: {e}", p.display()));
-    assert_eq!(
-        resolve(Path::new(printed)),
-        resolve(expected),
-        "printed {printed:?} is not {}",
-        expected.display()
+    let resolve = |p: &Path, which: &str| {
+        std::fs::canonicalize(p).unwrap_or_else(|e| panic!("cannot resolve the {which} path: {e}"))
+    };
+    assert!(
+        resolve(Path::new(printed), "printed") == resolve(expected, "expected"),
+        "the printed path does not name the expected file or directory"
     );
 }
 

@@ -359,9 +359,13 @@ fn verify_main_after_marks_a_red_main_and_halts_the_tick() {
 
     // this tick ran the first item's gate in its worktree, then once in the repo root; the second item never started
     let dirs = gate_dirs(&r);
-    assert_eq!(dirs.len(), before + 2, "{dirs:?}");
-    assert!(dirs[before].contains(".worktrees"), "{dirs:?}");
-    assert!(!dirs[before + 1].contains(".worktrees"), "root run: {dirs:?}");
+    // `dirs` are full paths: the messages count them and never print one
+    assert_eq!(dirs.len(), before + 2, "two more gate runs");
+    assert!(dirs[before].contains(".worktrees"), "the first ran in a worktree");
+    assert!(
+        !dirs[before + 1].contains(".worktrees"),
+        "the second ran in the repo root"
+    );
 }
 
 #[test]
@@ -378,10 +382,10 @@ fn verify_main_after_is_off_by_default_and_runs_no_root_gate() {
     let events = store(f).events_since(0, 10_000).unwrap();
     assert!(events.iter().all(|e| e.kind != "merge.main_red"), "{events:?}");
     let dirs = gate_dirs(&r);
-    assert_eq!(dirs.len(), before + 2, "one worktree gate run per item: {dirs:?}");
+    assert_eq!(dirs.len(), before + 2, "one worktree gate run per item");
     assert!(
         dirs[before..].iter().all(|d| d.contains(".worktrees")),
-        "no gate ran in the repo root: {dirs:?}"
+        "no gate ran in the repo root"
     );
 }
 
@@ -1377,16 +1381,17 @@ fn a_run_reopened_after_a_rebase_verifies_against_the_rebased_base_and_lists_onl
     assert_eq!(status_of(&f, &f.issue), "validating");
 }
 
+#[track_caller]
 fn git_out(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
         .current_dir(dir)
         .output()
         .unwrap();
+    // no arguments and no stderr: both can hold an identity or a path
     assert!(
         out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "a git call failed (see the source location of this panic for which one)"
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -3363,9 +3368,15 @@ fn ok_with_path(f: &F, args: &[&str], on_path: bool) -> serde_json::Value {
         .arg("--json")
         .output()
         .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|e| panic!("not json: {e}\n{}", String::from_utf8_lossy(&out.stderr)));
-    assert!(out.status.success() && v["ok"] == true, "{v}");
+    // the output of a command run with this machine's PATH can name its directories: print none of it
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("not json: {e}"));
+    assert!(
+        out.status.success() && v["ok"] == true,
+        "the command failed with exit code {:?}, error code {}",
+        out.status.code(),
+        v["error"]["code"]
+    );
     v["result"].clone()
 }
 
@@ -3387,7 +3398,7 @@ fn kept_review_brief(f: &F, rid: &str) -> String {
         .join(".factory/runs")
         .join(review_run_id(f, rid))
         .join("brief.md");
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("the kept review brief is unreadable: {e}"))
 }
 
 #[test]
@@ -3489,7 +3500,8 @@ fn the_send_back_after_a_review_follows_a_full_self_test() {
 fn program_before<'a>(text: &'a str, command: &str) -> &'a str {
     let at = text
         .find(command)
-        .unwrap_or_else(|| panic!("`{command}` not in:\n{text}"));
+        // the text names the klobuk binary by its location on this machine: never print it
+        .unwrap_or_else(|| panic!("`{command}` is not in the text"));
     text[..at].rsplit('`').next().unwrap()
 }
 
@@ -3503,11 +3515,11 @@ fn a_review_and_its_send_back_say_klobuk_when_the_binary_is_on_path_and_hide_the
     let dir = klobuk_dir(&f);
 
     let brief = kept_review_brief(&f, &rid);
-    assert_eq!(program_before(&brief, " issue comment"), "klobuk", "{brief}");
     assert!(
-        !brief.contains(&dir),
-        "no binary directory in the review brief:\n{brief}"
+        program_before(&brief, " issue comment") == "klobuk",
+        "the review brief does not name the program `klobuk`"
     );
+    assert!(!brief.contains(&dir), "no binary directory in the review brief");
     let live = std::fs::read_to_string(
         f.repo
             .path()
@@ -3518,16 +3530,16 @@ fn a_review_and_its_send_back_say_klobuk_when_the_binary_is_on_path_and_hide_the
             .join("brief.md"),
     )
     .unwrap();
-    assert_eq!(live, brief, "the kept copy is the brief the reviewer got");
+    assert!(live == brief, "the kept copy is not the brief the reviewer got");
 
     decide_as(&f, &rid, "changes:\n- src/greet.rs: no test");
     ok_with_path(&f, &["merge", "tick", "--once"], true);
     let text = std::fs::read_to_string(review_file(&f, 1)).unwrap();
-    assert_eq!(program_before(&text, " issue finish"), "klobuk", "{text}");
     assert!(
-        !text.contains(&dir),
-        "no binary directory in the send-back file:\n{text}"
+        program_before(&text, " issue finish") == "klobuk",
+        "the send-back file does not name the program `klobuk`"
     );
+    assert!(!text.contains(&dir), "no binary directory in the send-back file");
 }
 
 #[test]
@@ -3542,11 +3554,14 @@ fn a_review_and_its_send_back_name_the_full_path_when_the_binary_is_not_on_path(
     let program = program_before(&brief, " issue comment");
     assert!(
         program.contains('/') && program.contains("klobuk"),
-        "{program:?} in:\n{brief}"
+        "the review brief does not name the program by its full path"
     );
 
     decide_as(&f, &rid, "changes:\n- src/greet.rs: no test");
     ok_with_path(&f, &["merge", "tick", "--once"], false);
     let text = std::fs::read_to_string(review_file(&f, 1)).unwrap();
-    assert_eq!(program_before(&text, " issue finish"), program, "{text}");
+    assert!(
+        program_before(&text, " issue finish") == program,
+        "the send-back file names another program than the review brief"
+    );
 }

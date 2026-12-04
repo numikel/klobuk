@@ -118,7 +118,7 @@ fn start_happy_path_creates_worktree_files_workspace_and_agent() {
         .unwrap();
     assert!(
         hook_cmd.ends_with("hook stop") && !hook_cmd.contains(' ') || hook_cmd.matches(' ').count() == 2,
-        "{hook_cmd}"
+        "the Stop hook command is not `<binary> hook stop`"
     );
     assert!(wt(&f).join("CLAUDE.local.md").exists());
     let exclude = std::fs::read_to_string(f.repo.path().join(".git/info/exclude")).unwrap();
@@ -166,7 +166,7 @@ fn start_happy_path_creates_worktree_files_workspace_and_agent() {
     assert!(
         args.windows(2)
             .any(|w| w[0] == "--settings" && w[1].ends_with("settings.json") && !w[1].contains(' ')),
-        "{args:?}"
+        "no `--settings` argument naming a settings.json without spaces"
     );
     assert!(
         args.windows(2)
@@ -252,11 +252,11 @@ fn start_with_path(f: &F, on_path: bool) {
         .args(["run", "start", &f.issue, "--json"])
         .output()
         .unwrap();
+    // the output of a run started with this machine's PATH can name its directories: only the code
     assert!(
         out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        "`run start` failed with exit code {:?}",
+        out.status.code()
     );
 }
 
@@ -273,7 +273,8 @@ fn worker_texts(f: &F) -> String {
 fn program_before<'a>(text: &'a str, command: &str) -> &'a str {
     let at = text
         .find(command)
-        .unwrap_or_else(|| panic!("`{command}` not in:\n{text}"));
+        // the text names the klobuk binary by its location on this machine: never print it
+        .unwrap_or_else(|| panic!("`{command}` is not in the text"));
     text[..at].rsplit('`').next().unwrap()
 }
 
@@ -288,22 +289,23 @@ fn start_says_klobuk_in_every_text_a_worker_reads_when_the_binary_is_on_path() {
         " issue comment",
         " issue handoff",
     ] {
-        assert_eq!(program_before(&texts, command), "klobuk", "{command}:\n{texts}");
+        assert!(
+            program_before(&texts, command) == "klobuk",
+            "{command}: the program is not the bare name `klobuk`"
+        );
     }
     let bin_dir = Path::new(f.repo.klobuk().get_program())
         .parent()
         .unwrap()
         .to_string_lossy()
         .replace('\\', "/");
-    assert!(
-        !texts.contains(&bin_dir),
-        "the binary's directory leaks:\n{texts}"
-    );
-    for home in ["USERPROFILE", "HOME"] {
-        if let Some(h) = std::env::var_os(home).map(|h| h.to_string_lossy().replace('\\', "/")) {
-            assert!(!texts.contains(&h), "{home} leaks:\n{texts}");
-        }
-    }
+    assert!(!texts.contains(&bin_dir), "the binary's directory leaks");
+    // only a bool leaves this closure: neither the variable's value nor the texts can be printed
+    let holds_dir_of = |name: &str| {
+        std::env::var_os(name).is_some_and(|dir| texts.contains(&dir.to_string_lossy().replace('\\', "/")))
+    };
+    assert!(!holds_dir_of("USERPROFILE"), "the directory in USERPROFILE leaks");
+    assert!(!holds_dir_of("HOME"), "the directory in HOME leaks");
     // the hooks in settings.json do not depend on PATH: they keep the full path, and the permission rule for it
     let settings: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(wt(&f).join(".factory/runs").join(&f.issue).join("settings.json")).unwrap(),
@@ -312,7 +314,10 @@ fn start_says_klobuk_in_every_text_a_worker_reads_when_the_binary_is_on_path() {
     let stop = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert!(stop.contains('/') && stop.ends_with("hook stop"), "{stop}");
+    assert!(
+        stop.contains('/') && stop.ends_with("hook stop"),
+        "the Stop hook command is not `<full path> hook stop`"
+    );
 }
 
 #[test]
@@ -323,10 +328,13 @@ fn start_names_the_full_path_in_every_text_when_the_binary_is_not_on_path() {
     let first = program_before(&texts, " issue inbox");
     assert!(
         first.contains('/') && first.contains("klobuk"),
-        "{first:?}:\n{texts}"
+        "the program is not named by its full path"
     );
     for command in [" issue finish", " issue comment", " issue handoff"] {
-        assert_eq!(program_before(&texts, command), first, "{command}:\n{texts}");
+        assert!(
+            program_before(&texts, command) == first,
+            "{command}: another program than before ` issue inbox`"
+        );
     }
 }
 

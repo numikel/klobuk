@@ -171,9 +171,15 @@ fn a_command_built_for_a_parallel_test_never_sees_the_real_user() {
         !std::path::Path::new(&file).exists(),
         "the override points at a missing file"
     );
-    for account in ["USERNAME", "USER", "LOGNAME"] {
-        assert_eq!(env(account), Some(None), "{account} is removed from the child");
-    }
+    // only a bool leaves this closure, and each message names its variable as a literal: no value of an
+    // account variable can reach the output
+    let removed = |name: &str| {
+        cmd.get_envs()
+            .any(|(k, v)| k == std::ffi::OsStr::new(name) && v.is_none())
+    };
+    assert!(removed("USERNAME"), "USERNAME is not removed from the child");
+    assert!(removed("USER"), "USER is not removed from the child");
+    assert!(removed("LOGNAME"), "LOGNAME is not removed from the child");
 }
 
 fn parallel<F>(n: usize, f: F) -> Vec<(i32, String)>

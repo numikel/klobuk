@@ -229,8 +229,8 @@ fn clean_all_removes_every_finished_lane_and_reports_each_refusal_with_its_reaso
     assert!(reason(&l.claimed.0).contains("claimed"), "{res}");
     assert!(reason(&l.dirty.0).contains("scratch.txt"), "{res}");
     assert!(!reason(&l.unmerged.0).is_empty(), "{res}");
-    for (_, wt) in [&l.dirty, &l.claimed, &l.unmerged] {
-        assert!(wt.is_dir(), "a refused lane stays: {}", wt.display());
+    for (id, wt) in [&l.dirty, &l.claimed, &l.unmerged] {
+        assert!(wt.is_dir(), "a refused lane stays: {id}");
     }
     assert!(l.dirty.1.join("scratch.txt").exists());
 }
@@ -246,8 +246,8 @@ fn clean_all_dry_run_lists_what_it_would_remove_and_removes_nothing() {
         ids(&res["refused"]).contains(&l.claimed.0) && ids(&res["refused"]).contains(&l.dirty.0),
         "a dry run refuses what the real run refuses: {res}"
     );
-    for (_, wt) in [&l.done, &l.dirty, &l.claimed, &l.unmerged] {
-        assert!(wt.is_dir(), "dry-run removed {}", wt.display());
+    for (id, wt) in [&l.done, &l.dirty, &l.claimed, &l.unmerged] {
+        assert!(wt.is_dir(), "dry-run removed the lane of {id}");
     }
     let human =
         l.r.klobuk()

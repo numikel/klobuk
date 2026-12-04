@@ -17,16 +17,17 @@ struct F {
     _remote_dir: tempfile::TempDir,
 }
 
+#[track_caller]
 fn git_out(cwd: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(args)
         .current_dir(cwd)
         .output()
         .unwrap();
+    // no arguments and no stderr: both can hold an identity or a path
     assert!(
         out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "a git call failed (see the source location of this panic for which one)"
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

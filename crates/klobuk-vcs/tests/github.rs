@@ -8,12 +8,13 @@ use klobuk_core::Vcs;
 use klobuk_vcs::{FakeGitHub, GitCli};
 use tempfile::TempDir;
 
+#[track_caller]
 fn git(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+    // no arguments and no stderr: both can hold an identity or a path
     assert!(
         out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "a git call failed (see the source location of this panic for which one)"
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

@@ -236,7 +236,11 @@ fn locate_from_worktree_and_repo_flag() {
     let wt = r.worktree("asf-9");
     let from_wt = r.json_in(&wt, &["repo", "status"]).0;
     let from_root = r.json(&["repo", "status"]).0;
-    assert_eq!(from_wt["result"]["root"], from_root["result"]["root"]);
+    // the roots are full paths: compare them without printing them
+    assert!(
+        from_wt["result"]["root"] == from_root["result"]["root"],
+        "the worktree reports another root"
+    );
     assert_eq!(
         from_wt["result"]["lane"], "asf-9",
         "lane resolved from worktree cwd"
@@ -247,7 +251,10 @@ fn locate_from_worktree_and_repo_flag() {
     let via_flag = r
         .json_in(elsewhere.path(), &["--repo", &root, "repo", "status"])
         .0;
-    assert_eq!(via_flag["result"]["root"], from_root["result"]["root"]);
+    assert!(
+        via_flag["result"]["root"] == from_root["result"]["root"],
+        "`--repo` reports another root"
+    );
 }
 
 #[test]
@@ -590,7 +597,7 @@ fn doctor_says_there_is_no_private_file_when_there_is_none() {
     let d = c["detail"].as_str().unwrap();
     assert!(
         d.contains("no private file at") && d.contains("no-private-file.toml"),
-        "{d}"
+        "the detail does not say that the private file is absent"
     );
     assert!(
         d.contains("account name not watched"),
@@ -608,7 +615,10 @@ fn doctor_reports_the_private_file_path_and_counts_but_never_an_entry() {
     assert_eq!(c["ok"], true, "{c}");
     let d = c["detail"].as_str().unwrap();
     let path = file.to_string_lossy().replace('\\', "/");
-    assert!(d.starts_with(&path), "the path comes first: {d}");
+    assert!(
+        d.starts_with(&path),
+        "the path of the private file does not come first"
+    );
     assert!(
         d.contains("2 watched word(s)") && d.contains("1 allowed e-mail entr"),
         "{d}"

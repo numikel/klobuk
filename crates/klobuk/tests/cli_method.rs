@@ -79,10 +79,20 @@ fn validate_accepts_the_shipped_manifests_outside_any_repo() {
     let r = Repo::new();
     for name in ["klobuk-default", "spec-kit", "superpowers"] {
         let dir = shipped(name);
-        let res = r.ok(&["method", "validate", dir.to_str().unwrap()]);
-        assert_eq!(res["name"], name, "{res}");
-        assert_eq!(res["valid"], true, "{res}");
-        assert_eq!(res["problems"].as_array().unwrap().len(), 0, "{res}");
+        // `dir` lies in this machine's source checkout and the answer repeats it: print neither
+        let (v, code) = r.json(&["method", "validate", dir.to_str().unwrap()]);
+        assert!(
+            code == 0 && v["ok"] == true,
+            "{name}: validate failed with exit code {code}, error code {}",
+            v["error"]["code"]
+        );
+        let res = &v["result"];
+        assert!(res["name"] == name, "{name}: another name is reported");
+        assert!(res["valid"] == true, "{name}: not valid");
+        assert!(
+            res["problems"].as_array().unwrap().is_empty(),
+            "{name}: problems are listed"
+        );
     }
 }
 

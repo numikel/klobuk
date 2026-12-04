@@ -438,13 +438,14 @@ mod tests {
                 "asf-27 has been blocked for 45 min: a & b | c > d".to_string(),
             ),
         ];
-        run_command(
+        // an error of `run_command` names the program, here the test binary by its full path
+        let ran = run_command(
             &helper("helper_dump_env"),
             &env,
             dir.path(),
             Duration::from_secs(30),
-        )
-        .unwrap();
+        );
+        assert!(ran.is_ok(), "the helper command failed");
         assert_eq!(
             std::fs::read_to_string(out).unwrap(),
             "asf-27|issue_blocked|45|asf-27 has been blocked for 45 min: a & b | c > d",
@@ -470,7 +471,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = [(FAIL, "1".to_string())];
         let e = run_command(&helper("helper_fail"), &env, dir.path(), Duration::from_secs(30)).unwrap_err();
-        assert!(e.contains("exited with code"), "{e}");
+        assert!(e.contains("exited with code"), "not reported as an exit code");
     }
 
     #[test]
@@ -485,7 +486,7 @@ mod tests {
             Duration::from_millis(400),
         )
         .unwrap_err();
-        assert!(e.contains("timed out"), "{e}");
+        assert!(e.contains("timed out"), "not reported as a timeout");
         assert!(started.elapsed() < Duration::from_secs(20), "killed, not awaited");
     }
 
@@ -927,7 +928,7 @@ mod flow_tests {
 
         let mut state = RemindState::new();
         let sent = send_due(&fx.ctx, &fx.rt, &mut state, later(45)).unwrap();
-        assert_eq!(sent[0].command_error, None, "{sent:?}");
+        assert!(sent[0].command_error.is_none(), "the [notify] command failed");
         let written = std::fs::read_to_string(fx.ctx.root.join("remind-env.txt")).unwrap();
         let parts: Vec<&str> = written.splitn(4, '|').collect();
         assert_eq!(parts[0], id.to_string());
@@ -1340,7 +1341,10 @@ mod flow_tests {
 
         let mut state = RemindState::new();
         let got = tick(&fx, &mut state, later(0));
-        assert_eq!(got.alerts[0].command_error, None, "{got:?}");
+        assert!(
+            got.alerts[0].command_error.is_none(),
+            "the [notify] command failed"
+        );
         let written = std::fs::read_to_string(fx.ctx.root.join("remind-env.txt")).unwrap();
         assert_eq!(
             written,
