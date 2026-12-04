@@ -1,0 +1,16 @@
+# RustSec advisories this repository has acknowledged. `cargo audit` reads this file when it runs
+# from the repository root, as CI, the release workflow and the README command do.
+#
+# Fixing comes first: upgrade or replace the crate. Only an advisory that cannot be fixed yet gets
+# an entry, and every entry needs the advisory id, a reason and the date it was added. The tool
+# accepts bare ids only, so the date and the reason go in a comment above the id:
+#
+#   ignore = [
+#       # 2030-01-31: no fixed release yet; the affected function is never called
+#       "RUSTSEC-0000-0000",
+#   ]
+#
+# An entry is reviewed like any other change. Remove it once the advisory can be fixed.
+
+[advisories]
+ignore = []

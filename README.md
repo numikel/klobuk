@@ -733,6 +733,34 @@ cargo test --workspace
 CI runs the same three commands on Windows and Linux. New behaviour comes with a failing test
 first; integration tests use a fake runtime and a fake GitHub so they run without Herdr or `gh`.
 
+CI also checks `Cargo.lock` against the [RustSec advisory database](https://rustsec.org/) with
+[cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit), on every push and pull
+request and before a release. To run the same check, from the repository root:
+
+```bash
+cargo install cargo-audit --locked   # once
+cargo audit
+```
+
+A failure (exit code 1, `error: … vulnerability found`) means a crate in `Cargo.lock` has a known
+vulnerability; the report names the advisory, the crate and the patched versions. It can appear with
+no change in this repository, because advisories are published independently. It blocks CI and
+releases until the crate is upgraded or replaced. Warnings (for example a yanked or unmaintained
+crate) are printed but do not fail the check. Exit code 2 means the check itself did not run (for
+example `Cargo.lock` could not be read); it fails CI too.
+
+When a vulnerability cannot be fixed yet, acknowledge it in `.cargo/audit.toml`: add the advisory id
+to `ignore`, with a comment above it giving the date and the reason, and have the change reviewed
+like any other:
+
+```toml
+[advisories]
+ignore = [
+    # 2030-01-31: no fixed release yet; the affected function is never called
+    "RUSTSEC-0000-0000",
+]
+```
+
 The pictures at the top of this file are generated: the TUI's renderer draws them from a fixed demo
 snapshot into `assets/screenshots/*.svg`. When a view changes, and before a release, rewrite them and
 commit the result:
@@ -756,12 +784,12 @@ stored token.
 
 1. Bump the version in the root `Cargo.toml`: `[workspace.package]` and the four `klobuk-*` entries
    in `[workspace.dependencies]`; commit the updated `Cargo.lock` too.
-2. Merge to `main` and wait for green CI.
+2. Merge to `main` and wait for green CI, the `audit` job included.
 3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. In Windows
    PowerShell 5.1, which has no `&&`: `git tag v0.1.2; if ($LASTEXITCODE -eq 0) { git push origin v0.1.2 }`.
 4. The run checks that the tag equals the workspace version, runs the three gates on Windows and
-   Linux, then waits for a required reviewer of the `release` environment: approve it in the
-   Actions tab.
+   Linux and the dependency audit, then waits for a required reviewer of the `release` environment:
+   approve it in the Actions tab. A failed audit stops the run before that approval.
 
 ## Security
 

@@ -2,7 +2,8 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # every branch, so the audit sees every push; tags belong to release.yml
+    branches: ["**"]
   pull_request:
 
 env:
@@ -12,7 +13,22 @@ permissions:
   contents: read
 
 jobs:
+  # known vulnerabilities in Cargo.lock (RustSec); acknowledged ones are in .cargo/audit.toml
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit@0.22.2
+          # prebuilt release binary or nothing: never build the tool from source
+          fallback: none
+      - name: audit
+        run: cargo audit
+
   check:
+    # the full gates stay on main and pull requests; other branch pushes get the audit only
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
