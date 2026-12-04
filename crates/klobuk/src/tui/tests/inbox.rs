@@ -1014,6 +1014,7 @@ mod settled {
             config: Config::from_toml(Config::default_toml()).unwrap(),
             store,
             lane: LANE_HUMAN.into(),
+            limits_file: None,
         };
         (ctx, dir)
     }

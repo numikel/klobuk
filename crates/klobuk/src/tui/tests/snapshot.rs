@@ -126,6 +126,7 @@ fn story() -> (Ctx, [IssueId; 4]) {
         config: Config::from_toml(Config::default_toml()).unwrap(),
         store,
         lane: LANE_HUMAN.into(),
+        limits_file: None,
     };
     (ctx, [a, b, c, r])
 }
@@ -274,6 +275,7 @@ fn every_wait() -> Ctx {
         config: Config::from_toml(Config::default_toml()).unwrap(),
         store,
         lane: LANE_HUMAN.into(),
+        limits_file: None,
     }
 }
 

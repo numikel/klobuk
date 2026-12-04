@@ -8,11 +8,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
+use klobuk_core::limits::Reading;
 use klobuk_core::*;
 use serde_json::{json, Value};
 
 use crate::cli::{Cli, HookCmd};
-use crate::ctx::{Ctx, ENV_ISSUE};
+use crate::ctx::{limits_path, record_limits, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
@@ -52,8 +53,25 @@ fn locate_run(ctx: &Ctx) -> Result<Option<Run>, AppError> {
     Ok(None)
 }
 
+/// Keeps the account's usage limits the status line input carries (`rate_limits`, absent before the
+/// first response of a session) where every repository's factory reads them. A failure only costs the
+/// reading, never the status line.
+fn record_usage(input: &Value) {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let (Some(reading), Some(path)) = (Reading::from_status(input, now), limits_path()) else {
+        return;
+    };
+    if let Err(e) = record_limits(&path, reading) {
+        eprintln!("klobuk hook: cannot record the usage limits: {e}");
+    }
+}
+
 fn inner(cli: &Cli, cmd: &HookCmd) -> Result<String, AppError> {
     let input = read_stdin()?;
+    // before the context: the limits are the account's, whatever this session can resolve here
+    if matches!(cmd, HookCmd::Status) {
+        record_usage(&input);
+    }
     let ctx = Ctx::load(cli)?;
     let Some(run) = locate_run(&ctx)? else {
         eprintln!("klobuk hook: no run context (KLOBUK_RUN / KLOBUK_ISSUE); nothing to do");

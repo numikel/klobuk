@@ -5,9 +5,11 @@ use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use klobuk_core::limits::{self, Brake, Pause, Reading};
 use klobuk_core::{lane, Config, IssueStore};
 use klobuk_store::SqliteStore;
 use serde::Deserialize;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::cli::Cli;
 use crate::commands::hook::ENV_RUN;
@@ -24,6 +26,9 @@ pub struct Ctx {
     pub config: Config,
     pub store: SqliteStore,
     pub lane: String,
+    /// The usage reading the brake is judged on. Only `klobuk serve` sets it: `None` (every one-shot
+    /// command) means nothing is held back.
+    pub limits_file: Option<PathBuf>,
 }
 
 /// Where to start looking for the repository: `--repo` or the current directory.
@@ -82,7 +87,35 @@ impl Ctx {
             config,
             store,
             lane,
+            limits_file: None,
         })
+    }
+
+    /// What the usage limits allow right now: the file and the reserves are read at every call.
+    pub fn brake(&self) -> Brake {
+        match &self.limits_file {
+            None => Brake::Open,
+            Some(path) => limits::judge(
+                read_limits(path).as_ref(),
+                &self.config.limits,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            ),
+        }
+    }
+
+    /// The pause in force, if any.
+    pub fn pause(&self) -> Option<Pause> {
+        self.brake().pause()
+    }
+
+    /// Whether the loop may start one more session (a worker or a reviewer) now.
+    pub fn may_start_session(&self) -> Result<bool, AppError> {
+        let brake = self.brake();
+        if brake == Brake::Open {
+            return Ok(true);
+        }
+        let active = crate::commands::run::active_run_counts(self)?;
+        Ok(brake.may_start(active.workers + active.reviewers))
     }
 
     /// `agent:<lane>`, `orchestrator` or `human` — the author string for comments and events.
@@ -158,6 +191,50 @@ impl ConfigWatch {
             )),
         }
     }
+}
+
+// ---- the usage reading ----
+
+/// Name of the usage reading, next to the private file: one for all repositories of this user.
+pub const LIMITS_FILE: &str = "limits.json";
+
+/// Where the usage reading lives: next to the private file (so `KLOBUK_PRIVATE_FILE` moves both).
+/// `None` when no variable names that directory.
+pub fn limits_path() -> Option<PathBuf> {
+    limits_path_with(Os::current(), &process_env)
+}
+
+fn limits_path_with(os: Os, env: Env) -> Option<PathBuf> {
+    private_path(os, env).map(|p| p.with_file_name(LIMITS_FILE))
+}
+
+/// The reading on disk; `None` when there is none or the file is broken.
+pub fn read_limits(path: &Path) -> Option<Reading> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// Adds `newer` to the reading on disk, in one rename so a reader never sees half a file.
+// shortcut: two sessions that report in the same instant keep only one of the two updates, upgrade to
+// a lock file if a window is ever seen lagging behind what the sessions report.
+pub fn record_limits(path: &Path, newer: Reading) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let merged = read_limits(path).unwrap_or_default().updated(newer);
+    let mut text = serde_json::to_string(&merged).map_err(std::io::Error::other)?;
+    text.push('\n');
+    // every session runs its own hook process: the name keeps them off each other's temp file
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Now, in the local offset of this machine (UTC when it cannot be read): for the times people see.
+pub fn local_now() -> OffsetDateTime {
+    OffsetDateTime::now_utc().to_offset(UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC))
 }
 
 // ---- the private file ----
@@ -386,6 +463,7 @@ mod tests {
             config: Config::default(),
             store: SqliteStore::open(&factory.join(DB_FILE)).unwrap(),
             lane: klobuk_core::LANE_ORCHESTRATOR.into(),
+            limits_file: None,
         };
         Fx { _dir: dir, ctx, cfg }
     }
@@ -533,6 +611,38 @@ mod tests {
             private_path(Os::Windows, &plain),
             Some(PathBuf::from("/ex/roaming").join("klobuk").join(PRIVATE_FILE))
         );
+    }
+
+    #[test]
+    fn the_usage_reading_lives_next_to_the_private_file() {
+        let plain = env_of(&[("APPDATA", "/ex/roaming")]);
+        assert_eq!(
+            limits_path_with(Os::Windows, &plain),
+            Some(PathBuf::from("/ex/roaming").join("klobuk").join(LIMITS_FILE))
+        );
+        let moved = env_of(&[(ENV_PRIVATE_FILE, "/ex/elsewhere/mine.toml")]);
+        assert_eq!(
+            limits_path_with(Os::Windows, &moved),
+            Some(PathBuf::from("/ex/elsewhere").join(LIMITS_FILE))
+        );
+        assert_eq!(limits_path_with(Os::Windows, &env_of(&[])), None);
+    }
+
+    #[test]
+    fn a_missing_or_broken_reading_is_no_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIMITS_FILE);
+        assert_eq!(read_limits(&path), None);
+        for broken in ["", "{ not json", "[1]", "{\"five_hour\": 5}"] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(read_limits(&path), None, "{broken:?}");
+        }
+        let fx = fixture();
+        let mut ctx = fx.ctx;
+        assert_eq!(ctx.brake(), Brake::Open, "no file set: no brake");
+        ctx.limits_file = Some(path.clone());
+        assert_eq!(ctx.brake(), Brake::NoReading, "a broken file");
+        assert!(ctx.may_start_session().unwrap(), "nothing runs: one may start");
     }
 
     #[test]

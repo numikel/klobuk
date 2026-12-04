@@ -14,7 +14,9 @@ fn hook(cwd: &Path, event: &str, env: &[(&str, &str)], stdin: &serde_json::Value
     c.args(["hook", event])
         .current_dir(cwd)
         .env_remove("KLOBUK_RUN")
-        .env_remove("KLOBUK_ISSUE");
+        .env_remove("KLOBUK_ISSUE")
+        // the usage reading lives next to the private file: never the real user's
+        .env(common::ENV_PRIVATE_FILE, cwd.join("no-private-file.toml"));
     for (k, v) in env {
         c.env(k, v);
     }
@@ -415,4 +417,74 @@ fn pre_tool_denies_dot_dot_traversal_even_under_the_report_dir() {
     let dotted = f.wt.join("src").join(".").join("..").join("Cargo.toml");
     let (_, out, _) = hook(&f.wt, "pre-tool", &env, &pre_tool(&dotted, "Edit"));
     assert!(out.contains("deny"), "{out}");
+}
+
+// ---- the usage reading (asf-253); every number below is invented ----
+
+#[test]
+fn status_records_both_usage_windows_in_the_file_every_repository_shares() {
+    let f = fixture(None);
+    let user = tempfile::tempdir().unwrap();
+    // the directory does not exist yet
+    let private = user.path().join("klobuk").join("private.toml");
+    let private = private.to_string_lossy().into_owned();
+    let file = user.path().join("klobuk").join("limits.json");
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        (common::ENV_PRIVATE_FILE, private.as_str()),
+    ];
+    let read =
+        || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+    let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+
+    // before the first response of a session there is nothing to record
+    let (code, out, _) = hook(&f.wt, "status", &env, &serde_json::json!({ "session_id": "s" }));
+    assert!(code == 0 && out.contains("asf-1"), "{out}");
+    assert!(!file.exists());
+
+    let before = now();
+    let both = serde_json::json!({ "rate_limits": {
+        "five_hour": { "used_percentage": 23.5, "resets_at": 1_900_000_000 },
+        "seven_day": { "used_percentage": 41.2, "resets_at": 1_900_400_000 } } });
+    let (code, out, _) = hook(&f.wt, "status", &env, &both);
+    assert!(
+        code == 0 && out.contains("asf-1"),
+        "the status line still prints: {out}"
+    );
+    let v = read();
+    assert_eq!(v["five_hour"]["used_percentage"], 23.5);
+    assert_eq!(v["five_hour"]["resets_at"], 1_900_000_000_i64);
+    assert_eq!(v["seven_day"]["used_percentage"], 41.2);
+    assert_eq!(v["seven_day"]["resets_at"], 1_900_400_000_i64);
+    let seen = v["five_hour"]["observed_at"].as_i64().unwrap();
+    assert!((before..=now()).contains(&seen), "{v}");
+
+    // a window that is absent stays as it was
+    let one = serde_json::json!({ "rate_limits": {
+        "five_hour": { "used_percentage": 30, "resets_at": 1_900_000_000 } } });
+    hook(&f.wt, "status", &env, &one);
+    let v = read();
+    assert_eq!(v["five_hour"]["used_percentage"], 30.0);
+    assert_eq!(v["seven_day"]["used_percentage"], 41.2);
+
+    // a broken file is replaced, never fatal
+    std::fs::write(&file, "{ not json").unwrap();
+    let (code, out, _) = hook(&f.wt, "status", &env, &one);
+    assert!(code == 0 && out.contains("asf-1"), "{out}");
+    let v = read();
+    assert_eq!(v["five_hour"]["used_percentage"], 30.0);
+    assert!(v["seven_day"].is_null(), "{v}");
+
+    // the limits are the account's: a session with no run context records them too
+    let other = [(common::ENV_PRIVATE_FILE, private.as_str())];
+    let low = serde_json::json!({ "rate_limits": {
+        "five_hour": { "used_percentage": 31, "resets_at": 1_900_000_000 } } });
+    assert_eq!(hook(&f.wt, "status", &other, &low).0, 0);
+    assert_eq!(read()["five_hour"]["used_percentage"], 31.0);
+
+    let left: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["limits.json"], "no temporary file stays behind");
 }

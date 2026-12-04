@@ -3804,6 +3804,7 @@ mod tests {
             config,
             store,
             lane: LANE_ORCHESTRATOR.into(),
+            limits_file: None,
         };
         let issue = ctx
             .store
