@@ -400,6 +400,29 @@ impl Default for ServeCfg {
     }
 }
 
+/// `[limits]`: how much of each subscription window of the account the loop leaves unused. The windows
+/// are those Claude Code reports to the status line (`rate_limits.five_hour`, `rate_limits.seven_day`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsCfg {
+    /// Percent of the 5-hour window that stays unused (0 to 50); `0` turns its brake off.
+    pub five_hour_reserve_pct: u32,
+    /// Percent of the weekly window that stays unused (0 to 50); `0` turns its brake off.
+    pub weekly_reserve_pct: u32,
+}
+
+/// The largest reserve: more would leave the factory less than half of a window.
+const MAX_RESERVE_PCT: u32 = 50;
+
+impl Default for LimitsCfg {
+    fn default() -> Self {
+        LimitsCfg {
+            five_hour_reserve_pct: 10,
+            weekly_reserve_pct: 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -416,6 +439,7 @@ pub struct Config {
     pub methodology: MethodologyCfg,
     pub notify: NotifyCfg,
     pub serve: ServeCfg,
+    pub limits: LimitsCfg,
 }
 
 const TEMPLATE: &str = r#"# Klobuk configuration (committed). Unknown sections are ignored.
@@ -504,6 +528,10 @@ every_minutes = 30 # then again this often while it still waits; 0 reminds only 
 [serve]                   # defaults of `klobuk serve`; the --interval and --max-ticks flags override them; an edit applies on the next tick of a running serve
 interval_s = 10           # seconds between ticks; >= 1
 # max_ticks = 600         # with --until-done: stop after this many ticks (the pulse and the TUI then say `max_ticks`); absent: no limit
+
+[limits]                  # the account's subscription limits, as factory sessions report them; shared with everything else on the account
+five_hour_reserve_pct = 10 # percent of the 5-hour window that stays unused (0 to 50): at 100 minus this, `klobuk serve` starts and sends nothing until the window resets; 0 turns this brake off
+weekly_reserve_pct = 10   # the same for the weekly window
 "#;
 
 impl Config {
@@ -617,6 +645,16 @@ impl Config {
         }
         if self.serve.max_ticks == Some(0) {
             return Err(ConfigError::Invalid("serve.max_ticks must be >= 1".into()));
+        }
+        for (key, value) in [
+            ("five_hour_reserve_pct", self.limits.five_hour_reserve_pct),
+            ("weekly_reserve_pct", self.limits.weekly_reserve_pct),
+        ] {
+            if value > MAX_RESERVE_PCT {
+                return Err(ConfigError::Invalid(format!(
+                    "limits.{key} must be between 0 and {MAX_RESERVE_PCT}"
+                )));
+            }
         }
         if !matches!(self.merge.target.as_str(), "local" | "github") {
             return Err(ConfigError::Invalid(format!(

@@ -31,6 +31,14 @@ const EDITABLE: &[(&str, &str)] = &[
         "worker.budget_usd",
         "USD budget per issue; cost as reported by Claude Code: API list prices incl. cache, on a subscription an equivalent, not a bill",
     ),
+    (
+        "limits.five_hour_reserve_pct",
+        "percent of the account's 5-hour usage window to leave unused (0 to 50): at 100 minus this the loop pauses until the window resets; 0 turns this brake off",
+    ),
+    (
+        "limits.weekly_reserve_pct",
+        "percent of the account's weekly usage window to leave unused (0 to 50): at 100 minus this the loop pauses until the window resets; 0 turns this brake off",
+    ),
     ("scheduler.max_parallel", "workers running at the same time"),
     ("review.required", "run a read-only reviewer before every merge"),
     (
@@ -148,6 +156,9 @@ const APPLIES: &[(&str, Applies)] = &[
     ("review.model", Applies::NextTick),
     ("planner.budget_usd", Applies::NextPlan),
     ("worker.budget_usd", Applies::NextTick),
+    // `Ctx::brake` judges the reading against the refreshed config at every check
+    ("limits.five_hour_reserve_pct", Applies::NextTick),
+    ("limits.weekly_reserve_pct", Applies::NextTick),
     ("scheduler.max_parallel", Applies::NextTick),
     ("review.required", Applies::NextTick),
     ("review.max_rounds", Applies::NextTick),
@@ -325,6 +336,20 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Budgets,
         kind: FieldKind::Number,
         help: "stops the worker; cost as Claude Code says",
+    },
+    ConfigField {
+        key: "limits.five_hour_reserve_pct",
+        label: "5-hour reserve (%)",
+        group: ConfigGroup::Budgets,
+        kind: FieldKind::Number,
+        help: "pause the loop to keep this much unused (0: off)",
+    },
+    ConfigField {
+        key: "limits.weekly_reserve_pct",
+        label: "Weekly reserve (%)",
+        group: ConfigGroup::Budgets,
+        kind: FieldKind::Number,
+        help: "the same for the weekly window (0: off)",
     },
     ConfigField {
         key: "scheduler.max_parallel",

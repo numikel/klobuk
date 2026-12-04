@@ -18,6 +18,7 @@ pub mod github;
 pub mod ids;
 pub mod jsonl;
 pub mod lane;
+pub mod limits;
 pub mod method;
 pub mod model;
 pub mod plan;

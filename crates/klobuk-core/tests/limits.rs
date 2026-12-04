@@ -1,0 +1,271 @@
+//! The usage-limit brake, on invented readings.
+
+use klobuk_core::config::LimitsCfg;
+use klobuk_core::limits::*;
+use klobuk_core::Config;
+use serde_json::json;
+use time::macros::datetime;
+
+const NOW: i64 = 1_900_000_000;
+const LATER: i64 = NOW + 3_600;
+const MUCH_LATER: i64 = NOW + 400_000;
+
+fn window(used: f64, resets_at: i64) -> Window {
+    Window {
+        used_percentage: used,
+        resets_at,
+        observed_at: NOW - 5,
+    }
+}
+
+fn reading(five: Option<f64>, week: Option<f64>) -> Reading {
+    Reading {
+        five_hour: five.map(|u| window(u, LATER)),
+        seven_day: week.map(|u| window(u, MUCH_LATER)),
+    }
+}
+
+fn brake(r: &Reading) -> Brake {
+    judge(Some(r), &LimitsCfg::default(), NOW)
+}
+
+fn paused(window: WindowKind, used: f64, resets_at: i64) -> Brake {
+    Brake::Paused(Pause {
+        window,
+        used_percentage: used,
+        resets_at,
+    })
+}
+
+#[test]
+fn both_reserves_default_to_ten_and_values_outside_0_to_50_are_rejected() {
+    let c = Config::from_toml("").unwrap();
+    assert_eq!((c.limits.five_hour_reserve_pct, c.limits.weekly_reserve_pct), (10, 10));
+    let c = Config::from_toml("[limits]\nfive_hour_reserve_pct = 0\nweekly_reserve_pct = 50\n").unwrap();
+    assert_eq!((c.limits.five_hour_reserve_pct, c.limits.weekly_reserve_pct), (0, 50));
+    for bad in [
+        "five_hour_reserve_pct = 51",
+        "weekly_reserve_pct = 51",
+        "five_hour_reserve_pct = -1",
+        "weekly_reserve_pct = 2.5",
+    ] {
+        assert!(Config::from_toml(&format!("[limits]\n{bad}\n")).is_err(), "{bad}");
+    }
+    let template = Config::from_toml(Config::default_toml()).unwrap();
+    assert_eq!(template.limits, LimitsCfg::default());
+    assert!(Config::default_toml().contains("[limits]"));
+}
+
+#[test]
+fn a_window_brakes_at_and_above_100_minus_its_reserve_and_not_below() {
+    assert_eq!(brake(&reading(Some(89.9), Some(20.0))), Brake::Open);
+    assert_eq!(
+        brake(&reading(Some(90.0), Some(20.0))),
+        paused(WindowKind::FiveHour, 90.0, LATER)
+    );
+    assert_eq!(
+        brake(&reading(Some(97.5), Some(20.0))),
+        paused(WindowKind::FiveHour, 97.5, LATER)
+    );
+    assert_eq!(brake(&reading(Some(20.0), Some(89.9))), Brake::Open);
+    assert_eq!(
+        brake(&reading(Some(20.0), Some(90.0))),
+        paused(WindowKind::Weekly, 90.0, MUCH_LATER)
+    );
+    assert_eq!(
+        brake(&reading(Some(20.0), Some(100.0))),
+        paused(WindowKind::Weekly, 100.0, MUCH_LATER)
+    );
+}
+
+#[test]
+fn each_window_has_its_own_reserve_and_zero_turns_it_off() {
+    let cfg = |five, week| LimitsCfg {
+        five_hour_reserve_pct: five,
+        weekly_reserve_pct: week,
+    };
+    let r = reading(Some(80.0), Some(80.0));
+    assert_eq!(judge(Some(&r), &cfg(10, 10), NOW), Brake::Open);
+    assert_eq!(
+        judge(Some(&r), &cfg(20, 10), NOW),
+        paused(WindowKind::FiveHour, 80.0, LATER)
+    );
+    assert_eq!(
+        judge(Some(&r), &cfg(10, 20), NOW),
+        paused(WindowKind::Weekly, 80.0, MUCH_LATER)
+    );
+    let full = reading(Some(100.0), Some(100.0));
+    assert_eq!(
+        judge(Some(&full), &cfg(0, 10), NOW),
+        paused(WindowKind::Weekly, 100.0, MUCH_LATER)
+    );
+    assert_eq!(
+        judge(Some(&full), &cfg(10, 0), NOW),
+        paused(WindowKind::FiveHour, 100.0, LATER)
+    );
+    assert_eq!(judge(Some(&full), &cfg(0, 0), NOW), Brake::Open);
+    assert_eq!(
+        judge(None, &cfg(0, 0), NOW),
+        Brake::Open,
+        "with both brakes off a missing reading restricts nothing"
+    );
+}
+
+#[test]
+fn with_both_windows_at_their_level_the_later_reset_is_the_one_waited_for() {
+    assert_eq!(
+        brake(&reading(Some(95.0), Some(93.0))),
+        paused(WindowKind::Weekly, 93.0, MUCH_LATER)
+    );
+}
+
+#[test]
+fn a_window_whose_reset_has_passed_is_void() {
+    let r = reading(Some(100.0), Some(10.0));
+    assert_eq!(judge(Some(&r), &LimitsCfg::default(), LATER), Brake::Open);
+    assert_eq!(
+        judge(Some(&r), &LimitsCfg::default(), LATER - 1),
+        paused(WindowKind::FiveHour, 100.0, LATER)
+    );
+    assert_eq!(
+        judge(Some(&r), &LimitsCfg::default(), MUCH_LATER),
+        Brake::NoReading,
+        "both windows have reset"
+    );
+}
+
+#[test]
+fn no_reading_allows_one_session_at_a_time() {
+    for none in [None, Some(&Reading::default())] {
+        let b = judge(none, &LimitsCfg::default(), NOW);
+        assert_eq!(b, Brake::NoReading);
+        assert!(b.may_start(0));
+        assert!(!b.may_start(1));
+    }
+    assert!(Brake::Open.may_start(7));
+    assert!(!paused(WindowKind::Weekly, 95.0, LATER).may_start(0));
+}
+
+#[test]
+fn the_status_line_input_gives_both_windows_with_the_observation_time() {
+    // the shape of https://code.claude.com/docs/en/statusline, the numbers invented
+    let input = json!({
+        "rate_limits": {
+            "five_hour": { "used_percentage": 23.5, "resets_at": LATER },
+            "seven_day": { "used_percentage": 41, "resets_at": MUCH_LATER },
+            "spend_limit": { "used_percentage": 99.0, "resets_at": MUCH_LATER }
+        }
+    });
+    let r = Reading::from_status(&input, NOW).unwrap();
+    assert_eq!(
+        r.five_hour,
+        Some(Window {
+            used_percentage: 23.5,
+            resets_at: LATER,
+            observed_at: NOW
+        })
+    );
+    assert_eq!(r.seven_day.unwrap().used_percentage, 41.0);
+}
+
+#[test]
+fn an_input_without_limits_gives_no_reading_and_a_half_window_is_left_out() {
+    for input in [
+        json!({}),
+        json!({ "rate_limits": null }),
+        json!({ "rate_limits": {} }),
+        json!({ "rate_limits": { "five_hour": { "used_percentage": 5 } } }),
+        json!({ "rate_limits": { "five_hour": { "resets_at": LATER } } }),
+        json!({ "rate_limits": { "seven_day": { "used_percentage": "5", "resets_at": LATER } } }),
+    ] {
+        assert_eq!(Reading::from_status(&input, NOW), None, "{input}");
+    }
+    let one = json!({ "rate_limits": { "seven_day": { "used_percentage": 5, "resets_at": LATER } } });
+    let r = Reading::from_status(&one, NOW).unwrap();
+    assert!(r.five_hour.is_none() && r.seven_day.is_some());
+}
+
+#[test]
+fn a_newer_reading_replaces_the_windows_it_has_and_keeps_the_others() {
+    let old = reading(Some(10.0), Some(95.0));
+    let newer = reading(Some(30.0), None);
+    let merged = old.clone().updated(newer);
+    assert_eq!(merged.five_hour.unwrap().used_percentage, 30.0);
+    assert_eq!(merged.seven_day, old.seven_day, "an absent window erases no brake");
+}
+
+#[test]
+fn the_account_limit_messages_are_recognised_and_other_text_is_not() {
+    // texts from https://code.claude.com/docs/en/errors
+    assert_eq!(
+        limit_window("You've hit your session limit · resets 3:45pm"),
+        Some(WindowKind::FiveHour)
+    );
+    assert_eq!(
+        limit_window("You've hit your weekly limit · resets Mon 12:00am"),
+        Some(WindowKind::Weekly)
+    );
+    assert_eq!(
+        limit_window("You’ve hit your session limit"),
+        Some(WindowKind::FiveHour)
+    );
+    for other in [
+        "You've used 85% of your session limit · resets 3:45pm",
+        "You've hit your Opus limit · resets 3:45pm",
+        "You've hit your monthly spend limit · raise it",
+        "API Error: Server is temporarily limiting requests (not your usage limit)",
+        "The test says: You've hit your session limit",
+    ] {
+        assert_eq!(limit_window(other), None, "{other}");
+    }
+}
+
+#[test]
+fn the_reset_time_of_a_message_is_the_next_such_local_time() {
+    // a Friday, local time two hours ahead of UTC
+    let now = datetime!(2030-03-01 14:00 +2);
+    let at = |line: &str| reset_in_message(line, now);
+    let ts = |t: time::OffsetDateTime| Some(t.unix_timestamp());
+    assert_eq!(
+        at("You've hit your session limit · resets 3:45pm"),
+        ts(datetime!(2030-03-01 15:45 +2))
+    );
+    assert_eq!(
+        at("You've hit your session limit · resets 9am"),
+        ts(datetime!(2030-03-02 09:00 +2)),
+        "that time of day has passed: tomorrow"
+    );
+    assert_eq!(
+        at("You've hit your weekly limit · resets Mon 12:00am"),
+        ts(datetime!(2030-03-04 00:00 +2))
+    );
+    assert_eq!(
+        at("You've hit your session limit · resets 12:30pm (Europe/Warsaw)"),
+        ts(datetime!(2030-03-02 12:30 +2))
+    );
+    for none in [
+        "You've hit your session limit",
+        "You've hit your session limit · resets soon",
+        "You've hit your session limit · resets 13:00pm",
+    ] {
+        assert_eq!(at(none), None, "{none}");
+    }
+}
+
+#[test]
+fn the_pause_says_the_window_its_use_and_the_local_reset_time() {
+    let now = datetime!(2030-03-01 14:00 +2);
+    let p = |window, resets: time::OffsetDateTime| Pause {
+        window,
+        used_percentage: 92.4,
+        resets_at: resets.unix_timestamp(),
+    };
+    assert_eq!(
+        pause_text(&p(WindowKind::FiveHour, datetime!(2030-03-01 16:05 +2)), now),
+        "paused for usage limits: 5-hour window 92% used, resets 16:05"
+    );
+    assert_eq!(
+        pause_text(&p(WindowKind::Weekly, datetime!(2030-03-04 00:00 +2)), now),
+        "paused for usage limits: weekly window 92% used, resets 2030-03-04 00:00"
+    );
+}

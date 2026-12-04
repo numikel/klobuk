@@ -782,3 +782,27 @@ fn gate_max_rounds_is_a_merge_setting_not_a_field_of_a_gate() {
     }
     assert!(unset_key(&out, "gate.max_rounds").is_err(), "a required key");
 }
+
+#[test]
+fn the_two_reserves_are_budget_fields_with_default_ten_and_a_range_of_0_to_50() {
+    for (key, label) in [
+        ("limits.five_hour_reserve_pct", "5-hour reserve (%)"),
+        ("limits.weekly_reserve_pct", "Weekly reserve (%)"),
+    ] {
+        let f = fields().iter().find(|f| f.key == key).unwrap();
+        assert_eq!(
+            (f.label, f.group, f.kind),
+            (label, ConfigGroup::Budgets, FieldKind::Number),
+            "{key}"
+        );
+        assert_eq!(f.default_value().as_deref(), Some("10"), "{key}");
+        assert_eq!(applies(key), Applies::NextTick, "{key}");
+        for ok in ["0", "10", "50"] {
+            let out = set_key("", key, ok).unwrap_or_else(|e| panic!("{key} = {ok}: {e}"));
+            Config::from_toml(&out).unwrap();
+        }
+        for bad in ["51", "-1", "1.5", "many"] {
+            assert!(set_key("", key, bad).is_err(), "{key} = {bad}");
+        }
+    }
+}
