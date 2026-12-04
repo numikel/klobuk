@@ -21,7 +21,6 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 time = { workspace = true }
-ulid = { workspace = true }
 globset = { workspace = true }
 
 [dev-dependencies]
