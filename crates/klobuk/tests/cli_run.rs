@@ -2541,3 +2541,91 @@ fn a_second_infrastructure_stop_blocks_the_issue_and_says_so() {
     assert_eq!(gate_runs(&log), 3);
     assert_eq!(rerun_events(&f), 1);
 }
+
+// ---- a turn that ends because the account's usage limit was reached (asf-253) ----
+
+/// The screen text klobuk matches, as https://code.claude.com/docs/en/errors words it.
+const SESSION_LIMIT_LINE: &str = "You've hit your session limit · resets 3:45pm";
+const LIMIT_CONTINUE: &str = "The usage limit has reset; continue where you left off.";
+
+fn limit_events(f: &F) -> Vec<Event> {
+    store(f)
+        .events_since(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "run.limit_paused" || e.kind == "run.limit_continued")
+        .collect()
+}
+
+/// The reset has passed: the newest pause again, with a `resume_at` long ago.
+fn limit_has_reset(f: &F) {
+    let run = active_run(f);
+    let mut payload = limit_events(f).pop().expect("a pause to carry on from").payload;
+    payload["resume_at"] = "2000-01-01T00:00:00Z".into();
+    store(f)
+        .append_event(&NewEvent {
+            kind: "run.limit_paused".into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload,
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_session_stopped_by_the_usage_limit_waits_for_the_reset_and_gets_one_continue_message() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    patch_run(
+        &f,
+        RunPatch {
+            tool_calls: Some(4),
+            ..RunPatch::default()
+        },
+    );
+    agent_idle_showing(&f, &pane_after(SESSION_LIMIT_LINE, ""));
+
+    let res = watch_once(&f);
+    let detail = res["transitions"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("usage limit"), "{res}");
+    assert_eq!(
+        res["transitions"][0]["to"], "working",
+        "paused, not failed: {res}"
+    );
+    let events = limit_events(&f);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["window"], "five_hour");
+    assert_eq!(events[0].payload["message"], SESSION_LIMIT_LINE);
+
+    // until the reset nothing goes out, however often it looks; no BLOCKER, no stall
+    for _ in 0..3 {
+        let res = watch_once(&f);
+        assert!(res["transitions"].as_array().unwrap().is_empty(), "{res}");
+    }
+    assert_eq!(prompts(&f).len(), 1, "only the kick-off");
+    assert_eq!(active_run(&f).state, RunState::Working);
+    assert_eq!(blockers(&f), 0);
+    assert!(api_events(&f).is_empty(), "not an API error");
+
+    limit_has_reset(&f);
+    watch_once(&f);
+    assert_eq!(prompts(&f).pop().unwrap(), LIMIT_CONTINUE);
+    assert_eq!(limit_events(&f).pop().unwrap().kind, "run.limit_continued");
+    // the old message may still be on the screen: no second send
+    watch_once(&f);
+    watch_once(&f);
+    assert_eq!(prompts(&f).len(), 2);
+    assert_eq!(active_run(&f).state, RunState::Working);
+}
+
+#[test]
+fn the_continue_message_is_not_typed_over_what_stands_in_the_input_box() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    agent_idle_showing(&f, &pane_after(SESSION_LIMIT_LINE, "let me think"));
+    watch_once(&f);
+    limit_has_reset(&f);
+    watch_once(&f);
+    assert_eq!(prompts(&f).len(), 1);
+}

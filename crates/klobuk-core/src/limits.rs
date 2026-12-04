@@ -244,3 +244,18 @@ pub fn pause_text(p: &Pause, now: OffsetDateTime) -> String {
         local_time(p.resets_at, now)
     )
 }
+
+/// The length of the 5-hour window, in seconds.
+const SESSION_WINDOW_S: i64 = 5 * 3600;
+
+/// When the limit of a usage-limit line is over, for a line that no reading dates: the reset it names,
+/// else a session window from `now`. A session reset further away than the window lasts is yesterday's
+/// time of day read as tomorrow's, so it has passed.
+pub fn resume_after(window: WindowKind, line: &str, now: OffsetDateTime) -> i64 {
+    let unix = now.unix_timestamp();
+    match reset_in_message(line, now) {
+        Some(t) if window == WindowKind::FiveHour && t - unix > SESSION_WINDOW_S => unix,
+        Some(t) => t,
+        None => unix + SESSION_WINDOW_S,
+    }
+}

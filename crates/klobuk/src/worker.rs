@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use klobuk_core::config::{GateWhen, SelfTest};
+use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Window, WindowKind};
 use klobuk_core::*;
 use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
 use klobuk_vcs::{run_gates, GitCli};
@@ -19,7 +20,7 @@ use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::ctx::{Ctx, ENV_ISSUE, FACTORY_DIR};
+use crate::ctx::{local_now, read_limits, record_limits, Ctx, ENV_ISSUE, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode};
 
 pub const RUNS_DIR: &str = "runs";
@@ -962,10 +963,10 @@ struct ApiEnding {
     input: String,
 }
 
-/// Looks from the bottom of the pane for the error line: the input box, its borders and the hints
-/// under it are skipped, anything the agent printed after the error means the turn went on. An error
-/// that sending again cannot cure is not one.
-fn api_error_ending(screen: &str) -> Option<ApiEnding> {
+/// Looks from the bottom of the pane for the last thing the agent said, when `wanted` knows it: the
+/// input box, its borders and the hints under it are skipped, anything the agent printed after it means
+/// the turn went on. Returns that line and what stands in the input box under it.
+fn pane_ending<'a>(screen: &'a str, wanted: impl Fn(&str) -> bool) -> Option<(&'a str, String)> {
     let mut input = None;
     for line in screen
         .lines()
@@ -975,11 +976,8 @@ fn api_error_ending(screen: &str) -> Option<ApiEnding> {
         .take(API_ERROR_WITHIN)
     {
         let text = line.trim_start_matches(AGENT_MARKS).trim_start();
-        if text.starts_with("API Error:") || text.starts_with("Request timed out") {
-            return transient_api_error(text).then(|| ApiEnding {
-                error: text.to_string(),
-                input: input.unwrap_or_default(),
-            });
+        if wanted(text) {
+            return Some((text, input.unwrap_or_default()));
         }
         if line.starts_with(AGENT_MARKS) {
             return None;
@@ -989,6 +987,53 @@ fn api_error_ending(screen: &str) -> Option<ApiEnding> {
         }
     }
     None
+}
+
+/// A pane that ends on a transient API or network error. An error that sending again cannot cure is
+/// not one.
+fn api_error_ending(screen: &str) -> Option<ApiEnding> {
+    let (text, input) = pane_ending(screen, |t| {
+        t.starts_with("API Error:") || t.starts_with("Request timed out")
+    })?;
+    transient_api_error(text).then(|| ApiEnding {
+        error: text.to_string(),
+        input,
+    })
+}
+
+// ---- a turn that ends because the account's usage limit was reached ----
+
+/// What an agent is told once the limit that stopped it has reset.
+const LIMIT_CONTINUE: &str = "The usage limit has reset; continue where you left off.";
+
+/// Waited past the reset before the continue message, for a clock that runs a little ahead.
+const LIMIT_MARGIN_S: i64 = 30;
+
+/// A pane that still ends on the same limit message this long after the continue message is not going
+/// to move by itself.
+const LIMIT_GRACE_S: i64 = 600;
+
+/// Event for an agent whose turn ended on a usage-limit message. Its payload has the `window`, the
+/// `message` as printed, the run's `tool_calls` and `resume_at`, when the continue message is due.
+const LIMIT_PAUSED: &str = "run.limit_paused";
+
+/// Event for the continue message sent after such a pause (`message`, `tool_calls`).
+const LIMIT_CONTINUED: &str = "run.limit_continued";
+
+/// A pane whose last agent message says the account's usage limit is reached.
+struct LimitEnding {
+    window: WindowKind,
+    line: String,
+    input: String,
+}
+
+fn limit_ending(screen: &str) -> Option<LimitEnding> {
+    let (line, input) = pane_ending(screen, |t| limit_window(t).is_some())?;
+    Some(LimitEnding {
+        window: limit_window(line)?,
+        line: line.to_string(),
+        input,
+    })
 }
 
 /// The wait before the resend that follows `resends` earlier ones.
@@ -2714,6 +2759,18 @@ impl<'a> Worker<'a> {
             };
             let handle = Self::handle(run)?;
             let info = self.rt.info(&handle).ok();
+            // first of all: an agent stopped by the usage limit is idle without having finished, and
+            // neither `auto_finish` nor the API-error resend may take it for something else
+            let idle = info
+                .as_ref()
+                .is_some_and(|i| matches!(i.state, AgentState::Idle | AgentState::Done));
+            if idle && run.state == RunState::Working && issue.status != Status::InReview {
+                let screen = self.rt.read(&handle, API_PANE_LINES).unwrap_or_default();
+                if let Some(end) = limit_ending(&screen) {
+                    transitions.extend(self.recover_limit(run, &handle, end)?);
+                    continue;
+                }
+            }
             let issue = self.auto_finish(run, &issue, info.as_ref())?.unwrap_or(issue);
             if issue.status == Status::InReview {
                 if mode == GateMode::Inline {
@@ -2805,6 +2862,10 @@ impl<'a> Worker<'a> {
     /// outage the agent got over. After `worker.api_retries` resends the next sight of the error stalls
     /// the run with a BLOCKER. No run attempt and no review round is used.
     fn recover_api_error(&self, run: &Run, h: &AgentHandle) -> Result<Option<Transition>, AppError> {
+        // nothing is sent while the loop is paused for the usage limits, and no resend is counted
+        if self.ctx.pause().is_some() {
+            return Ok(None);
+        }
         let Ok(screen) = self.rt.read(h, API_PANE_LINES) else {
             return Ok(None);
         };
@@ -2888,6 +2949,144 @@ impl<'a> Worker<'a> {
                 api_backoff_s(n)
             ),
         }))
+    }
+
+    /// A run whose turn ended on the usage limit stays `working`: it is paused, neither failed nor
+    /// stalled. Once the limit has reset it gets one [`LIMIT_CONTINUE`], into an empty input box only.
+    /// The state is in the run's events, like that of [`Worker::recover_api_error`], so a restarted
+    /// `klobuk serve` goes on where it stopped. A pane that still shows the very same message
+    /// [`LIMIT_GRACE_S`] after the continue message stalls the run with a BLOCKER.
+    fn recover_limit(
+        &self,
+        run: &Run,
+        h: &AgentHandle,
+        end: LimitEnding,
+    ) -> Result<Option<Transition>, AppError> {
+        let events = events_of(self.ctx, &run.issue_id, &[LIMIT_PAUSED, LIMIT_CONTINUED])?;
+        let last = events
+            .iter()
+            .rev()
+            .find(|e| e.run_id.as_deref() == Some(run.id.as_str()))
+            .filter(|e| e.payload["tool_calls"].as_i64() == Some(run.tool_calls))
+            .filter(|e| e.payload["message"].as_str() == Some(end.line.as_str()));
+        let transition = |to: RunState, detail: String| Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to,
+            detail,
+        };
+        let now = OffsetDateTime::now_utc();
+        let Some(last) = last else {
+            let resume = self.note_limit(run, &end)?;
+            return Ok(Some(transition(
+                run.state,
+                format!(
+                    "usage limit reached ({} window): paused, continues {}",
+                    end.window.label(),
+                    local_time(resume, local_now())
+                ),
+            )));
+        };
+        let since = |text: &str| OffsetDateTime::parse(text, &Rfc3339).ok();
+        if last.kind == LIMIT_CONTINUED {
+            if since(&last.ts).is_none_or(|at| (now - at).whole_seconds() < LIMIT_GRACE_S) {
+                return Ok(None);
+            }
+            let reason = format!("{}; the continue message did not move the agent", end.line);
+            self.set_state(run, RunState::Stalled, Some(reason.clone()))?;
+            self.blocker(
+                run,
+                format!(
+                    "The agent of {id} still shows `{line}` after the continue message. The run is stalled. When the \
+                     limit has reset, send `klobuk run reply {id} <text>`; that puts the run back to working.",
+                    id = run.issue_id,
+                    line = end.line
+                ),
+            )?;
+            return Ok(Some(transition(RunState::Stalled, reason)));
+        }
+        let due = last.payload["resume_at"].as_str().and_then(since);
+        if due.is_some_and(|d| now < d) || self.ctx.pause().is_some() {
+            return Ok(None);
+        }
+        let probe: String = dense(LIMIT_CONTINUE).chars().take(KICKOFF_PROBE_CHARS).collect();
+        if !end.input.is_empty() && !dense(&end.input).starts_with(&probe) {
+            return Ok(None); // somebody is typing: not ours to send over
+        }
+        // written before the send: a crash in it must not turn into a message on every tick
+        self.limit_event(
+            LIMIT_CONTINUED,
+            run,
+            json!({ "message": end.line, "tool_calls": run.tool_calls }),
+        )?;
+        let sent = if end.input.is_empty() {
+            self.send_kickoff(h, LIMIT_CONTINUE).map(|_| ())
+        } else {
+            self.rt.send_keys(h, &["enter"])
+        };
+        let result = match sent {
+            Ok(()) => String::new(),
+            Err(e) => format!("; the send failed: {e}"),
+        };
+        Ok(Some(transition(
+            run.state,
+            format!("the usage limit has reset: the continue message was sent{result}"),
+        )))
+    }
+
+    /// Records the first sight of a limit message: the run's [`LIMIT_PAUSED`] event, and in the shared
+    /// reading that the window is used up, so that the whole loop pauses even when the status line has
+    /// not said so. Returns when the run is due to go on (Unix seconds).
+    fn note_limit(&self, run: &Run, end: &LimitEnding) -> Result<i64, AppError> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let file = self.ctx.limits_file.as_deref();
+        let reported = file
+            .and_then(read_limits)
+            .and_then(|r| r.valid(end.window, now))
+            .map(|w| w.resets_at);
+        let resets_at = reported.unwrap_or_else(|| resume_after(end.window, &end.line, local_now()));
+        if let Some(path) = file {
+            let mut full = Reading::default();
+            full.set(
+                end.window,
+                Window {
+                    used_percentage: 100.0,
+                    resets_at,
+                    observed_at: now,
+                },
+            );
+            if let Err(e) = record_limits(path, full) {
+                eprintln!("klobuk: cannot record the usage limits: {e}");
+            }
+        }
+        let resume = resets_at.saturating_add(LIMIT_MARGIN_S);
+        let resume_at = OffsetDateTime::from_unix_timestamp(resume)
+            .ok()
+            .and_then(|t| t.format(&Rfc3339).ok())
+            .unwrap_or_else(now_rfc3339);
+        self.limit_event(
+            LIMIT_PAUSED,
+            run,
+            json!({
+                "window": end.window,
+                "message": end.line,
+                "tool_calls": run.tool_calls,
+                "resume_at": resume_at,
+            }),
+        )?;
+        Ok(resume)
+    }
+
+    fn limit_event(&self, kind: &str, run: &Run, payload: serde_json::Value) -> Result<(), AppError> {
+        self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload,
+        })?;
+        Ok(())
     }
 
     /// Writes the [`API_ERROR`] or [`API_RESEND`] event that the next tick reads its state from.

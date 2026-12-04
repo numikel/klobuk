@@ -278,3 +278,31 @@ fn the_pause_says_the_window_its_use_and_the_local_reset_time() {
         "paused for usage limits: weekly window 92% used, resets 2030-03-04 00:00"
     );
 }
+
+#[test]
+fn a_session_limit_is_never_waited_for_longer_than_its_window() {
+    let now = datetime!(2030-03-01 14:00 +2);
+    let at = |window, line: &str| resume_after(window, line, now);
+    let session = WindowKind::FiveHour;
+    assert_eq!(
+        at(session, "You've hit your session limit · resets 3:45pm"),
+        datetime!(2030-03-01 15:45 +2).unix_timestamp()
+    );
+    assert_eq!(
+        at(session, "You've hit your session limit · resets 1:45pm"),
+        now.unix_timestamp(),
+        "an old message: the next 1:45pm is further than a session window, so that reset has passed"
+    );
+    assert_eq!(
+        at(session, "You've hit your session limit"),
+        datetime!(2030-03-01 19:00 +2).unix_timestamp(),
+        "no time named: the length of the window"
+    );
+    assert_eq!(
+        at(
+            WindowKind::Weekly,
+            "You've hit your weekly limit · resets Mon 12:00am"
+        ),
+        datetime!(2030-03-04 00:00 +2).unix_timestamp()
+    );
+}
