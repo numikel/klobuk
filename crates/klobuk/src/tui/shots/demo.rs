@@ -283,6 +283,7 @@ pub fn snapshot() -> Snapshot {
                 mode: ServeMode::Dispatch,
                 age_s: 4,
                 waiting: Vec::new(),
+                paused: None,
             },
             mode: ServeMode::Dispatch,
         }),

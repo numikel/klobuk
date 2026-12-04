@@ -966,7 +966,7 @@ struct ApiEnding {
 /// Looks from the bottom of the pane for the last thing the agent said, when `wanted` knows it: the
 /// input box, its borders and the hints under it are skipped, anything the agent printed after it means
 /// the turn went on. Returns that line and what stands in the input box under it.
-fn pane_ending<'a>(screen: &'a str, wanted: impl Fn(&str) -> bool) -> Option<(&'a str, String)> {
+fn pane_ending(screen: &str, wanted: impl Fn(&str) -> bool) -> Option<(&str, String)> {
     let mut input = None;
     for line in screen
         .lines()

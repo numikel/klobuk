@@ -313,6 +313,44 @@ ends with `stuck` (exit 3) as soon as nothing runs or can start, whether or not 
 you, and the summary names what it was. `--max-ticks N` ends the loop in both modes with `max_ticks`
 (exit 0).
 
+#### Usage limits
+
+On a claude.ai subscription the account has a 5-hour and a weekly usage window, and a loop left
+alone can use both up. `klobuk serve` therefore keeps a reserve of each:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `limits.five_hour_reserve_pct` | `10` | Percent of the 5-hour window that stays unused (0 to 50; `0` turns this brake off) |
+| `limits.weekly_reserve_pct` | `10` | The same for the weekly window |
+
+When a window's use reaches 100 minus its reserve, the loop pauses until that window resets and
+then goes on by itself. During the pause it starts no worker or reviewer, sends no review findings,
+gate failure or conflict back to a worker, and sends no turn again after an API error.
+Verifications and queue gates wait too, because their failure would go back to a worker. Running
+sessions finish their turn, and an already approved branch may still merge. A session that stops on
+`You've hit your session limit` or `You've hit your weekly limit` stays `working` and gets one short
+continue message after the reset. `serve` says `paused for usage limits` with the window, its use
+and the local reset time, the TUI adds a second header line with the same, `klobuk repo status`
+shows the latest reading and its age, and you are notified once when the pause starts and once when
+it ends. `--until-done` keeps waiting through a pause.
+
+**Where the numbers come from.** Claude Code passes `rate_limits` to the
+[status line command](https://code.claude.com/docs/en/statusline), which every worker and reviewer
+runs as `klobuk hook status`. klobuk keeps the latest reading in `limits.json` next to the private
+file (see [What the export keeps out of git](#what-the-export-keeps-out-of-git)), one file for all
+repositories of your user. It reads nothing from the network and no credentials.
+
+- **The limits are shared** with everything else on the account, your own Claude sessions included.
+- **The brake works only while factory sessions report.** What you use elsewhere is seen with the
+  next report of a factory session, not before.
+- **Without a valid reading** (a fresh machine, or every window past its reset) the loop starts at
+  most one session at a time, whatever `max_parallel` says, until a session reports. Claude Code
+  sends no `rate_limits` to API-key users: set both reserves to `0` there, which turns the brake and
+  this rule off.
+
+Commands you run by hand (`klobuk run start`, `klobuk merge tick`, `klobuk run reply`) are not held
+back.
+
 ### 5. Watch and answer
 
 ```bash
@@ -537,6 +575,10 @@ model = "opus"            # model the reviewer runs on
 max_rounds = 2            # `changes` verdicts allowed before the human decides
 max_parallel = 2          # reviewers running at once; the next verified item waits without failing
 
+[limits]                  # the account's subscription limits, see "Usage limits"
+five_hour_reserve_pct = 10 # percent of the 5-hour window left unused (0 to 50; 0: brake off)
+weekly_reserve_pct = 10    # the same for the weekly window
+
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)
 model = "claude-haiku-5-5"
@@ -589,7 +631,7 @@ reported and never fatal.
 | Command | Purpose |
 | --- | --- |
 | `klobuk repo init [--prefix p]` | Create `.factory/` (config + database); idempotent, adopts a committed config |
-| `klobuk repo status` / `klobuk repo doctor` | Counts per status and claims / environment and store health (git, config, database, herdr, claude, github, gitignore, private) |
+| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, github, gitignore, private) |
 | `klobuk config show` / `klobuk config set <key> <value>` | Read and change the editable settings in `.factory/config.toml` (validated, comments kept) |
 | `klobuk issue list [--status s] [--type t] [--label l] [--ready]` | List issues |
 | `klobuk issue show <id> [--dossier]` | One issue with dependencies; `--dossier` adds comments and hand-offs |

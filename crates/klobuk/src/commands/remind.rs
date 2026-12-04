@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use klobuk_core::limits::{pause_text, Pause};
 use klobuk_core::remind::{self, EventIndex, WaitInput, WaitKind, Waiting, EVENT_REMINDED};
 use klobuk_core::{
     AgentRuntime, Comment, CommentType, IssueFilter, IssueId, IssueStore, NewEvent, LANE_HUMAN,
@@ -25,6 +26,11 @@ use crate::tui::app::unanswered_questions;
 
 /// How long `[notify] command` may run before it is killed.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Events that record the notifications of a pause for the usage limits and of its end, so that each
+/// is sent once, across restarts too.
+const LIMITS_PAUSED: &str = "limits.paused";
+const LIMITS_RESUMED: &str = "limits.resumed";
 
 /// Events read from the store per round when catching up.
 const EVENT_PAGE: usize = 2000;
@@ -43,6 +49,8 @@ const ATTENTION_SOUND: &str = "request";
 pub struct RemindState {
     cursor: u64,
     index: EventIndex,
+    /// The last word on the usage limits was that the loop paused.
+    limits_paused: bool,
 }
 
 impl RemindState {
@@ -60,6 +68,11 @@ impl RemindState {
             self.cursor = last.seq;
             for e in &events {
                 self.index.absorb(e);
+                match e.kind.as_str() {
+                    LIMITS_PAUSED => self.limits_paused = true,
+                    LIMITS_RESUMED => self.limits_paused = false,
+                    _ => {}
+                }
             }
             if events.len() < EVENT_PAGE {
                 return Ok(());
@@ -160,15 +173,65 @@ pub fn send_due(
     Ok(out)
 }
 
-/// Notifies through the runtime, runs `[notify] command` and records the event.
-/// `about` is `(issue, kind, age_minutes)`. The caller notes the time in the [`EventIndex`].
-fn deliver(
+/// Tells the human once that the loop paused for the usage limits, and once that it goes on again.
+/// Returns the line that was sent, if any. Off only when every notification is off.
+pub fn notify_limits(
     ctx: &Ctx,
     rt: &dyn AgentRuntime,
-    about: (&IssueId, WaitKind, u64),
+    state: &mut RemindState,
+    pause: Option<&Pause>,
+    now_local: OffsetDateTime,
+) -> Result<Option<String>, AppError> {
+    let cfg = &ctx.config.notify;
+    if cfg.after_minutes == 0 && !cfg.on_new {
+        return Ok(None);
+    }
+    state.sync(&ctx.store)?;
+    if pause.is_some() == state.limits_paused {
+        return Ok(None);
+    }
+    let (kind, event, title, body) = match pause {
+        Some(p) => (
+            "limits_paused",
+            LIMITS_PAUSED,
+            "klobuk paused for usage limits",
+            pause_text(p, now_local),
+        ),
+        None => (
+            "limits_resumed",
+            LIMITS_RESUMED,
+            "klobuk resumed after the usage limits",
+            "the usage limits allow work again: the loop goes on".to_string(),
+        ),
+    };
+    let text = format!("{title}: {body}");
+    let words = Words {
+        title,
+        body: &body,
+        text: &text,
+    };
+    let (notify_error, command_error) = send(ctx, rt, ("", kind, 0), &words);
+    ctx.store.append_event(&NewEvent {
+        kind: event.into(),
+        issue_id: None,
+        run_id: None,
+        actor: Some(LANE_ORCHESTRATOR.into()),
+        payload: serde_json::json!({
+            "text": text, "notify_error": notify_error, "command_error": command_error,
+        }),
+    })?;
+    state.limits_paused = pause.is_some();
+    Ok(Some(text))
+}
+
+/// The two ways a notification goes out; returns why the runtime's and the command's failed.
+/// `about` is `(issue, kind, age_minutes)`, the issue empty for news about the whole loop.
+fn send(
+    ctx: &Ctx,
+    rt: &dyn AgentRuntime,
+    about: (&str, &str, u64),
     words: &Words,
-    payload: serde_json::Value,
-) -> Result<Sent, AppError> {
+) -> (Option<String>, Option<String>) {
     let (issue, kind, age_minutes) = about;
     let notify_error = rt
         .notify(words.title, words.body, Some(ATTENTION_SOUND))
@@ -185,6 +248,21 @@ fn deliver(
         ];
         run_command(&ctx.config.notify.command, &env, &ctx.root, COMMAND_TIMEOUT).err()
     };
+    (notify_error, command_error)
+}
+
+/// Notifies through the runtime, runs `[notify] command` and records the event.
+/// `about` is `(issue, kind, age_minutes)`. The caller notes the time in the [`EventIndex`].
+fn deliver(
+    ctx: &Ctx,
+    rt: &dyn AgentRuntime,
+    about: (&IssueId, WaitKind, u64),
+    words: &Words,
+    payload: serde_json::Value,
+) -> Result<Sent, AppError> {
+    let (issue, kind, age_minutes) = about;
+    let (notify_error, command_error) =
+        send(ctx, rt, (issue.as_ref(), &kind.to_string(), age_minutes), words);
     ctx.store.append_event(&NewEvent {
         kind: EVENT_REMINDED.into(),
         issue_id: Some(issue.clone()),

@@ -47,6 +47,10 @@ const REVIEW_STARTED: &str = "merge.review_started";
 /// end of the history, with no started reviewer after them, are the ones that count in a row.
 const REVIEW_START_FAILED: &str = "merge.review_start_failed";
 
+/// Event for a round whose reviewer the usage limits held back; payload as [`REVIEW_STARTED`]. A later
+/// tick starts the reviewer, and the start is no failure.
+const REVIEW_HELD: &str = "merge.review_held";
+
 /// Event `klobuk merge retry` appends: the human fixed the cause, so the failed starts before it no
 /// longer count towards `REVIEW_START_ATTEMPTS`.
 const MERGE_RETRIED: &str = "merge.retried";
@@ -1365,7 +1369,8 @@ fn waits_for_reviewer(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
         return Ok(false);
     }
     let limit = ctx.config.review.max_parallel as usize;
-    if super::run::active_run_counts(ctx)?.reviewers < limit {
+    // the usage limits may hold the reviewer back although a slot of its own is free
+    if super::run::active_run_counts(ctx)?.reviewers < limit && ctx.may_start_session()? {
         return Ok(false);
     }
     if changes_rounds(ctx, &item.issue_id)? >= ctx.config.review.max_rounds as usize {
@@ -1438,13 +1443,18 @@ fn enter_review(ctx: &Ctx, item: &MergeItem, run: &Option<Run>) -> Result<MergeI
             ..MergePatch::default()
         },
     )?;
+    // held back by the usage limits (the gates have just finished): `poll_review` starts the reviewer later
+    let held = !ctx.may_start_session()?;
     ctx.store.append_event(&NewEvent {
-        kind: REVIEW_STARTED.into(),
+        kind: if held { REVIEW_HELD } else { REVIEW_STARTED }.into(),
         issue_id: Some(issue.id.clone()),
         run_id: item.run_id.clone(),
         actor: Some(LANE_ORCHESTRATOR.into()),
         payload: serde_json::json!({ "after_comment": after_comment, "round": rounds + 1 }),
     })?;
+    if held {
+        return Ok(updated);
+    }
     match Worker::new(ctx).and_then(|w| w.start_review(&issue, run)) {
         Ok(_) => Ok(updated),
         Err(e) => review_start_failed(ctx, item, &e.message),
@@ -1561,8 +1571,8 @@ fn restart_reviewer(ctx: &Ctx, item: &MergeItem) -> Result<Option<MergeItem>, Ap
 }
 
 /// What the review events of an item say about the current round: the comment id after which a
-/// verdict belongs to it, and whether its reviewer failed to start (the last `review_started` /
-/// `review_start_failed` event is the failure).
+/// verdict belongs to it, and whether a reviewer is still owed (the last `review_started` /
+/// `review_start_failed` / `review_held` event is not a start).
 struct ReviewRound {
     boundary: i64,
     start_failed: bool,
@@ -1591,6 +1601,12 @@ fn review_round(ctx: &Ctx, id: &IssueId) -> Result<ReviewRound, AppError> {
                     round.skipped = false;
                 }
                 REVIEW_START_FAILED => {
+                    round.start_failed = true;
+                    round.skipped = false;
+                }
+                // a new round without a reviewer yet: an earlier round's verdict is not its verdict
+                REVIEW_HELD => {
+                    round.boundary = e.payload["after_comment"].as_i64().unwrap_or(round.boundary);
                     round.start_failed = true;
                     round.skipped = false;
                 }
@@ -1662,6 +1678,8 @@ fn poll_review(
             let done = integrate(ctx, item, &run, &wt, true, mode)?;
             Ok((done.state != MergeState::Reviewing).then_some(done))
         }
+        // nothing is sent during a pause for the usage limits: the verdict stays and is read again
+        Verdict::Changes(_) if ctx.pause().is_some() => Ok(None),
         Verdict::Changes(findings) => request_changes(ctx, item, &findings).map(Some),
     }
 }

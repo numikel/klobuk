@@ -119,6 +119,7 @@ fn serve_dispatch_starts_ready_slots_from_the_plan() {
     let b = repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
     let c = repo.create_issue("c", &["--ready", "--scope", "src/c.rs"]);
     let d = repo.create_issue("d", &["--dep", &a, "--scope", "docs/**"]);
+    usage_low(&repo); // without a reading the loop would start one session at a time
 
     let res = repo.ok(&["serve", "--once", "--dispatch"]);
     assert_eq!(res["started"], serde_json::json!([a, b]), "capacity 2: {res}");
@@ -481,6 +482,7 @@ fn serve_picks_up_a_config_edit_on_the_next_tick() {
     fake_runtime_one_slot(&repo);
     let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
     let b = repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
+    usage_low(&repo);
 
     let live = LiveServe::start(
         &repo,
@@ -1819,6 +1821,7 @@ fn verification_of_finished_runs_leaves_the_tick_and_shares_the_single_slot() {
     let a = finished_worker(&g.repo, "src/**", "src/a.rs");
     let b = finished_worker(&g.repo, "docs/**", "docs/b.md");
     let c = g.repo.create_issue("later", &["--ready", "--scope", "lib/**"]);
+    usage_low(&g.repo);
 
     let mut args = LOOP.to_vec();
     args.push("--dispatch");
@@ -2279,5 +2282,348 @@ fn the_loop_runs_a_verification_again_once_when_a_gate_was_stopped_by_the_infras
         ["validating", "done"].contains(&g.issue_status(&a).as_str()),
         "{}",
         g.issue_status(&a)
+    );
+}
+
+// ---- the usage-limit brake (asf-253); every reading below is invented ----
+
+/// Writes the usage reading the loop of `repo` sees: next to the private file the tests point at.
+/// Each window is `(used percentage, seconds from now until it resets)`.
+fn usage(repo: &Repo, five_hour: Option<(f64, i64)>, weekly: Option<(f64, i64)>) {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let window = |w: Option<(f64, i64)>| {
+        w.map(|(used, resets_in)| {
+            serde_json::json!({ "used_percentage": used, "resets_at": now + resets_in, "observed_at": now })
+        })
+    };
+    let reading = serde_json::json!({ "five_hour": window(five_hour), "seven_day": window(weekly) });
+    usage_file(repo, &reading.to_string());
+}
+
+fn usage_file(repo: &Repo, text: &str) {
+    // the file stands in the repository root here, and must not make main dirty
+    let exclude = repo.path().join(".git/info/exclude");
+    let old = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !old.contains("limits.json") {
+        std::fs::write(&exclude, format!("{old}\nlimits.json\n")).unwrap();
+    }
+    std::fs::write(repo.path().join("limits.json"), text).unwrap();
+}
+
+/// A reading well below both levels: the brake is open.
+fn usage_low(repo: &Repo) {
+    usage(repo, Some((10.0, 3_600)), Some((10.0, 400_000)));
+}
+
+fn fake_of(repo: &Repo) -> FakeRuntime {
+    FakeRuntime::new(repo.path().join(".factory/fake-runtime.json"))
+}
+
+fn ops(repo: &Repo, op: &str) -> Vec<serde_json::Value> {
+    fake_of(repo)
+        .log()
+        .into_iter()
+        .filter(|e| e.op == op)
+        .map(|e| e.args)
+        .collect()
+}
+
+#[test]
+fn serve_dispatch_follows_the_reading_paused_open_or_one_session_at_a_time() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    let b = repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
+    let dispatch = || repo.ok(&["serve", "--once", "--dispatch"]);
+    let none = serde_json::json!([]);
+
+    // at the level of either window, or both: nothing starts
+    for (five, week, says) in [
+        (90.0, 20.0, "5-hour window 90% used"),
+        (20.0, 90.0, "weekly window 90% used"),
+        (99.0, 95.0, "weekly window 95% used"),
+    ] {
+        usage(&repo, Some((five, 3_600)), Some((week, 400_000)));
+        let res = dispatch();
+        assert_eq!(res["started"], none, "{res}");
+        let text = res["paused"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("paused for usage limits: {says}, resets ")),
+            "{res}"
+        );
+    }
+    let human = repo.klobuk().args(["serve", "--once"]).output().unwrap();
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human.contains("paused for usage limits: weekly window 95% used"),
+        "{human}"
+    );
+
+    // a broken file is no reading: one session, whatever the free slots
+    usage_file(&repo, "{ not json");
+    let res = dispatch();
+    assert_eq!(res["started"], serde_json::json!([a]), "{res}");
+    assert!(res["paused"].is_null(), "{res}");
+    // ... and while it runs, no second one: with no file, or with every window past its reset
+    std::fs::remove_file(repo.path().join("limits.json")).unwrap();
+    assert_eq!(dispatch()["started"], none);
+    usage(&repo, Some((100.0, -10)), Some((100.0, -10)));
+    assert_eq!(dispatch()["started"], none);
+    // below the level the free slot is used
+    usage(&repo, Some((89.9, 3_600)), Some((89.9, 400_000)));
+    let res = dispatch();
+    assert_eq!(res["started"], serde_json::json!([b]), "{res}");
+}
+
+#[test]
+fn serve_until_done_waits_through_a_pause_notifies_once_and_goes_on_by_itself() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    usage(&repo, Some((93.0, 3_600)), None);
+
+    // nothing runs and nothing may start: without the brake this would be a dead end
+    let mut live = LiveServe::start(&repo, &["serve", "--until-done", "--dispatch", "--interval", "1"]);
+    assert!(
+        live.first["result"]["paused"]
+            .as_str()
+            .is_some_and(|t| t.contains("5-hour window 93% used")),
+        "{}",
+        live.first
+    );
+    let pulse = || -> serde_json::Value {
+        std::fs::read_to_string(repo.path().join(".factory/runs/serve.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    };
+    live.wait_until(|_| pulse()["ticks"].as_u64().is_some_and(|t| t >= 3));
+    assert!(live.running(), "never stuck because of a pause");
+    assert!(
+        pulse()["paused"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("paused for usage limits")),
+        "{}",
+        pulse()
+    );
+    let titles = || -> Vec<String> {
+        ops(&repo, "notify")
+            .iter()
+            .map(|n| n["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(titles(), ["klobuk paused for usage limits"], "once, not per tick");
+
+    // the window resets: the loop goes on without being asked
+    usage_low(&repo);
+    live.wait_until(|lines| {
+        lines
+            .iter()
+            .any(|l| l["result"]["started"] == serde_json::json!([a.clone()]))
+    });
+    assert!(pulse()["paused"].is_null(), "{}", pulse());
+    live.stop();
+    assert_eq!(
+        titles(),
+        [
+            "klobuk paused for usage limits",
+            "klobuk resumed after the usage limits"
+        ]
+    );
+}
+
+/// A repo with `[review] required` and one issue whose worker has just finished.
+fn finished_for_review(repo: &Repo) -> String {
+    use_fake_runtime_with(repo, ("[review]\nrequired = false", "[review]\nrequired = true"));
+    let a = repo.create_issue("first", &["--ready", "--scope", "src/**"]);
+    finish_work(repo, &a, "src/x.rs");
+    a
+}
+
+fn use_fake_runtime_with(repo: &Repo, (from, to): (&str, &str)) {
+    let cfg = repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap().replace("\r\n", "\n");
+    assert!(s.contains(from), "{from}");
+    let s = s
+        .replace(from, to)
+        .replace("runtime = \"herdr\"", "runtime = \"fake\"");
+    std::fs::write(&cfg, s).unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-q", "-m", "cfg"]);
+}
+
+fn finish_work(repo: &Repo, id: &str, file: &str) {
+    repo.ok(&["run", "start", id]);
+    let wt = repo.path().join(".worktrees").join(id);
+    commit_in(&wt, file, "x\n");
+    let report = wt.join(".factory").join("runs").join(id).join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    repo.ok(&[
+        "--lane",
+        id,
+        "issue",
+        "finish",
+        id,
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+}
+
+fn queue(repo: &Repo) -> Vec<klobuk_core::MergeItem> {
+    SqliteStore::open(&repo.path().join(".factory/factory.db"))
+        .unwrap()
+        .merge_queue()
+        .unwrap()
+}
+
+fn reviewer_of(repo: &Repo) -> String {
+    let issues = repo.ok(&["issue", "list"]);
+    issues
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "review")
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .next_back()
+        .expect("a review issue")
+}
+
+#[test]
+fn a_paused_loop_starts_no_reviewer_and_sends_no_findings_back() {
+    let repo = Repo::initialised();
+    let a = finished_for_review(&repo);
+    let started = ops(&repo, "start_agent").len();
+
+    usage(&repo, Some((95.0, 3_600)), Some((10.0, 400_000)));
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(ops(&repo, "start_agent").len(), started, "no reviewer");
+    assert!(
+        queue(&repo).is_empty(),
+        "no verification either: its failure would be sent back"
+    );
+
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(ops(&repo, "start_agent").len(), started + 1, "the reviewer");
+    assert_eq!(queue(&repo)[0].state, MergeState::Reviewing);
+
+    let reviewer = reviewer_of(&repo);
+    repo.ok(&[
+        "--lane",
+        &reviewer,
+        "issue",
+        "comment",
+        &a,
+        "--type",
+        "DECISION",
+        "--to",
+        "human",
+        "--body",
+        "changes:\n- src/x.rs: no test",
+    ]);
+    let prompts = ops(&repo, "prompt").len();
+    usage(&repo, Some((10.0, 3_600)), Some((90.0, 400_000)));
+    repo.ok(&["serve", "--once"]);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(ops(&repo, "prompt").len(), prompts, "nothing is sent");
+    assert_eq!(queue(&repo)[0].state, MergeState::Reviewing, "the verdict waits");
+    assert_eq!(repo.ok(&["issue", "show", &a])["issue"]["status"], "validating");
+
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    let sent = ops(&repo, "prompt");
+    assert_eq!(sent.len(), prompts + 1);
+    assert!(
+        sent.last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("asked for changes"),
+        "{sent:?}"
+    );
+    assert_eq!(repo.ok(&["issue", "show", &a])["issue"]["status"], "in-progress");
+}
+
+#[test]
+fn without_a_reading_the_reviewer_waits_while_another_session_runs() {
+    let repo = Repo::initialised();
+    let a = finished_for_review(&repo);
+    let b = repo.create_issue("busy", &["--ready", "--scope", "docs/**"]);
+    repo.ok(&["run", "start", &b]);
+    let started = ops(&repo, "start_agent").len();
+
+    repo.ok(&["serve", "--once"]);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(ops(&repo, "start_agent").len(), started, "one session at a time");
+    let q = queue(&repo);
+    assert_eq!(
+        (q[0].issue_id.to_string(), q[0].state),
+        (a.clone(), MergeState::Queued)
+    );
+
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(ops(&repo, "start_agent").len(), started + 1, "a reading arrived");
+    assert_eq!(queue(&repo)[0].state, MergeState::Reviewing);
+}
+
+#[test]
+fn a_paused_loop_does_not_send_a_turn_again_after_an_api_error() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    repo.ok(&["run", "start", &a]);
+    fake_of(&repo)
+        .script(serde_json::json!({
+            "info": [{"state": "idle"}],
+            "screen": "> go\n\n  ⎿  API Error: 529 overloaded_error\n\n│ >  │\n  ? for shortcuts",
+        }))
+        .unwrap();
+    let sent = ops(&repo, "prompt").len();
+    let events = || {
+        SqliteStore::open(&repo.path().join(".factory/factory.db"))
+            .unwrap()
+            .events_since(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind.starts_with("run.api_"))
+            .count()
+    };
+
+    usage(&repo, Some((90.0, 3_600)), None);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(
+        (ops(&repo, "prompt").len(), events()),
+        (sent, 0),
+        "nothing is counted"
+    );
+
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(events(), 1, "open again: the back-off starts");
+}
+
+#[test]
+fn a_limit_message_pauses_the_whole_loop() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    let b = repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
+    // the status line still says there is room; the pane says otherwise
+    usage(&repo, Some((60.0, 3_600)), Some((10.0, 400_000)));
+    repo.ok(&["run", "start", &a]);
+    fake_of(&repo)
+        .script(serde_json::json!({
+            "info": [{"state": "idle"}],
+            "screen": "> go\n\n  ⎿  You've hit your session limit · resets 3:45pm\n\n│ >  │\n  ? for shortcuts",
+        }))
+        .unwrap();
+
+    let res = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(res["started"], serde_json::json!([]), "{b} must not start: {res}");
+    assert!(
+        res["paused"]
+            .as_str()
+            .is_some_and(|t| t.contains("5-hour window 100% used")),
+        "{res}"
     );
 }

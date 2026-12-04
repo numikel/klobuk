@@ -452,6 +452,26 @@ fn a_negative_reminder_delay_and_the_command_list_are_refused() {
 }
 
 #[test]
+fn the_usage_reserves_are_listed_edited_and_kept_within_0_to_50() {
+    let r = Repo::initialised();
+    for key in ["limits.five_hour_reserve_pct", "limits.weekly_reserve_pct"] {
+        let rows = r.ok(&["config", "show"]);
+        assert_eq!(entry(rows.as_array().unwrap(), key)["value"], 10, "{key}");
+        r.ok(&["config", "set", key, "0"]);
+        r.ok(&["config", "set", key, "50"]);
+        for bad in ["51", "many"] {
+            let (code, ecode, msg) = r.err(&["config", "set", key, bad]);
+            assert_eq!((code, ecode.as_str()), (1, "validation"), "{key} {bad}: {msg}");
+        }
+    }
+    let text = String::from_utf8(config_bytes(&r)).unwrap();
+    assert!(
+        text.contains("five_hour_reserve_pct = 50") && text.contains("weekly_reserve_pct = 50"),
+        "{text}"
+    );
+}
+
+#[test]
 fn set_changes_clean_after_as_a_list_and_refuses_an_unknown_kind() {
     let r = Repo::initialised();
     let res = r.ok(&[

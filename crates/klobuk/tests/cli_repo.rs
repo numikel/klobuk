@@ -137,6 +137,57 @@ fn status_human_output_is_text() {
 }
 
 #[test]
+fn status_shows_the_latest_usage_reading_and_its_age() {
+    let r = Repo::initialised();
+    let user = tempfile::tempdir().unwrap();
+    let private = user.path().join("private.toml");
+    let status = |json: bool| {
+        let mut c = r.klobuk_private(&private);
+        c.args(["repo", "status"]);
+        if json {
+            c.arg("--json");
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(
+        status(false).contains("usage limits: no reading"),
+        "{}",
+        status(false)
+    );
+
+    // invented numbers: one window ahead of its reset, one past it, both read two minutes ago
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let seen = now - 120;
+    std::fs::write(
+        user.path().join("limits.json"),
+        format!(
+            r#"{{"five_hour":{{"used_percentage":42.4,"resets_at":{},"observed_at":{seen}}},
+                "seven_day":{{"used_percentage":77,"resets_at":{},"observed_at":{seen}}}}}"#,
+            now + 3600,
+            now - 60
+        ),
+    )
+    .unwrap();
+    let text = status(false);
+    assert!(
+        text.contains("usage limits: 5-hour window 42% used, resets "),
+        "{text}"
+    );
+    assert!(
+        text.contains("(read 2 min ago); weekly window 77% used, reset since (read 2 min ago)"),
+        "{text}"
+    );
+    let v: serde_json::Value = serde_json::from_str(status(true).trim()).unwrap();
+    let five = &v["result"]["limits"]["five_hour"];
+    assert_eq!(five["used_percentage"], 42.4, "{v}");
+    assert_eq!(five["resets_at"], now + 3600, "{v}");
+    assert!(five["age_s"].as_i64().unwrap() >= 120, "{v}");
+    assert_eq!(v["result"]["limits"]["seven_day"]["reset_passed"], true, "{v}");
+}
+
+#[test]
 fn not_initialised_is_not_found_exit_1() {
     let r = Repo::new();
     let (code, ecode, msg) = r.err(&["repo", "status"]);

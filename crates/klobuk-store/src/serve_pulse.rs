@@ -75,6 +75,9 @@ pub struct Pulse {
     /// while it works, and after a stop. A pulse written before the field existed reads as empty.
     #[serde(default)]
     pub waiting: Vec<PulseWait>,
+    /// The line that says the loop is paused for the usage limits; `None` while it is not.
+    #[serde(default)]
+    pub paused: Option<String>,
     /// Set by a clean stop only.
     pub stopped_at: Option<String>,
     /// `all_done`, `max_ticks`, `stuck`, `interrupted` or `error: <message>`.
@@ -93,6 +96,7 @@ impl Pulse {
             start_timeout_s: DEFAULT_START_TIMEOUT_S,
             ticks: 0,
             waiting: Vec::new(),
+            paused: None,
             stopped_at: None,
             stop_reason: None,
         }
@@ -121,6 +125,7 @@ impl Pulse {
         self.stopped_at = Some(now.to_string());
         self.stop_reason = Some(reason.into());
         self.waiting.clear();
+        self.paused = None;
     }
 }
 
@@ -135,6 +140,8 @@ pub enum LoopState {
         age_s: i64,
         /// What the loop is idle on (see [`Pulse::waiting`]); empty while it works.
         waiting: Vec<PulseWait>,
+        /// See [`Pulse::paused`].
+        paused: Option<String>,
     },
     Stopped {
         /// `None`: it stopped without saying why (killed, crashed, machine restarted).
@@ -205,6 +212,7 @@ pub fn judge(pulse: Option<&Pulse>, now: OffsetDateTime, pid_alive: Option<bool>
         mode: p.mode,
         age_s,
         waiting: p.waiting.clone(),
+        paused: p.paused.clone(),
     }
 }
 
@@ -218,11 +226,21 @@ impl LoopState {
         matches!(self, LoopState::Running { waiting, .. } if !waiting.is_empty())
     }
 
-    /// The header segment: `loop ok 12 s`, `loop observe`, `loop waiting for you: asf-7 question (+2)`,
+    /// The sentence of a loop that is alive but starts nothing until a usage limit resets (see
+    /// [`Pulse::paused`]); the TUI gives it a header line of its own.
+    pub fn pause_line(&self) -> Option<&str> {
+        match self {
+            LoopState::Running { paused, .. } => paused.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The header segment: `loop paused`, `loop ok 12 s`, `loop observe`, `loop waiting for you: asf-7 question (+2)`,
     /// `LOOP STOPPED 14 min`, `loop not running`.
     pub fn header(&self) -> String {
         match self {
             LoopState::NeverStarted => "loop not running".into(),
+            LoopState::Running { paused: Some(_), .. } => "loop paused".into(),
             LoopState::Running { waiting, .. } if !waiting.is_empty() => {
                 let more = match waiting.len() - 1 {
                     0 => String::new(),
@@ -391,6 +409,7 @@ mod tests {
                 mode: ServeMode::Dispatch,
                 age_s: 12,
                 waiting: Vec::new(),
+                paused: None,
             }
         );
     }
@@ -503,6 +522,7 @@ mod tests {
             mode,
             age_s,
             waiting: Vec::new(),
+            paused: None,
         };
         assert_eq!(running(ServeMode::Dispatch, 12).header(), "loop ok 12 s");
         assert_eq!(running(ServeMode::Observe, 12).header(), "loop observe");
@@ -548,6 +568,7 @@ mod tests {
             mode: ServeMode::Dispatch,
             age_s: 1,
             waiting: Vec::new(),
+            paused: None,
         };
         assert_eq!(running.banner(ServeMode::Dispatch, None), None);
     }
@@ -573,6 +594,7 @@ mod tests {
             mode: ServeMode::Observe,
             age_s: 1,
             waiting: Vec::new(),
+            paused: None,
         };
         assert_eq!(running.explain(ServeMode::Observe, None), None);
         let never = LoopState::NeverStarted.explain(ServeMode::Observe, None).unwrap();
@@ -637,6 +659,19 @@ mod tests {
         v.as_object_mut().unwrap().remove("waiting");
         let old: Pulse = serde_json::from_value(v).unwrap();
         assert!(old.waiting.is_empty());
+    }
+
+    #[test]
+    fn a_paused_loop_says_so_in_the_header_and_a_stop_forgets_it() {
+        let mut p = pulse(10);
+        p.set_waiting(vec![wait("asf-7", "question")]);
+        p.paused = Some("paused for usage limits: weekly window 92% used, resets 16:05".into());
+        let state = judge(Some(&p), at(5), None);
+        assert!(state.is_running());
+        assert_eq!(state.header(), "loop paused");
+        assert_eq!(state.pause_line(), p.paused.as_deref());
+        p.stop("max_ticks", &ts(9));
+        assert_eq!(p.paused, None);
     }
 
     #[test]

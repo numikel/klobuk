@@ -5,7 +5,9 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use klobuk_core::limits::{local_time, WindowKind};
 use klobuk_core::{is_valid_prefix, Config, IssueFilter, IssueStore, Status};
+use klobuk_store::serve_pulse::fmt_age;
 use klobuk_store::SqliteStore;
 use serde::Serialize;
 
@@ -148,6 +150,64 @@ struct StatusResult {
     counts: BTreeMap<String, usize>,
     claims: usize,
     lane: String,
+    /// The latest reading of the account's usage limits; `null` when no session has reported one.
+    limits: Option<BTreeMap<&'static str, WindowStatus>>,
+}
+
+#[derive(Serialize)]
+struct WindowStatus {
+    used_percentage: f64,
+    /// Unix epoch seconds.
+    resets_at: i64,
+    /// Seconds since the reading was taken.
+    age_s: i64,
+    /// The window has reset since: the reading no longer counts.
+    reset_passed: bool,
+}
+
+/// Both windows of the reading on disk, as far as it has them, and the line that says the same.
+fn usage() -> (Option<BTreeMap<&'static str, WindowStatus>>, String) {
+    let now = ctx::local_now();
+    let unix = now.unix_timestamp();
+    let Some(reading) = ctx::limits_path().and_then(|p| ctx::read_limits(&p)) else {
+        return (None, "usage limits: no reading".into());
+    };
+    let mut windows = BTreeMap::new();
+    let mut lines = Vec::new();
+    for (kind, name) in [
+        (WindowKind::FiveHour, "five_hour"),
+        (WindowKind::Weekly, "seven_day"),
+    ] {
+        let Some(w) = reading.window(kind) else {
+            continue;
+        };
+        let age_s = (unix - w.observed_at).max(0);
+        let reset_passed = w.resets_at <= unix;
+        let when = if reset_passed {
+            "reset since".to_string()
+        } else {
+            format!("resets {}", local_time(w.resets_at, now))
+        };
+        lines.push(format!(
+            "{} window {:.0}% used, {when} (read {} ago)",
+            kind.label(),
+            w.used_percentage,
+            fmt_age(age_s)
+        ));
+        windows.insert(
+            name,
+            WindowStatus {
+                used_percentage: w.used_percentage,
+                resets_at: w.resets_at,
+                age_s,
+                reset_passed,
+            },
+        );
+    }
+    if windows.is_empty() {
+        return (None, "usage limits: no reading".into());
+    }
+    (Some(windows), format!("usage limits: {}", lines.join("; ")))
 }
 
 fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
@@ -158,6 +218,7 @@ fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
         *counts.entry(i.status.to_string()).or_default() += 1;
     }
     let claims = ctx.store.active_claims()?.len();
+    let (limits, usage_line) = usage();
     let res = StatusResult {
         root: ctx.root.to_string_lossy().replace('\\', "/"),
         prefix: repo.id_prefix.clone(),
@@ -165,6 +226,7 @@ fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
         counts,
         claims,
         lane: ctx.lane.clone(),
+        limits,
     };
     let mut text = format!(
         "root: {}\nprefix: {}\nnext_seq: {}\n",
@@ -174,6 +236,9 @@ fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
     for s in Status::ALL {
         text.push_str(&format!(" {}={}", s, res.counts[&s.to_string()]));
     }
-    text.push_str(&format!("\nclaims: {}\nlane: {}", res.claims, res.lane));
+    text.push_str(&format!(
+        "\nclaims: {}\nlane: {}\n{usage_line}",
+        res.claims, res.lane
+    ));
     Rendered::new(&res, text)
 }

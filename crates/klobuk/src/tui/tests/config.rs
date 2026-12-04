@@ -53,7 +53,7 @@ fn the_view_has_one_row_per_field_and_the_old_names_are_kept() {
 #[test]
 fn it_lists_the_groups_with_labels_instead_of_dotted_keys_at_120_columns() {
     let a = view(BUDGETS);
-    let t = render_to_text(&a, 120, 40);
+    let t = render_to_text(&a, 120, 42);
     for title in ["MODELS", "BUDGETS", "FLOW", "NOTIFICATIONS"] {
         assert!(t.contains(&format!(" {title}")), "{title}:\n{t}");
     }
@@ -190,7 +190,7 @@ fn the_note_says_where_the_value_is_saved_and_when_it_applies() {
     // the first row (Planning) is selected: only `klobuk plan` reads it
     let t = render_to_text(&view(BUDGETS), 120, 30);
     assert!(t.contains(PLAN_NOTE), "{t}");
-    let t = render_to_text(&view(BUDGETS), 120, 40);
+    let t = render_to_text(&view(BUDGETS), 120, 42);
     let note_at = t.lines().position(|l| l.contains(PLAN_NOTE)).unwrap();
     let last_row = t.lines().position(|l| l.contains("Repeat reminder")).unwrap();
     assert_eq!(

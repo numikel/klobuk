@@ -2,7 +2,7 @@
 //! hints in the footer and the too-small gate. Nothing else draws those rows; a view draws only the
 //! area [`render`] hands it.
 //!
-//! Rows from the top: header, tabs, the banner (only while something needs the human and the view is
+//! Rows from the top: header, why the loop is paused (only while it is), tabs, the banner (only while something needs the human and the view is
 //! not the Now view, which lists it itself), a rule, the view; from the bottom: a rule, then the hints.
 
 use std::time::Duration;
@@ -55,8 +55,9 @@ fn header_line(app: &App) -> Line<'static> {
     // right after the runtime so a narrow terminal never cuts it off
     if let Some(info) = &s.serve {
         spans.push(Span::raw(" · "));
-        // alive but idle on the owner is warn too: the loop is fine, it waits for you
-        let style = if info.state.is_running() && !info.state.is_waiting() {
+        // alive but idle on the owner or paused for the usage limits is warn too: nothing moves
+        let held = info.state.is_waiting() || info.state.pause_line().is_some();
+        let style = if info.state.is_running() && !held {
             t.dim()
         } else {
             t.warn()
@@ -185,6 +186,8 @@ fn footer(app: &App) -> Paragraph<'static> {
 /// The rows the chrome leaves to the view, and where each chrome row is.
 struct Rows {
     header: Rect,
+    /// The second header line: why the loop is paused.
+    pause: Option<Rect>,
     tabs: Rect,
     banner: Option<Rect>,
     /// The rule that closes the top chrome (under the banner, or under the tabs without one).
@@ -195,11 +198,8 @@ struct Rows {
     footer: Rect,
 }
 
-fn split(area: Rect, banner: bool) -> Rows {
-    let mut constraints = vec![Constraint::Length(1), Constraint::Length(1)];
-    if banner {
-        constraints.push(Constraint::Length(1));
-    }
+fn split(area: Rect, pause: bool, banner: bool) -> Rows {
+    let mut constraints = vec![Constraint::Length(1); 2 + usize::from(pause) + usize::from(banner)];
     constraints.extend([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -208,10 +208,12 @@ fn split(area: Rect, banner: bool) -> Rows {
     ]);
     let rows = Layout::vertical(constraints).split(area);
     let n = rows.len();
+    let tabs = 1 + usize::from(pause);
     Rows {
         header: rows[0],
-        tabs: rows[1],
-        banner: banner.then(|| rows[2]),
+        pause: pause.then(|| rows[1]),
+        tabs: rows[tabs],
+        banner: banner.then(|| rows[tabs + 1]),
         top_rule: rows[n - 4],
         body: rows[n - 3],
         rule: rows[n - 2],
@@ -253,8 +255,13 @@ pub fn render(frame: &mut Frame, app: &App) {
         );
         return;
     }
-    let rows = split(area, has_banner(&app.snap, app.view));
+    let pause = app.snap.serve.as_ref().and_then(|i| i.state.pause_line());
+    let rows = split(area, pause.is_some(), has_banner(&app.snap, app.view));
     frame.render_widget(Paragraph::new(header_line(app)), rows.header);
+    if let (Some(line), Some(r)) = (pause, rows.pause) {
+        let line = trunc(&format!(" {line}"), area.width as usize);
+        frame.render_widget(Paragraph::new(Line::styled(line, app.theme.warn())), r);
+    }
     frame.render_widget(tab_bar(app), rows.tabs);
     if let Some(r) = rows.banner {
         frame.render_widget(

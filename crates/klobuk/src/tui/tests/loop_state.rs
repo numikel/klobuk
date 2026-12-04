@@ -15,6 +15,7 @@ fn running(mode: ServeMode, age_s: i64) -> LoopState {
         mode,
         age_s,
         waiting: Vec::new(),
+        paused: None,
     }
 }
 
@@ -30,6 +31,7 @@ fn waiting(what: &[(&str, &str)]) -> LoopState {
                 what: (*what).into(),
             })
             .collect(),
+        paused: None,
     }
 }
 
@@ -89,6 +91,31 @@ fn the_header_says_the_loop_is_alive_and_waiting_for_you_and_for_what() {
             .contains("loop waiting for you: asf-7 worker waits for input (+1)"),
         "the most urgent first, the rest counted"
     );
+}
+
+#[test]
+fn a_paused_loop_gets_a_second_header_line_that_says_why() {
+    let line = "paused for usage limits: weekly window 93% used, resets 2030-03-04 00:00";
+    let state = LoopState::Running {
+        mode: ServeMode::Dispatch,
+        age_s: 4,
+        waiting: Vec::new(),
+        paused: Some(line.into()),
+    };
+    let a = app_on(View::Board, with_loop(snapshot(), state, ServeMode::Dispatch));
+    // the narrowest terminal the views are laid out for: nothing of the sentence is lost
+    let text = render_to_text(&a, 80, 24);
+    assert!(
+        line_of(&text, 0).contains("runtime ok · loop paused · workers"),
+        "{text}"
+    );
+    assert_eq!(line_of(&text, 1), format!(" {line}"), "{text}");
+    assert!(
+        line_of(&text, 2).contains("[2] Board"),
+        "the tabs move down:\n{text}"
+    );
+    let (_, m) = cell_style(&a, "paused for usage limits", "weekly");
+    assert!(!m.contains(Modifier::DIM), "{m:?}");
 }
 
 #[test]

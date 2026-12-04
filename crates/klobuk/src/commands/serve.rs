@@ -44,6 +44,7 @@
 use std::io::Write;
 use std::time::Duration;
 
+use klobuk_core::limits::pause_text;
 use klobuk_core::remind::{EventIndex, WaitKind};
 use klobuk_core::{IssueFilter, IssueId, IssueStore, IssueType, MergeState, RunState};
 use klobuk_store::serve_pulse::{self, LoopState, Pulse, PulseWait, ServeMode};
@@ -51,7 +52,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
-use crate::ctx::{ConfigWatch, Ctx};
+use crate::ctx::{limits_path, local_now, ConfigWatch, Ctx};
 use crate::output::{print_ok, AppError, Rendered};
 use crate::tui::app::unanswered_questions;
 use crate::worker::{self, GateMode, GateRun, GateSlot, Job, WatchResult, Worker};
@@ -81,6 +82,10 @@ pub struct TickReport {
     pub alerts: Vec<remind::Sent>,
     /// Reminders sent in this tick for things that waited too long (`[notify]`).
     pub reminders: Vec<remind::Sent>,
+    /// Why nothing starts and nothing is sent, while a usage limit holds the loop; `null` otherwise.
+    pub paused: Option<String>,
+    /// The notification sent in this tick about a pause or its end.
+    pub limit_notice: Option<String>,
 }
 
 fn blocked_runs(states: impl IntoIterator<Item = RunState>) -> usize {
@@ -200,7 +205,9 @@ fn promote_and_dispatch(
     if dispatch {
         let plan = super::run::current_plan(ctx)?;
         let slots = plan.slots.into_iter().map(|s| s.issue).collect();
-        (started, start_errors) = start_slots(slots, beat, |id| worker.start(id, None).map(drop));
+        // asked before every start: a session that just started counts against the next one
+        let may_start = || ctx.may_start_session().unwrap_or(false);
+        (started, start_errors) = start_slots(slots, beat, may_start, |id| worker.start(id, None).map(drop));
     }
     Ok(Dispatched {
         promoted,
@@ -215,11 +222,15 @@ fn promote_and_dispatch(
 fn start_slots(
     slots: Vec<IssueId>,
     beat: &mut dyn FnMut(),
+    mut may_start: impl FnMut() -> bool,
     mut start: impl FnMut(&IssueId) -> Result<(), AppError>,
 ) -> (Vec<IssueId>, Vec<serde_json::Value>) {
     let mut started = Vec::new();
     let mut start_errors = Vec::new();
     for issue in slots {
+        if !may_start() {
+            break;
+        }
         beat();
         let outcome = start(&issue);
         beat();
@@ -239,9 +250,22 @@ fn tick_inline(
     beat: &mut dyn FnMut(),
 ) -> Result<TickReport, AppError> {
     let worker = Worker::new(ctx)?;
-    let watch = worker.watch()?;
-    let merge = tick_all(ctx, false)?;
+    // paused for the usage limits: no verification and no queued item, whose failures would be sent to
+    // a worker; verdicts are still read (see `merge::poll`)
+    let hold = ctx.pause().is_some();
+    let watch = if hold {
+        worker.watch_in(GateMode::Background)?
+    } else {
+        worker.watch()?
+    };
+    // asked again: the watch may just have seen a usage-limit message
+    let merge = if ctx.pause().is_some() {
+        merge::poll(ctx, merge::main_check_owed(ctx)?)?
+    } else {
+        tick_all(ctx, false)?
+    };
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
+    let (paused, limit_notice) = limits_news(ctx, &worker, reminders)?;
     // Last, so the notifications see the state this tick has just produced.
     let remind::Notices { alerts, reminders } =
         remind::send_due(ctx, &*worker.rt, reminders, time::OffsetDateTime::now_utc())?;
@@ -257,7 +281,21 @@ fn tick_inline(
         questions_waiting: questions_waiting(ctx)?,
         alerts,
         reminders,
+        paused,
+        limit_notice,
     })
+}
+
+/// The pause in force at the end of a tick, and the notification about it or about its end.
+fn limits_news(
+    ctx: &Ctx,
+    worker: &Worker<'_>,
+    reminders: &mut RemindState,
+) -> Result<(Option<String>, Option<String>), AppError> {
+    let pause = ctx.pause();
+    let now = local_now();
+    let notice = remind::notify_limits(ctx, &*worker.rt, reminders, pause.as_ref(), now)?;
+    Ok((pause.map(|p| pause_text(&p, now)), notice))
 }
 
 /// The loop's tick: it never waits for a gate run. A result that is ready is concluded first (merges
@@ -265,6 +303,9 @@ fn tick_inline(
 /// blocked or asking worker and a reviewer's verdict are seen while gates run; promotion and dispatch
 /// come before a new gate run starts, so a long queue never delays a worker start. A red `main` after a
 /// merge halts the tick: no further gate run starts on top of it.
+///
+/// While the loop is paused for the usage limits, a verification or a queue gate is neither started nor
+/// concluded (its failure goes back to a worker); a check of main, which tells only the human, is.
 fn tick_background(
     ctx: &Ctx,
     dispatch: bool,
@@ -277,7 +318,13 @@ fn tick_background(
     let mut gate_event = false;
     let mut transitions = Vec::new();
     let mut items = Vec::new();
-    if let Some(finished) = slot.take_finished() {
+    let hold = ctx.pause().is_some();
+    let finished = if !hold || slot.current().is_some_and(|g| g.kind == "main") {
+        slot.take_finished()
+    } else {
+        None
+    };
+    if let Some(finished) = finished {
         gate_event = true;
         match finished.job {
             Job::Verify(job) => transitions.extend(worker.conclude_verification(job, finished.results)?),
@@ -293,12 +340,15 @@ fn tick_background(
     transitions.append(&mut watch.transitions);
     watch.transitions = transitions;
     // a merge would change the tree that a running check of main is testing (or that just came back red)
-    let polled = merge::poll(ctx, main_red || slot.checks_main())?;
+    // during a pause an owed check of main does not start, so nothing may be merged on top of it
+    let unchecked = hold && merge::main_check_owed(ctx)?;
+    let polled = merge::poll(ctx, main_red || slot.checks_main() || unchecked)?;
     items.extend(polled.items);
     cleanup.append(polled.cleanup);
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
 
-    if !main_red {
+    // asked again: the watch may just have seen a usage-limit message
+    if !main_red && ctx.pause().is_none() {
         let next = merge::start_next(ctx, slot)?;
         items.extend(next.items);
         cleanup.append(next.cleanup);
@@ -306,6 +356,7 @@ fn tick_background(
     }
     gate_event |= slot.started() != started_before;
 
+    let (paused, limit_notice) = limits_news(ctx, &worker, reminders)?;
     let remind::Notices { alerts, reminders } =
         remind::send_due(ctx, &*worker.rt, reminders, time::OffsetDateTime::now_utc())?;
     Ok(TickReport {
@@ -324,6 +375,8 @@ fn tick_background(
         questions_waiting: questions_waiting(ctx)?,
         alerts,
         reminders,
+        paused,
+        limit_notice,
     })
 }
 
@@ -383,6 +436,12 @@ fn text(t: &TickReport) -> String {
             }
         }
     }
+    if let Some(line) = &t.limit_notice {
+        s.push_str(&format!("\nnotified: {line}"));
+    }
+    if let Some(line) = &t.paused {
+        s.push_str(&format!("\n{line}"));
+    }
     s.push_str(&waiting_line(t.questions_waiting));
     s
 }
@@ -427,6 +486,8 @@ struct Assessment {
     /// This serve will start a worker next tick: `--dispatch` is on and the allocation plan has a
     /// slot. Without `--dispatch` nothing here ever starts work, so a plan slot is no progress.
     can_start: bool,
+    /// The loop is paused for the usage limits: that it starts nothing is no dead end.
+    paused: bool,
     /// See `questions_waiting`.
     questions_waiting: usize,
     /// Everything that waits for the owner (see `owner_waits`), whether or not the loop is idle.
@@ -489,6 +550,7 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
         busy,
         gate_busy,
         can_start,
+        paused: ctx.pause().is_some(),
         questions_waiting: questions_waiting(ctx)?,
         waits: owner_waits(ctx)?,
     })
@@ -513,7 +575,8 @@ fn decide(
     if a.open.is_empty() && !a.gate_busy {
         return Some(StopReason::AllDone);
     }
-    if tick_ok && !a.busy && !a.can_start && (exit_when_waiting || a.waits.is_empty()) {
+    let idle = !a.busy && !a.can_start && !a.paused;
+    if tick_ok && idle && (exit_when_waiting || a.waits.is_empty()) {
         return Some(StopReason::Stuck);
     }
     if max_ticks.is_some_and(|n| ticks >= n) && !a.gate_busy {
@@ -683,6 +746,14 @@ impl Heartbeat {
         self.save();
     }
 
+    /// The pause line the TUI shows, written when it changed.
+    fn set_paused(&mut self, paused: Option<&str>) {
+        if self.pulse.paused.as_deref() != paused {
+            self.pulse.paused = paused.map(str::to_string);
+            self.save();
+        }
+    }
+
     /// What the idle loop waits for the owner on (empty while it works); written when it changed.
     fn set_waiting(&mut self, waits: &[OwnerWait]) {
         let list = waits
@@ -712,6 +783,8 @@ impl Heartbeat {
 
 pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     let mut ctx = Ctx::load(cli)?;
+    // the loop, and only the loop, is held back by the usage limits
+    ctx.limits_file = limits_path();
     let mut reminders = RemindState::new();
     if a.once {
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {})?;
@@ -776,6 +849,8 @@ fn serve_loop(
 ) -> Result<Rendered, AppError> {
     let mut watch = ConfigWatch::new(ctx);
     let mut ticks: u64 = 0;
+    // whether the last tick found the loop paused for the usage limits
+    let mut was_paused = false;
     // what the last printed notice said the loop waits for; empty while it does not wait
     let mut announced: Vec<(IssueId, WaitKind)> = Vec::new();
     loop {
@@ -786,7 +861,12 @@ fn serve_loop(
         hb.set_limits(&ctx.config, a);
         let tick_ok = match tick(ctx, a.dispatch, reminders, Some(&mut *gate), &mut || hb.touch()) {
             Ok(t) => {
-                if !t.promoted.is_empty()
+                hb.set_paused(t.paused.as_deref());
+                let pause_changed = t.paused.is_some() != was_paused;
+                was_paused = t.paused.is_some();
+                if pause_changed
+                    || t.limit_notice.is_some()
+                    || !t.promoted.is_empty()
                     || !t.closed_epics.is_empty()
                     || !t.watch.transitions.is_empty()
                     || !t.merge.items.is_empty()
@@ -861,6 +941,7 @@ mod tests {
             busy,
             gate_busy: false,
             can_start,
+            paused: false,
             questions_waiting: 0,
             waits: Vec::new(),
         }
@@ -953,6 +1034,7 @@ mod tests {
         let (started, errors) = start_slots(
             vec![id(1), id(2)],
             &mut || log.borrow_mut().push("beat".into()),
+            || true,
             |i| {
                 log.borrow_mut().push(format!("start {i}"));
                 if *i == id(2) {
@@ -1064,6 +1146,33 @@ mod tests {
             ..a.clone()
         };
         assert_eq!(decide(&answered, 2, None, true, false), Some(StopReason::Stuck));
+    }
+
+    #[test]
+    fn a_paused_loop_is_never_stuck_but_the_tick_limit_still_ends_it() {
+        for exit_when_waiting in [false, true] {
+            let a = Assessment {
+                paused: true,
+                ..assessment(2, false, false)
+            };
+            assert_eq!(decide(&a, 99, None, true, exit_when_waiting), None);
+            assert_eq!(
+                decide(&a, 3, Some(3), true, exit_when_waiting),
+                Some(StopReason::MaxTicks)
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_that_is_no_longer_allowed_ends_the_batch() {
+        let allowed = std::cell::Cell::new(1);
+        let (started, errors) = start_slots(
+            vec![id(1), id(2), id(3)],
+            &mut || {},
+            || allowed.replace(0) > 0,
+            |_| Ok(()),
+        );
+        assert_eq!((started, errors.len()), (vec![id(1)], 0));
     }
 
     #[test]
