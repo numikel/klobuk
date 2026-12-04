@@ -37,7 +37,7 @@ fn col(line: &str, needle: &str) -> usize {
 }
 
 /// Models set, budgets and flow away from their defaults: the mockup's sample data.
-const BUDGETS: &str = "[planner]\nmodel = \"opus\"\nbudget_usd = 5.0\n[worker]\nbudget_usd = 10.0\nmodel = \"sonnet\"\n[scheduler]\nmax_parallel = 2\n[merge]\nverify_main_after = true\n[review]\nrequired = true\nmodel = \"opus\"\n";
+const BUDGETS: &str = "[planner]\nmodel = \"opus\"\nbudget_usd = 8.0\n[worker]\nbudget_usd = 10.0\nmodel = \"sonnet\"\n[scheduler]\nmax_parallel = 2\n[merge]\nverify_main_after = true\n[review]\nrequired = true\nmodel = \"opus\"\n";
 
 #[test]
 fn the_view_has_one_row_per_field_and_the_old_names_are_kept() {
@@ -140,7 +140,7 @@ fn a_value_that_differs_from_the_default_says_so_in_dim_text() {
     let a = view(BUDGETS);
     let t = render_to_text(&a, 120, 40);
     let step = row(&t, "Planning step");
-    assert!(step.contains("$5.00") && step.contains("default $1.00"), "{step}");
+    assert!(step.contains("$8.00") && step.contains("default $5.00"), "{step}");
     let issue = row(&t, "Per issue");
     assert!(
         issue.contains("$10.00") && issue.contains("default $5.00"),
@@ -588,7 +588,7 @@ fn d_puts_a_key_back_to_its_default_after_a_yes() {
     assert_eq!(a.handle_key(key('d')), Action::None);
     match &a.mode() {
         Mode::Confirm { what, .. } => {
-            assert!(what.contains("Planning step") && what.contains("$1.00"), "{what}")
+            assert!(what.contains("Planning step") && what.contains("$5.00"), "{what}")
         }
         other => panic!("expected confirm, got {other:?}"),
     }
@@ -596,7 +596,7 @@ fn d_puts_a_key_back_to_its_default_after_a_yes() {
     assert!(footer_text(&t).contains("Planning step"), "{t}");
     assert_eq!(
         a.handle_key(key('y')),
-        Action::SetConfig("planner.budget_usd".into(), "1.0".into())
+        Action::SetConfig("planner.budget_usd".into(), "5.0".into())
     );
     assert!(matches!(a.mode(), Mode::Normal));
 }
