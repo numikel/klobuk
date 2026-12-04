@@ -68,3 +68,6 @@ max_rounds = 3
 runner = "claude"
 model = "opus"
 budget_usd = 5
+
+[limits]
+weekly_reserve_pct = 30
