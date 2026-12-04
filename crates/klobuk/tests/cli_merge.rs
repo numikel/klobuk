@@ -638,14 +638,15 @@ fn gates_run_in_the_merge_queue_only_when_their_when_lists_merge_or_main() {
     assert!(res["items"][0]["last_error"].is_null(), "{res}");
 
     let ran = lines(&log)[before..].to_vec();
-    assert_eq!(ran.len(), 2, "only the merge and the main gate ran: {ran:?}");
+    // each line of `ran` holds the gate's working directory, a full path: never print it
+    assert_eq!(ran.len(), 2, "only the merge and the main gate ran");
     assert!(
         ran[0].starts_with("m ") && ran[0].contains(".worktrees"),
-        "merge gate in the worktree: {ran:?}"
+        "the first run is not the merge gate in the worktree"
     );
     assert!(
         ran[1].starts_with("r ") && !ran[1].contains(".worktrees"),
-        "main gate in the root: {ran:?}"
+        "the second run is not the main gate in the root"
     );
     let item = &store(&f).merge_queue().unwrap()[0];
     let recorded: Vec<&str> = item.gate_results.iter().map(|g| g.name.as_str()).collect();

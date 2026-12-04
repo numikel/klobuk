@@ -120,9 +120,10 @@ fn pre_tool_denies_outside_scope_with_json_decision() {
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap();
+    // the reason quotes the klobuk binary by its full path: never print it
     assert!(
         reason.contains("Cargo.toml") && reason.contains("src/**"),
-        "{reason}"
+        "the reason does not name Cargo.toml and the scope src/**"
     );
     let kinds: Vec<String> = store(&f)
         .events_since(0, 100)
@@ -147,19 +148,20 @@ fn pre_tool_deny_text_names_the_scope_request_command() {
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap();
+    // the reason quotes the klobuk binary by its full path: never print it
     assert!(
         reason.contains(
             "issue comment asf-1 --type QUESTION --to human --body \"SCOPE: <path> because <reason>\""
         ),
-        "{reason}"
+        "the reason does not give the scope request command"
     );
     assert!(
         reason.contains("continue with other work and check `") && reason.contains("issue inbox`"),
-        "{reason}"
+        "the reason does not say to go on and check the inbox"
     );
     assert!(
         !reason.contains("BLOCKER"),
-        "the scope request replaces the old BLOCKER advice: {reason}"
+        "the scope request replaces the old BLOCKER advice"
     );
 }
 

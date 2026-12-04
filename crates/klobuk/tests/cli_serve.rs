@@ -1663,7 +1663,8 @@ fn only_one_gate_run_is_in_flight_and_the_queue_stays_fifo() {
     let runs = g.runs();
     assert!(
         runs.len() == 2 && runs[0].ends_with(&a) && runs[1].ends_with(&b),
-        "{runs:?}"
+        // the lines are the gate's working directories, full paths: never print them
+        "the gate did not run twice, for {a} and then for {b}"
     );
 }
 

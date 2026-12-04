@@ -354,9 +354,10 @@ fn export_redacts_home_paths_and_warns_without_printing_values() {
     let auto = std::fs::read_to_string(&path).unwrap();
     let comment: serde_json::Value = serde_json::from_str(auto.lines().last().unwrap()).unwrap();
     let exported = comment["body"].as_str().unwrap();
+    // a failure here means the export still holds the real paths: never print it
     assert!(
         exported.starts_with(r"crashed in ~/src/main.rs, also ~\notes.txt and ~/x; kept D:\work\keep.txt;"),
-        "{exported}"
+        "the home paths in the comment are not redacted to ~"
     );
     for gone in ["alice", "bob", "carol"] {
         assert!(!auto.contains(gone), "{gone} still in the export");
@@ -367,7 +368,7 @@ fn export_redacts_home_paths_and_warns_without_printing_values() {
     let stored = shown["comments"][0]["body"].as_str().unwrap();
     assert!(
         stored.contains(&home_text) && stored.contains(r"C:\Users\bob"),
-        "{stored}"
+        "the stored comment does not keep the original paths"
     );
 
     // explicit export: same file, warnings by record and kind, exit 0
@@ -475,8 +476,15 @@ fn export_redacts_the_source_of_an_imported_plan() {
     let (v, code) = json_as(&r, &home, &["plan", "import", plan.to_str().unwrap()]);
     assert_eq!(code, 0, "{v}");
     let exported = std::fs::read_to_string(r.path().join(".factory/issues.jsonl")).unwrap();
-    assert!(exported.contains(r#""source":"~/plan.md#"#), "{exported}");
-    assert!(!exported.contains("alice"), "{exported}");
+    // a failure here means the export still holds the real path: never print the export
+    assert!(
+        exported.contains(r#""source":"~/plan.md#"#),
+        "the source of the plan is not exported as ~/plan.md"
+    );
+    assert!(
+        !exported.contains("alice"),
+        "the export still names the home directory"
+    );
     let shown = r.ok(&["issue", "show", "asf-2"]);
     assert!(
         shown["issue"]["source"].as_str().unwrap().contains("alice"),
@@ -741,8 +749,12 @@ fn a_broken_file_stops_the_export_and_the_error_quotes_nothing() {
         let (v, code) = json_private(&r, &file, &["export"]);
         assert_eq!(code, 1, "{text}: {v}");
         let msg = v["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("private.toml") && msg.contains("not valid"), "{msg}");
-        assert!(!msg.contains("zedwick"), "{msg}");
+        // `msg` names the private file by its full path: never print it
+        assert!(
+            msg.contains("private.toml") && msg.contains("not valid"),
+            "the error does not say that private.toml is not valid"
+        );
+        assert!(!msg.contains("zedwick"), "the error quotes the private file");
     }
 }
 

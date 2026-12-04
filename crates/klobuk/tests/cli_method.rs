@@ -102,8 +102,12 @@ fn validate_lists_problems_and_fails() {
     let dir = r.path().join("broken");
     let path = write_fixture(&dir, FIXTURE, false);
     let (code, ecode, msg) = r.err(&["method", "validate", &path]);
-    assert_eq!((code, ecode.as_str()), (1, "validation"), "{msg}");
-    assert!(msg.contains("prompts/go.md"), "{msg}");
+    // `msg` starts with the full path of the methodology directory: never print it
+    assert_eq!((code, ecode.as_str()), (1, "validation"));
+    assert!(
+        msg.contains("prompts/go.md"),
+        "the error does not name the missing prompts/go.md"
+    );
 
     let missing = r.path().join("nothing-here");
     let (code, ecode, _) = r.err(&["method", "validate", missing.to_str().unwrap()]);
