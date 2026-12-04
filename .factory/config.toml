@@ -8,7 +8,7 @@ default_branch = "main"
 worktrees_dir = ".worktrees"
 
 [scheduler]
-max_parallel = 2
+max_parallel = 1
 hotspots = ["Cargo.toml", "Cargo.lock", "crates/klobuk-core/src/ports.rs"]
 
 [store]
