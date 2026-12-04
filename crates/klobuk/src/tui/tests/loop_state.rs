@@ -96,7 +96,7 @@ fn the_header_says_the_loop_is_alive_and_waiting_for_you_and_for_what() {
 
 #[test]
 fn a_paused_loop_gets_a_second_header_line_that_says_why() {
-    let line = "paused for usage limits: weekly window 93% used, resets 2030-03-04 00:00";
+    let line = "paused for usage limits: weekly window 93% used, resumes at 03-04 00:00";
     let state = LoopState::Running {
         mode: ServeMode::Dispatch,
         age_s: 4,
@@ -129,6 +129,7 @@ fn the_second_header_line_shows_the_limits_with_their_age_or_says_unknown() {
         let mut s = with_loop(snapshot(), running(ServeMode::Dispatch, 4), ServeMode::Dispatch);
         s.limits = Some(LimitsLine {
             text: text.into(),
+            shorter: Vec::new(),
             age: None,
         });
         let frame = render_to_text(&app_on(View::Board, s), 80, 24);
@@ -139,7 +140,7 @@ fn the_second_header_line_shows_the_limits_with_their_age_or_says_unknown() {
 
 #[test]
 fn a_paused_header_line_keeps_the_age_and_fits_80_columns() {
-    let pause = "paused for usage limits: 5-hour window 93% used, resets 14:05";
+    let pause = "paused for usage limits: 5-hour window 93% used, resumes at 14:05";
     let state = LoopState::Running {
         mode: ServeMode::Dispatch,
         age_s: 4,
@@ -149,10 +150,80 @@ fn a_paused_header_line_keeps_the_age_and_fits_80_columns() {
     let mut s = with_loop(snapshot(), state, ServeMode::Dispatch);
     s.limits = Some(LimitsLine {
         text: "limits: 5-hour 93% · read 2 min ago".into(),
+        shorter: Vec::new(),
         age: Some("2 min".into()),
     });
     let frame = render_to_text(&app_on(View::Board, s), 80, 24);
     assert_eq!(line_of(&frame, 1), format!(" {pause} · 2 min old"), "{frame}");
+}
+
+#[test]
+fn the_countdowns_fit_the_width_and_the_weekly_one_gives_way_first() {
+    let now = 1_000_000;
+    let window = |used_percentage, resets_in| {
+        Some(klobuk_core::limits::Window {
+            used_percentage,
+            resets_at: now + resets_in,
+            observed_at: now - 40,
+        })
+    };
+    let reading = klobuk_core::limits::Reading {
+        five_hour: window(69.0, 2 * 3_600 + 5 * 60),
+        seven_day: window(30.0, 6 * 86_400 + 8 * 3_600),
+    };
+    let mut s = with_loop(snapshot(), running(ServeMode::Dispatch, 4), ServeMode::Dispatch);
+    s.limits = Some(crate::ctx::limits_line(
+        Some(&reading),
+        &klobuk_core::config::LimitsCfg::default(),
+        now,
+    ));
+    let a = app_on(View::Board, s);
+    for (width, want) in [
+        (
+            120,
+            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago",
+        ),
+        (
+            84,
+            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (6 d 08 h) · read 40 s ago",
+        ),
+        (
+            80,
+            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% · read 40 s ago",
+        ),
+    ] {
+        let frame = render_to_text(&a, width, 24);
+        assert_eq!(line_of(&frame, 1), want, "{width}:\n{frame}");
+    }
+}
+
+#[test]
+fn a_pause_line_too_wide_for_the_terminal_drops_a_word_before_the_age() {
+    let state = |line: &str| LoopState::Running {
+        mode: ServeMode::Dispatch,
+        age_s: 4,
+        waiting: Vec::new(),
+        paused: Some(line.into()),
+    };
+    for (pause, shown) in [
+        (
+            "paused for usage limits: weekly window 93% used, resumes at 03-04 00:00",
+            "paused for usage limits: weekly 93% used, resumes at 03-04 00:00",
+        ),
+        (
+            "paused for usage limits until you resume (weekly window 93% used)",
+            "paused for usage limits until you resume (weekly window 93% used)",
+        ),
+    ] {
+        let mut s = with_loop(snapshot(), state(pause), ServeMode::Dispatch);
+        s.limits = Some(LimitsLine {
+            text: "limits: unknown (no reading)".into(),
+            shorter: Vec::new(),
+            age: Some("2 min".into()),
+        });
+        let frame = render_to_text(&app_on(View::Board, s), 80, 24);
+        assert_eq!(line_of(&frame, 1), format!(" {shown} · 2 min old"), "{frame}");
+    }
 }
 
 #[test]

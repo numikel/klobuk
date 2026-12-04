@@ -91,18 +91,25 @@ fn header_line(app: &App) -> Line<'static> {
 }
 
 /// The second header line: why the loop is paused, with the age of the reading it goes by; otherwise
-/// the usage limits and their age, or that they are unknown.
-fn limits_row(snap: &Snapshot, theme: &Theme) -> Option<(String, Style)> {
+/// the usage limits, their countdowns and their age, or that they are unknown. At most `width` columns
+/// where shorter wording can do it.
+fn limits_row(snap: &Snapshot, theme: &Theme, width: usize) -> Option<(String, Style)> {
     match snap.serve.as_ref().and_then(|i| i.state.pause_line()) {
         Some(pause) => {
             let age = snap.limits.as_ref().and_then(|l| l.age.as_ref());
-            let line = match age {
+            let mut line = match age {
                 Some(age) => format!("{pause} · {age} old"),
                 None => pause.to_string(),
             };
+            if super::snapshot::text_width(&line) > width {
+                line = line.replacen(" window ", " ", 1);
+            }
             Some((line, theme.warn()))
         }
-        None => snap.limits.as_ref().map(|l| (l.text.clone(), theme.dim())),
+        None => snap
+            .limits
+            .as_ref()
+            .map(|l| (l.fit(width).to_string(), theme.dim())),
     }
 }
 
@@ -272,7 +279,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         );
         return;
     }
-    let second = limits_row(&app.snap, &app.theme);
+    // one column of it is the leading blank
+    let second = limits_row(&app.snap, &app.theme, usize::from(area.width) - 1);
     let rows = split(area, second.is_some(), has_banner(&app.snap, app.view));
     frame.render_widget(Paragraph::new(header_line(app)), rows.header);
     if let (Some((line, style)), Some(r)) = (second, rows.limits) {

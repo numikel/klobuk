@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 use klobuk_core::config::LimitsCfg;
-use klobuk_core::limits::{local_time, WindowKind};
+use klobuk_core::limits::{countdown, local_time, WindowKind};
 use klobuk_core::{is_valid_prefix, Config, IssueFilter, IssueStore, Status};
 use klobuk_store::serve_pulse::fmt_age;
 use klobuk_store::SqliteStore;
@@ -160,7 +160,7 @@ struct WindowStatus {
     used_percentage: f64,
     /// Unix epoch seconds.
     resets_at: i64,
-    /// Seconds since the reading was taken.
+    /// Seconds since the API response the reading came with.
     age_s: i64,
     /// The window has reset since: the reading no longer counts.
     reset_passed: bool,
@@ -189,7 +189,8 @@ fn usage(cfg: &LimitsCfg) -> (Option<BTreeMap<&'static str, WindowStatus>>, Stri
         let when = if reset_passed {
             "reset since".to_string()
         } else {
-            format!("resets {}", local_time(w.resets_at, now))
+            let left = countdown(w.resets_at - unix);
+            format!("resets in {left}, at {}", local_time(w.resets_at, now))
         };
         lines.push(format!(
             "{} window {:.0}% used, {when} (read {} ago)",

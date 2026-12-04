@@ -8,12 +8,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
-use klobuk_core::limits::Reading;
 use klobuk_core::*;
 use serde_json::{json, Value};
 
 use crate::cli::{Cli, HookCmd};
-use crate::ctx::{limits_path, record_limits, Ctx, ENV_ISSUE};
+use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
@@ -58,10 +57,10 @@ fn locate_run(ctx: &Ctx) -> Result<Option<Run>, AppError> {
 /// reading, never the status line.
 fn record_usage(input: &Value) {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let (Some(reading), Some(path)) = (Reading::from_status(input, now), limits_path()) else {
+    let Some(path) = limits_path() else {
         return;
     };
-    if let Err(e) = record_limits(&path, reading) {
+    if let Err(e) = record_status(&path, input, now) {
         eprintln!("klobuk hook: cannot record the usage limits: {e}");
     }
 }

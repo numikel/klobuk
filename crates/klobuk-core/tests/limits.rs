@@ -1,6 +1,6 @@
 //! The usage-limit brake, on invented readings.
 
-use klobuk_core::config::LimitsCfg;
+use klobuk_core::config::{AfterReset, LimitsCfg};
 use klobuk_core::limits::*;
 use klobuk_core::Config;
 use serde_json::json;
@@ -34,6 +34,7 @@ fn paused(window: WindowKind, used: f64, resets_at: i64) -> Brake {
         window,
         used_percentage: used,
         resets_at,
+        until_resumed: false,
     })
 }
 
@@ -271,14 +272,15 @@ fn the_pause_says_the_window_its_use_and_the_local_reset_time() {
         window,
         used_percentage: 92.4,
         resets_at: resets.unix_timestamp(),
+        until_resumed: false,
     };
     assert_eq!(
         pause_text(&p(WindowKind::FiveHour, datetime!(2030-03-01 16:05 +2)), now),
-        "paused for usage limits: 5-hour window 92% used, resets 16:05"
+        "paused for usage limits: 5-hour window 92% used, resumes at 16:05"
     );
     assert_eq!(
         pause_text(&p(WindowKind::Weekly, datetime!(2030-03-04 00:00 +2)), now),
-        "paused for usage limits: weekly window 92% used, resets 03-04 00:00"
+        "paused for usage limits: weekly window 92% used, resumes at 03-04 00:00"
     );
 }
 
@@ -343,4 +345,147 @@ fn the_maximum_age_must_be_at_least_a_minute() {
     assert_eq!(c.limits.max_reading_age_minutes, 1);
     assert!(Config::from_toml("[limits]\nmax_reading_age_minutes = 0\n").is_err());
     assert!(Config::default_toml().contains("max_reading_age_minutes = 5"));
+}
+
+/// A status line input: the session, its total API time and the 5-hour use it last received.
+fn run_of(session: &str, api_ms: u64, used: f64, resets_at: i64) -> serde_json::Value {
+    json!({
+        "session_id": session,
+        "cost": { "total_api_duration_ms": api_ms },
+        "rate_limits": { "five_hour": { "used_percentage": used, "resets_at": resets_at } }
+    })
+}
+
+fn five(stored: &Stored) -> (f64, i64, i64) {
+    let w = stored.reading.five_hour.unwrap();
+    (w.used_percentage, w.resets_at, w.observed_at)
+}
+
+#[test]
+fn timer_runs_of_an_idle_session_do_not_make_the_reading_younger() {
+    let mut s = Stored::default();
+    assert!(s.report(&run_of("a", 1_000, 52.0, LATER), NOW));
+    // the timer: the same numbers, again and again
+    s.report(&run_of("a", 1_000, 52.0, LATER), NOW + 60);
+    s.report(&run_of("a", 1_000, 52.0, LATER), NOW + 600);
+    assert_eq!(five(&s), (52.0, LATER, NOW));
+    assert_eq!(
+        judge(Some(&s.reading), &LimitsCfg::default(), NOW + 600),
+        Brake::NoReading,
+        "with only idle sessions the reading turns unknown"
+    );
+    // a new response of that session: the total API time grew
+    s.report(&run_of("a", 1_400, 52.0, LATER), NOW + 660);
+    assert_eq!(five(&s), (52.0, LATER, NOW + 660));
+}
+
+#[test]
+fn a_counter_that_starts_again_is_a_new_response_too() {
+    let mut s = Stored::default();
+    s.report(&run_of("a", 9_000, 20.0, LATER), NOW);
+    s.report(&run_of("a", 300, 21.0, LATER), NOW + 100);
+    assert_eq!(five(&s), (21.0, LATER, NOW + 100));
+}
+
+#[test]
+fn a_lower_value_of_another_session_does_not_replace_a_higher_one_of_the_same_window() {
+    let mut s = Stored::default();
+    s.report(&run_of("a", 1_000, 69.0, LATER), NOW);
+    s.report(&run_of("b", 500, 52.0, LATER), NOW + 30);
+    assert_eq!(five(&s), (69.0, LATER, NOW), "neither the value nor its time");
+    // the same value from a newer response confirms it
+    s.report(&run_of("b", 900, 69.0, LATER), NOW + 90);
+    assert_eq!(five(&s), (69.0, LATER, NOW + 90));
+    // an idle session repeating that value later does not undo the newer time
+    s.report(&run_of("a", 1_000, 69.0, LATER), NOW + 120);
+    assert_eq!(five(&s), (69.0, LATER, NOW + 90));
+    s.report(&run_of("b", 1_000, 70.5, LATER), NOW + 150);
+    assert_eq!(five(&s), (70.5, LATER, NOW + 150));
+}
+
+#[test]
+fn a_later_reset_starts_the_new_window_and_an_earlier_one_is_ignored() {
+    let mut s = Stored::default();
+    s.report(&run_of("a", 1_000, 95.0, LATER), NOW);
+    s.report(&run_of("b", 500, 3.0, LATER + 18_000), NOW + 30);
+    assert_eq!(five(&s), (3.0, LATER + 18_000, NOW + 30));
+    s.report(&run_of("a", 1_500, 96.0, LATER), NOW + 60);
+    assert_eq!(five(&s), (3.0, LATER + 18_000, NOW + 30));
+}
+
+#[test]
+fn an_input_that_cannot_say_whether_a_response_came_counts_as_observed_now() {
+    let mut s = Stored::default();
+    let bare = json!({ "rate_limits": { "five_hour": { "used_percentage": 5, "resets_at": LATER } } });
+    s.report(&bare, NOW);
+    s.report(&bare, NOW + 60);
+    assert_eq!(five(&s), (5.0, LATER, NOW + 60));
+    assert!(s.sessions.is_empty());
+    assert!(
+        !s.report(&json!({ "session_id": "a" }), NOW),
+        "no limits: nothing to keep"
+    );
+}
+
+#[test]
+fn a_session_that_has_not_run_for_a_week_is_forgotten() {
+    let mut s = Stored::default();
+    s.report(&run_of("old", 1, 5.0, LATER), NOW);
+    s.report(&run_of("new", 1, 5.0, LATER), NOW + 8 * 86_400);
+    assert_eq!(s.sessions.keys().collect::<Vec<_>>(), ["new"]);
+}
+
+#[test]
+fn the_file_asf_253_wrote_still_loads_and_sessions_are_added_to_it() {
+    let old = r#"{"five_hour":{"used_percentage":42.4,"resets_at":1900003600,"observed_at":1899999995},"seven_day":null}"#;
+    let mut s: Stored = serde_json::from_str(old).unwrap();
+    assert_eq!(five(&s), (42.4, LATER, NOW - 5));
+    assert!(s.sessions.is_empty());
+    assert!(!serde_json::to_string(&s).unwrap().contains("sessions"));
+    s.report(&run_of("a", 10, 43.0, LATER), NOW);
+    let text = serde_json::to_string(&s).unwrap();
+    // an asf-253 binary reads the new file as before
+    let reading: Reading = serde_json::from_str(&text).unwrap();
+    assert_eq!(reading, s.reading);
+    assert_eq!(serde_json::from_str::<Stored>(&text).unwrap(), s);
+}
+
+#[test]
+fn the_countdown_is_given_in_minutes_hours_and_days() {
+    for (seconds, says) in [
+        (-5, "<1 min"),
+        (59, "<1 min"),
+        (60, "1 min"),
+        (5 * 60 + 59, "5 min"),
+        (3_599, "59 min"),
+        (3_600, "1 h 00 min"),
+        (2 * 3_600 + 5 * 60, "2 h 05 min"),
+        (86_399, "23 h 59 min"),
+        (86_400, "1 d 00 h"),
+        (6 * 86_400 + 8 * 3_600 + 1_800, "6 d 08 h"),
+    ] {
+        assert_eq!(countdown(seconds), says, "{seconds}");
+    }
+}
+
+#[test]
+fn after_a_reset_the_loop_resumes_by_default_or_waits_and_the_pause_says_which() {
+    let default = Config::from_toml("").unwrap();
+    assert_eq!(default.limits.after_reset, AfterReset::Resume);
+    let wait = Config::from_toml("[limits]\nafter_reset = \"wait\"\n").unwrap();
+    assert_eq!(wait.limits.after_reset, AfterReset::Wait);
+    assert!(Config::from_toml("[limits]\nafter_reset = \"later\"\n").is_err());
+    assert!(Config::default_toml().contains("after_reset = \"resume\""));
+
+    let now = datetime!(2030-03-01 14:00 +2);
+    let p = Pause {
+        window: WindowKind::FiveHour,
+        used_percentage: 93.0,
+        resets_at: datetime!(2030-03-01 19:10 +2).unix_timestamp(),
+        until_resumed: true,
+    };
+    assert_eq!(
+        pause_text(&p, now),
+        "paused for usage limits until you resume (5-hour window 93% used)"
+    );
 }

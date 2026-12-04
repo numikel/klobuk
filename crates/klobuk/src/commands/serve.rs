@@ -52,7 +52,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
-use crate::ctx::{limits_path, local_now, ConfigWatch, Ctx};
+use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx};
 use crate::output::{print_ok, AppError, Rendered};
 use crate::tui::app::unanswered_questions;
 use crate::worker::{self, GateMode, GateRun, GateSlot, Job, WatchResult, Worker};
@@ -84,6 +84,8 @@ pub struct TickReport {
     pub reminders: Vec<remind::Sent>,
     /// Why nothing starts and nothing is sent, while a usage limit holds the loop; `null` otherwise.
     pub paused: Option<String>,
+    /// During a pause: seconds since the newest API response behind the usage reading.
+    pub reading_age_s: Option<i64>,
     /// The notification sent in this tick about a pause or its end.
     pub limit_notice: Option<String>,
 }
@@ -265,7 +267,7 @@ fn tick_inline(
         tick_all(ctx, false)?
     };
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
-    let (paused, limit_notice) = limits_news(ctx, &worker, reminders)?;
+    let limits = limits_news(ctx, &worker, reminders)?;
     // Last, so the notifications see the state this tick has just produced.
     let remind::Notices { alerts, reminders } =
         remind::send_due(ctx, &*worker.rt, reminders, time::OffsetDateTime::now_utc())?;
@@ -281,21 +283,35 @@ fn tick_inline(
         questions_waiting: questions_waiting(ctx)?,
         alerts,
         reminders,
-        paused,
-        limit_notice,
+        paused: limits.paused,
+        reading_age_s: limits.reading_age_s,
+        limit_notice: limits.notice,
     })
 }
 
-/// The pause in force at the end of a tick, and the notification about it or about its end.
-fn limits_news(
-    ctx: &Ctx,
-    worker: &Worker<'_>,
-    reminders: &mut RemindState,
-) -> Result<(Option<String>, Option<String>), AppError> {
+/// What a tick reports about the usage limits: the fields of [`TickReport`] of the same meaning.
+struct LimitNews {
+    paused: Option<String>,
+    reading_age_s: Option<i64>,
+    notice: Option<String>,
+}
+
+/// The pause in force at the end of a tick, the age of the reading behind it, and the notification
+/// about the pause or about its end.
+fn limits_news(ctx: &Ctx, worker: &Worker<'_>, reminders: &mut RemindState) -> Result<LimitNews, AppError> {
     let pause = ctx.pause();
     let now = local_now();
     let notice = remind::notify_limits(ctx, &*worker.rt, reminders, pause.as_ref(), now)?;
-    Ok((pause.map(|p| pause_text(&p, now)), notice))
+    let reading_age_s = pause
+        .and(ctx.limits_file.as_deref())
+        .and_then(read_limits)
+        .and_then(|r| r.observed_at())
+        .map(|at| (now.unix_timestamp() - at).max(0));
+    Ok(LimitNews {
+        paused: pause.map(|p| pause_text(&p, now)),
+        reading_age_s,
+        notice,
+    })
 }
 
 /// The loop's tick: it never waits for a gate run. A result that is ready is concluded first (merges
@@ -356,7 +372,7 @@ fn tick_background(
     }
     gate_event |= slot.started() != started_before;
 
-    let (paused, limit_notice) = limits_news(ctx, &worker, reminders)?;
+    let limits = limits_news(ctx, &worker, reminders)?;
     let remind::Notices { alerts, reminders } =
         remind::send_due(ctx, &*worker.rt, reminders, time::OffsetDateTime::now_utc())?;
     Ok(TickReport {
@@ -375,8 +391,9 @@ fn tick_background(
         questions_waiting: questions_waiting(ctx)?,
         alerts,
         reminders,
-        paused,
-        limit_notice,
+        paused: limits.paused,
+        reading_age_s: limits.reading_age_s,
+        limit_notice: limits.notice,
     })
 }
 
@@ -441,6 +458,9 @@ fn text(t: &TickReport) -> String {
     }
     if let Some(line) = &t.paused {
         s.push_str(&format!("\n{line}"));
+        if let Some(age) = t.reading_age_s {
+            s.push_str(&format!(" (reading {} old)", serve_pulse::fmt_age(age)));
+        }
     }
     s.push_str(&waiting_line(t.questions_waiting));
     s
@@ -802,6 +822,9 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
             "klobuk serve: the previous loop left no stop reason (killed, crashed or restarted); taking over"
         );
     }
+    // starting the loop is how the owner resumes a pause that `limits.after_reset = "wait"` held; here,
+    // so that a refused second loop and a single `--once` tick leave it in place
+    ctx.release_hold();
     let mode = if a.dispatch {
         ServeMode::Dispatch
     } else {

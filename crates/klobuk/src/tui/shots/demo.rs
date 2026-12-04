@@ -289,6 +289,7 @@ pub fn snapshot() -> Snapshot {
             mode: ServeMode::Dispatch,
         }),
         limits: Some(LimitsLine {
+            shorter: Vec::new(),
             text: "limits: 5-hour 42% · weekly 17% · read 40 s ago".into(),
             age: Some("40 s".into()),
         }),

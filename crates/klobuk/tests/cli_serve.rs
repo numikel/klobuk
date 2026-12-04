@@ -2348,7 +2348,7 @@ fn serve_dispatch_follows_the_reading_paused_open_or_one_session_at_a_time() {
         assert_eq!(res["started"], none, "{res}");
         let text = res["paused"].as_str().unwrap();
         assert!(
-            text.starts_with(&format!("paused for usage limits: {says}, resets ")),
+            text.starts_with(&format!("paused for usage limits: {says}, resumes at ")),
             "{res}"
         );
     }
@@ -2373,6 +2373,54 @@ fn serve_dispatch_follows_the_reading_paused_open_or_one_session_at_a_time() {
     usage(&repo, Some((89.9, 3_600)), Some((89.9, 400_000)));
     let res = dispatch();
     assert_eq!(res["started"], serde_json::json!([b]), "{res}");
+}
+
+#[test]
+fn with_after_reset_wait_the_loop_stays_paused_until_serve_is_started_again() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    repo.ok(&["config", "set", "limits.after_reset", "wait"]);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    let none = serde_json::json!([]);
+    let until_you = "paused for usage limits until you resume (5-hour window 93% used)";
+    let args = ["serve", "--until-done", "--dispatch", "--interval", "1"];
+    let pulse = || -> serde_json::Value {
+        std::fs::read_to_string(repo.path().join(".factory/runs/serve.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    };
+
+    usage(&repo, Some((93.0, 3_600)), None);
+    let mut live = LiveServe::start(&repo, &args);
+    assert_eq!(live.first["result"]["paused"], until_you, "{}", live.first);
+    assert!(live.first["result"]["reading_age_s"]
+        .as_i64()
+        .is_some_and(|s| s < 60));
+
+    // the window resets: the loop keeps waiting
+    usage_low(&repo);
+    let seen = pulse()["ticks"].as_u64().unwrap_or(0);
+    live.wait_until(|_| pulse()["ticks"].as_u64().is_some_and(|t| t >= seen + 2));
+    assert_eq!(pulse()["paused"], until_you, "{}", pulse());
+    live.stop();
+    assert!(ops(&repo, "start_agent").is_empty(), "nothing started");
+    // one tick by hand is not the owner starting the loop again
+    let once = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(once["started"], none, "{once}");
+    assert_eq!(once["paused"], until_you, "{once}");
+
+    // starting the loop again resumes it, in its first tick
+    let live = LiveServe::start(&repo, &args);
+    assert_eq!(
+        live.first["result"]["started"],
+        serde_json::json!([a]),
+        "{}",
+        live.first
+    );
+    assert!(live.first["result"]["paused"].is_null(), "{}", live.first);
+    live.stop();
+    assert_eq!(ops(&repo, "start_agent").len(), 1);
 }
 
 #[test]

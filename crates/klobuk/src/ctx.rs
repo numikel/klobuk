@@ -5,12 +5,13 @@ use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use klobuk_core::config::LimitsCfg;
-use klobuk_core::limits::{self, Brake, Pause, Reading, WindowKind};
+use klobuk_core::config::{AfterReset, LimitsCfg};
+use klobuk_core::limits::{self, countdown, Brake, Pause, Reading, Stored, WindowKind};
 use klobuk_core::{lane, Config, IssueStore};
 use klobuk_store::serve_pulse::fmt_age;
 use klobuk_store::SqliteStore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::cli::Cli;
@@ -93,15 +94,60 @@ impl Ctx {
         })
     }
 
-    /// What the usage limits allow right now: the file and the reserves are read at every call.
+    /// What the usage limits allow right now: the file and the reserves are read at every call. With
+    /// `limits.after_reset = "wait"` a pause is written down and stays until [`Ctx::release_hold`].
     pub fn brake(&self) -> Brake {
-        match &self.limits_file {
-            None => Brake::Open,
-            Some(path) => limits::judge(
-                read_limits(path).as_ref(),
-                &self.config.limits,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            ),
+        let Some(path) = &self.limits_file else {
+            return Brake::Open;
+        };
+        let cfg = &self.config.limits;
+        let judged = limits::judge(
+            read_limits(path).as_ref(),
+            cfg,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        );
+        let off = cfg.five_hour_reserve_pct == 0 && cfg.weekly_reserve_pct == 0;
+        if cfg.after_reset == AfterReset::Resume || off {
+            self.release_hold();
+            return judged;
+        }
+        match judged {
+            Brake::Paused(p) => {
+                let p = Pause {
+                    until_resumed: true,
+                    ..p
+                };
+                self.hold(&p);
+                Brake::Paused(p)
+            }
+            other => self.held().map_or(other, Brake::Paused),
+        }
+    }
+
+    fn hold_path(&self) -> PathBuf {
+        self.root.join(FACTORY_DIR).join(HOLD_FILE)
+    }
+
+    fn held(&self) -> Option<Pause> {
+        serde_json::from_str(&std::fs::read_to_string(self.hold_path()).ok()?).ok()
+    }
+
+    fn hold(&self, pause: &Pause) {
+        if self.held().as_ref() == Some(pause) {
+            return;
+        }
+        if let Err(e) = write_json(&self.hold_path(), pause) {
+            eprintln!("klobuk: cannot keep the pause for the usage limits, a reset will end it: {e}");
+        }
+    }
+
+    /// Ends a pause that waits for the owner. A window still at its level pauses again at once.
+    pub fn release_hold(&self) {
+        match std::fs::remove_file(self.hold_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("klobuk: cannot end the held pause for the usage limits: {e}");
+            }
+            _ => {}
         }
     }
 
@@ -199,6 +245,8 @@ impl ConfigWatch {
 
 /// Name of the usage reading, next to the private file: one for all repositories of this user.
 pub const LIMITS_FILE: &str = "limits.json";
+/// The pause a loop holds until its owner resumes it, inside the factory directory of the repository.
+const HOLD_FILE: &str = "runs/limits-hold.json";
 
 /// Where the usage reading lives: next to the private file (so `KLOBUK_PRIVATE_FILE` moves both).
 /// `None` when no variable names that directory.
@@ -220,15 +268,39 @@ pub fn read_limits(path: &Path) -> Option<Reading> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
-/// Adds `newer` to the reading on disk, in one rename so a reader never sees half a file.
-// shortcut: two sessions that report in the same instant keep only one of the two updates, upgrade to
-// a lock file if a window is ever seen lagging behind what the sessions report.
+/// The reading with the sessions that report it; `None` when there is none or the file is broken.
+fn read_stored(path: &Path) -> Option<Stored> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// Adds `newer` to the reading on disk.
 pub fn record_limits(path: &Path, newer: Reading) -> std::io::Result<()> {
+    let mut stored = read_stored(path).unwrap_or_default();
+    stored.reading = std::mem::take(&mut stored.reading).updated(newer);
+    write_json(path, &stored)
+}
+
+/// Takes one status line run into the reading on disk (see [`Stored::report`]).
+// shortcut: two sessions that report in the same instant keep only one of the two updates (a lost
+// session mark makes its next timer run look like a response, at most one refresh interval late),
+// upgrade to a lock file if a window is ever seen lagging behind what the sessions report.
+pub fn record_status(path: &Path, input: &Value, now: i64) -> std::io::Result<()> {
+    let before = read_stored(path);
+    let mut stored = before.clone().unwrap_or_default();
+    // an unchanged file is not written again: every write is a chance to lose another one
+    if !stored.report(input, now) || before.as_ref() == Some(&stored) {
+        return Ok(());
+    }
+    write_json(path, &stored)
+}
+
+/// Writes `value` in one rename, so a reader never sees half a file.
+fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let merged = read_limits(path).unwrap_or_default().updated(newer);
-    let mut text = serde_json::to_string(&merged).map_err(std::io::Error::other)?;
+    let mut text = serde_json::to_string(value).map_err(std::io::Error::other)?;
     text.push('\n');
     // every session runs its own hook process: the name keeps them off each other's temp file
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
@@ -241,10 +313,24 @@ pub fn record_limits(path: &Path, newer: Reading) -> std::io::Result<()> {
 /// The reading in words for the TUI header and `klobuk repo status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LimitsLine {
-    /// `limits: 5-hour 42% · weekly 17% · read 40 s ago`, or that they are unknown and why.
+    /// `limits: 5-hour 42% (resets in 2 h 05 min) · weekly 17% (resets in 6 d 08 h) · read 40 s ago`,
+    /// or that they are unknown and why.
     pub text: String,
-    /// The age of the newest reading (`40 s`); `None` without a reading.
+    /// Ever shorter forms of `text` for narrow terminals: the weekly countdown goes first.
+    pub shorter: Vec<String>,
+    /// The age of the newest API response behind the reading (`40 s`); `None` without a reading.
     pub age: Option<String>,
+}
+
+impl LimitsLine {
+    /// The fullest form that fits `width` columns, else the shortest.
+    pub fn fit(&self, width: usize) -> &str {
+        std::iter::once(&self.text)
+            .chain(&self.shorter)
+            .find(|line| line.chars().count() <= width)
+            .or(self.shorter.last())
+            .unwrap_or(&self.text)
+    }
 }
 
 /// What `reading` says at `now` under `cfg`. Only the windows that count are named (see
@@ -253,19 +339,39 @@ pub fn limits_line(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Limi
     let age = reading
         .and_then(Reading::observed_at)
         .map(|at| fmt_age((now - at).max(0)));
-    let known: Vec<String> = [WindowKind::FiveHour, WindowKind::Weekly]
+    let known: Vec<_> = [WindowKind::FiveHour, WindowKind::Weekly]
         .into_iter()
-        .filter_map(|kind| {
-            let w = reading?.counted(kind, cfg, now)?;
-            Some(format!("{} {:.0}%", kind.label(), w.used_percentage))
-        })
+        .filter_map(|kind| Some((kind, reading?.counted(kind, cfg, now)?)))
         .collect();
-    let text = match (&age, known.is_empty()) {
-        (None, _) => "limits: unknown (no reading)".to_string(),
-        (Some(age), true) => format!("limits: unknown (last reading {age} old)"),
-        (Some(age), false) => format!("limits: {} · read {age} ago", known.join(" · ")),
+    // how much of its countdown each window keeps: 0 `(resets in X)`, 1 `(X)`, 2 nothing
+    let form = |five: u8, week: u8| {
+        let windows: Vec<String> = known
+            .iter()
+            .map(|(kind, w)| {
+                let used = format!("{} {:.0}%", kind.label(), w.used_percentage);
+                let left = countdown(w.resets_at - now);
+                match if *kind == WindowKind::FiveHour { five } else { week } {
+                    0 => format!("{used} (resets in {left})"),
+                    1 => format!("{used} ({left})"),
+                    _ => used,
+                }
+            })
+            .collect();
+        let age = age.as_deref().unwrap_or_default();
+        format!("limits: {} · read {age} ago", windows.join(" · "))
     };
-    LimitsLine { text, age }
+    let (text, shorter) = match (&age, known.is_empty()) {
+        (None, _) => ("limits: unknown (no reading)".to_string(), Vec::new()),
+        (Some(age), true) => (format!("limits: unknown (last reading {age} old)"), Vec::new()),
+        (Some(_), false) => {
+            let mut shorter = vec![form(0, 1), form(0, 2), form(1, 2), form(2, 2)];
+            let text = form(0, 0);
+            shorter.dedup();
+            shorter.retain(|s| *s != text);
+            (text, shorter)
+        }
+    };
+    LimitsLine { text, shorter, age }
 }
 
 /// Now, in the local offset of this machine (UTC when it cannot be read): for the times people see.
@@ -677,7 +783,10 @@ mod tests {
         };
         let text = |r: Option<&Reading>| limits_line(r, &cfg, 10_000).text;
         assert_eq!(text(None), "limits: unknown (no reading)");
-        assert_eq!(text(Some(&reading(9_701))), "limits: 5-hour 42% · read 4 min ago");
+        assert_eq!(
+            text(Some(&reading(9_701))),
+            "limits: 5-hour 42% (resets in 1 d 01 h) · read 4 min ago"
+        );
         assert_eq!(
             text(Some(&reading(9_699))),
             "limits: unknown (last reading 5 min old)"
@@ -686,6 +795,98 @@ mod tests {
             limits_line(Some(&reading(9_960)), &cfg, 10_000).age.as_deref(),
             Some("40 s")
         );
+    }
+
+    #[test]
+    fn each_window_has_a_countdown_and_the_weekly_one_is_shortened_first() {
+        let now = 1_000_000;
+        let window = |used_percentage, resets_in| {
+            Some(klobuk_core::limits::Window {
+                used_percentage,
+                resets_at: now + resets_in,
+                observed_at: now - 40,
+            })
+        };
+        let reading = Reading {
+            five_hour: window(69.0, 2 * 3_600 + 5 * 60),
+            seven_day: window(30.0, 6 * 86_400 + 8 * 3_600),
+        };
+        let line = limits_line(Some(&reading), &LimitsCfg::default(), now);
+        let forms: Vec<&str> = std::iter::once(&line.text)
+            .chain(&line.shorter)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            forms,
+            [
+                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago",
+                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (6 d 08 h) · read 40 s ago",
+                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% · read 40 s ago",
+                "limits: 5-hour 69% (2 h 05 min) · weekly 30% · read 40 s ago",
+                "limits: 5-hour 69% · weekly 30% · read 40 s ago",
+            ]
+        );
+        assert_eq!(line.fit(200), forms[0]);
+        assert_eq!(line.fit(79), forms[2]);
+        assert_eq!(line.fit(10), forms[4], "nothing fits: the shortest");
+        // a countdown of minutes
+        let soon = Reading {
+            five_hour: window(69.0, 12 * 60),
+            seven_day: None,
+        };
+        assert_eq!(
+            limits_line(Some(&soon), &LimitsCfg::default(), now).text,
+            "limits: 5-hour 69% (resets in 12 min) · read 40 s ago"
+        );
+    }
+
+    #[test]
+    fn with_after_reset_wait_a_pause_is_held_until_it_is_released() {
+        let fx = fixture();
+        let mut ctx = fx.ctx;
+        let path = ctx.root.join("usage.json");
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let write = |used: f64, resets_at: i64| {
+            let text = format!(
+                r#"{{"five_hour":{{"used_percentage":{used},"resets_at":{resets_at},"observed_at":{now}}}}}"#
+            );
+            std::fs::write(&path, text).unwrap();
+        };
+        ctx.limits_file = Some(path.clone());
+        let held = |ctx: &Ctx| ctx.pause().map(|p| (p.used_percentage, p.until_resumed));
+
+        // the default: the reset ends the pause
+        write(95.0, now + 600);
+        assert_eq!(held(&ctx), Some((95.0, false)));
+        write(10.0, now + 20_000);
+        assert_eq!(held(&ctx), None);
+
+        ctx.config.limits.after_reset = AfterReset::Wait;
+        write(95.0, now + 600);
+        assert_eq!(held(&ctx), Some((95.0, true)));
+        write(10.0, now + 20_000);
+        assert_eq!(held(&ctx), Some((95.0, true)), "the reset does not end it");
+        assert!(!ctx.may_start_session().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(held(&ctx), Some((95.0, true)), "nor does a missing reading");
+        ctx.release_hold();
+        assert_eq!(held(&ctx), None);
+
+        // switching back to `resume` forgets a held pause for good
+        write(95.0, now + 600);
+        assert_eq!(held(&ctx), Some((95.0, true)));
+        write(10.0, now + 20_000);
+        ctx.config.limits.after_reset = AfterReset::Resume;
+        assert_eq!(held(&ctx), None);
+        ctx.config.limits.after_reset = AfterReset::Wait;
+        assert_eq!(held(&ctx), None);
+
+        // both reserves 0: the brake is off, whatever was held
+        write(95.0, now + 600);
+        assert!(held(&ctx).is_some());
+        ctx.config.limits.five_hour_reserve_pct = 0;
+        ctx.config.limits.weekly_reserve_pct = 0;
+        assert_eq!(held(&ctx), None);
     }
 
     #[test]

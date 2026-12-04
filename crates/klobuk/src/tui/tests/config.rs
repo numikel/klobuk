@@ -53,7 +53,7 @@ fn the_view_has_one_row_per_field_and_the_old_names_are_kept() {
 #[test]
 fn it_lists_the_groups_with_labels_instead_of_dotted_keys_at_120_columns() {
     let a = view(BUDGETS);
-    let t = render_to_text(&a, 120, 43);
+    let t = render_to_text(&a, 120, 44);
     for title in ["MODELS", "BUDGETS", "FLOW", "NOTIFICATIONS"] {
         assert!(t.contains(&format!(" {title}")), "{title}:\n{t}");
     }
@@ -169,6 +169,20 @@ fn on_off_is_drawn_as_a_checkbox_and_a_short_choice_lists_its_options() {
 }
 
 #[test]
+fn what_happens_after_a_limit_reset_is_listed_and_edited_with_both_values() {
+    let a = at(Config::default_toml(), "limits.after_reset");
+    let t = render_to_text(&a, 120, 40);
+    assert!(
+        row(&t, "After a limit reset").contains("‹ resume ›   wait"),
+        "{t}"
+    );
+    let b = view("[limits]\nafter_reset = \"wait\"\n");
+    let t = render_to_text(&b, 120, 40);
+    let line = row(&t, "After a limit reset");
+    assert!(line.contains("wait") && line.contains("default resume"), "{line}");
+}
+
+#[test]
 fn an_unset_optional_key_and_an_unreadable_file_are_marked() {
     let a = view(Config::default_toml());
     assert!(row(&render_to_text(&a, 120, 40), "Workers  ").contains("(unset)"));
@@ -190,7 +204,7 @@ fn the_note_says_where_the_value_is_saved_and_when_it_applies() {
     // the first row (Planning) is selected: only `klobuk plan` reads it
     let t = render_to_text(&view(BUDGETS), 120, 30);
     assert!(t.contains(PLAN_NOTE), "{t}");
-    let t = render_to_text(&view(BUDGETS), 120, 43);
+    let t = render_to_text(&view(BUDGETS), 120, 44);
     let note_at = t.lines().position(|l| l.contains(PLAN_NOTE)).unwrap();
     let last_row = t.lines().position(|l| l.contains("Repeat reminder")).unwrap();
     assert_eq!(

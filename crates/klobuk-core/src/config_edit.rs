@@ -43,6 +43,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "limits.max_reading_age_minutes",
         "minutes after which a usage reading counts as unknown (>= 1); a window at its level still holds the loop until it resets",
     ),
+    (
+        "limits.after_reset",
+        "what a loop paused for usage limits does after the reset: resume (go on by itself) or wait (stay paused until you start `klobuk serve` again)",
+    ),
     ("scheduler.max_parallel", "workers running at the same time"),
     ("review.required", "run a read-only reviewer before every merge"),
     (
@@ -164,6 +168,7 @@ const APPLIES: &[(&str, Applies)] = &[
     ("limits.five_hour_reserve_pct", Applies::NextTick),
     ("limits.weekly_reserve_pct", Applies::NextTick),
     ("limits.max_reading_age_minutes", Applies::NextTick),
+    ("limits.after_reset", Applies::NextTick),
     ("scheduler.max_parallel", Applies::NextTick),
     ("review.required", Applies::NextTick),
     ("review.max_rounds", Applies::NextTick),
@@ -362,6 +367,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Budgets,
         kind: FieldKind::Number,
         help: "older usage readings count as unknown",
+    },
+    ConfigField {
+        key: "limits.after_reset",
+        label: "After a limit reset",
+        group: ConfigGroup::Budgets,
+        kind: FieldKind::Choice(&["resume", "wait"]),
+        help: "go on by itself, or wait until you resume",
     },
     ConfigField {
         key: "scheduler.max_parallel",

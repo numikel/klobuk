@@ -110,14 +110,21 @@ fn tui_once_config_view_shows_the_groups_with_labels_and_the_note() {
         assert!(text.contains(title), "missing {title} in:\n{text}");
     }
     // the first screen of the list: labels instead of dotted keys
-    for label in ["Planning", "Workers", "Reviewer", "Per issue", "Merge target"] {
+    for label in [
+        "Planning",
+        "Workers",
+        "Reviewer",
+        "Per issue",
+        "After a limit reset",
+        "Gate fix rounds",
+    ] {
         assert!(text.contains(label), "missing {label} in:\n{text}");
     }
     for (key, _) in klobuk_core::config_edit::editable_keys() {
         assert!(!text.contains(key), "dotted key {key} in:\n{text}");
     }
     assert!(text.contains("[7] Config"), "{text}");
-    assert!(text.contains("local · github"), "{text}");
+    assert!(text.contains("resume · wait"), "{text}");
     // the first row (Planning) is selected, and only `klobuk plan` reads it
     assert!(
         text.contains(

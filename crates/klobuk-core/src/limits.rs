@@ -5,6 +5,12 @@
 //! seconds); see <https://code.claude.com/docs/en/statusline>. The object and each window may be
 //! absent. This module holds the pure half: the reading, the decision and the texts. The binary reads
 //! and writes the file.
+//!
+//! `rate_limits` does not say when the server sent it, and a status line run caused by a timer hands in
+//! what the session last received. What tells the two apart is `cost.total_api_duration_ms` ("Total
+//! time spent waiting for API responses in milliseconds"): it changes only with a response.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,13 +18,20 @@ use time::{Duration, OffsetDateTime, Time, Weekday};
 
 use crate::config::LimitsCfg;
 
+/// A session whose status line has not run for this long is forgotten: it has ended.
+const SESSION_KEPT_S: i64 = 7 * 86_400;
+
+/// How stale `seen_at` may get before it is written again: an idle session's timer runs change nothing
+/// else, and each write is a chance to lose another session's one.
+const SEEN_STEP_S: i64 = 3_600;
+
 /// One window as it was last seen.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub used_percentage: f64,
     /// Unix epoch seconds.
     pub resets_at: i64,
-    /// Unix epoch seconds.
+    /// Unix epoch seconds of the API response the numbers came with.
     pub observed_at: i64,
 }
 
@@ -47,15 +60,15 @@ impl WindowKind {
 }
 
 impl Reading {
-    /// The windows of a status line input observed at `now`; `None` when it carries none. A window
-    /// without both numbers is left out.
-    pub fn from_status(input: &Value, now: i64) -> Option<Reading> {
+    /// The windows of a status line input whose API response came at `observed_at`; `None` when it
+    /// carries none. A window without both numbers is left out.
+    pub fn from_status(input: &Value, observed_at: i64) -> Option<Reading> {
         let window = |name: &str| {
             let w = input.get("rate_limits")?.get(name)?;
             Some(Window {
                 used_percentage: w.get("used_percentage")?.as_f64()?,
                 resets_at: w.get("resets_at")?.as_f64()? as i64,
-                observed_at: now,
+                observed_at,
             })
         };
         let reading = Reading {
@@ -65,12 +78,12 @@ impl Reading {
         (reading != Reading::default()).then_some(reading)
     }
 
-    /// `self` with every window `newer` has. A window `newer` lacks stays: Claude Code may leave either
-    /// out, and that says nothing about the limit.
+    /// `self` with what `newer` adds to it, window by window (see [`newest`]). A window `newer` lacks
+    /// stays: Claude Code may leave either out, and that says nothing about the limit.
     pub fn updated(self, newer: Reading) -> Reading {
         Reading {
-            five_hour: newer.five_hour.or(self.five_hour),
-            seven_day: newer.seven_day.or(self.seven_day),
+            five_hour: newest(self.five_hour, newer.five_hour),
+            seven_day: newest(self.seven_day, newer.seven_day),
         }
     }
 
@@ -113,6 +126,100 @@ impl Reading {
     }
 }
 
+/// The truth about one window after `new` was reported next to the stored `old`. A later reset is a new
+/// window and an earlier one a past window. Within one window use only rises until the reset, so the
+/// higher value is the newer one: a lower value changes nothing, an equal one confirms it.
+fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
+    let (Some(old), Some(new)) = (old, new) else {
+        return new.or(old);
+    };
+    Some(if new.resets_at != old.resets_at {
+        if new.resets_at > old.resets_at {
+            new
+        } else {
+            old
+        }
+    } else if new.used_percentage > old.used_percentage {
+        new
+    } else if new.used_percentage < old.used_percentage {
+        old
+    } else {
+        Window {
+            observed_at: old.observed_at.max(new.observed_at),
+            ..old
+        }
+    })
+}
+
+/// What the file remembers of one session, to tell a new API response from a timer run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMark {
+    /// `cost.total_api_duration_ms` at the latest run that changed it.
+    pub api_ms: u64,
+    /// When that value was first seen: the time of the response behind the session's `rate_limits`.
+    pub answered_at: i64,
+    /// When the session's status line last ran, to within an hour.
+    pub seen_at: i64,
+}
+
+/// The content of the reading's file: the reading, and the sessions that report it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stored {
+    #[serde(flatten)]
+    pub reading: Reading,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, SessionMark>,
+}
+
+impl Stored {
+    /// Takes one status line run at `now`; `false` when it carries no limits. The windows are dated by
+    /// the session's latest API response. A session seen for the first time counts as just answered
+    /// (`rate_limits` appears only after a session's first response), and so does an input that lacks
+    /// `session_id` or the API time, which leaves nothing to compare.
+    pub fn report(&mut self, input: &Value, now: i64) -> bool {
+        if Reading::from_status(input, now).is_none() {
+            return false;
+        }
+        let answered_at = self.answered_at(input, now);
+        if let Some(newer) = Reading::from_status(input, answered_at) {
+            self.reading = std::mem::take(&mut self.reading).updated(newer);
+        }
+        self.sessions
+            .retain(|_, m| now.saturating_sub(m.seen_at) <= SESSION_KEPT_S);
+        true
+    }
+
+    fn answered_at(&mut self, input: &Value, now: i64) -> i64 {
+        let session = input.get("session_id").and_then(Value::as_str);
+        let api_ms = input
+            .get("cost")
+            .and_then(|c| c.get("total_api_duration_ms"))
+            .and_then(Value::as_f64);
+        let (Some(session), Some(api_ms)) = (session, api_ms) else {
+            return now;
+        };
+        let api_ms = api_ms as u64;
+        match self.sessions.get_mut(session) {
+            // any change, not only growth: a counter that starts again belongs to a new response too
+            Some(m) if m.api_ms == api_ms => {
+                if now.saturating_sub(m.seen_at) >= SEEN_STEP_S {
+                    m.seen_at = now;
+                }
+                m.answered_at
+            }
+            _ => {
+                let mark = SessionMark {
+                    api_ms,
+                    answered_at: now,
+                    seen_at: now,
+                };
+                self.sessions.insert(session.to_string(), mark);
+                now
+            }
+        }
+    }
+}
+
 fn reserve(cfg: &LimitsCfg, kind: WindowKind) -> u32 {
     match kind {
         WindowKind::FiveHour => cfg.five_hour_reserve_pct,
@@ -126,11 +233,13 @@ fn at_level(w: &Window, reserve: u32) -> bool {
 }
 
 /// Why the loop is paused.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pause {
     pub window: WindowKind,
     pub used_percentage: f64,
     pub resets_at: i64,
+    /// `limits.after_reset = "wait"`: the reset does not end this pause, the owner does.
+    pub until_resumed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,6 +290,7 @@ pub fn judge(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Brake {
                 window: kind,
                 used_percentage: w.used_percentage,
                 resets_at: w.resets_at,
+                until_resumed: false,
             });
         }
     }
@@ -263,14 +373,31 @@ pub fn local_time(epoch: i64, now: OffsetDateTime) -> String {
     }
 }
 
-/// The one line the TUI header, the `serve` output and the notification share.
+/// The one line the TUI header, the `serve` output and the notification share. It says whether the
+/// loop goes on by itself at the reset or waits for the owner.
 pub fn pause_text(p: &Pause, now: OffsetDateTime) -> String {
-    format!(
-        "paused for usage limits: {} window {:.0}% used, resets {}",
-        p.window.label(),
-        p.used_percentage,
-        local_time(p.resets_at, now)
-    )
+    let used = format!("{} window {:.0}% used", p.window.label(), p.used_percentage);
+    if p.until_resumed {
+        format!("paused for usage limits until you resume ({used})")
+    } else {
+        let at = local_time(p.resets_at, now);
+        format!("paused for usage limits: {used}, resumes at {at}")
+    }
+}
+
+/// The time left until a reset: `5 min`, `2 h 05 min` or `6 d 08 h`.
+pub fn countdown(seconds: i64) -> String {
+    let minutes = seconds.max(0) / 60;
+    let (hours, days) = (minutes / 60, minutes / 1_440);
+    if days > 0 {
+        format!("{days} d {:02} h", hours % 24)
+    } else if hours > 0 {
+        format!("{hours} h {:02} min", minutes % 60)
+    } else if minutes > 0 {
+        format!("{minutes} min")
+    } else {
+        "<1 min".into()
+    }
 }
 
 /// The length of the 5-hour window, in seconds.

@@ -490,6 +490,42 @@ fn status_records_both_usage_windows_in_the_file_every_repository_shares() {
 }
 
 #[test]
+fn an_idle_sessions_timer_runs_keep_the_time_of_its_last_response() {
+    let f = fixture(None);
+    let user = tempfile::tempdir().unwrap();
+    let private = user.path().join("private.toml").to_string_lossy().into_owned();
+    let file = user.path().join("limits.json");
+    let env = [(common::ENV_PRIVATE_FILE, private.as_str())];
+    let run = |session: &str, api_ms: u64, used: u32| {
+        let input = serde_json::json!({
+            "session_id": session,
+            "cost": { "total_api_duration_ms": api_ms },
+            "rate_limits": { "five_hour": { "used_percentage": used, "resets_at": 1_900_000_000 } }
+        });
+        assert_eq!(hook(&f.wt, "status", &env, &input).0, 0);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        (
+            v["five_hour"]["used_percentage"].as_f64().unwrap(),
+            v["five_hour"]["observed_at"].as_i64().unwrap(),
+        )
+    };
+    run("idle", 2_000, 52);
+    // that response is ten minutes old by now
+    let long_ago = time::OffsetDateTime::now_utc().unix_timestamp() - 600;
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    v["five_hour"]["observed_at"] = long_ago.into();
+    v["sessions"]["idle"]["answered_at"] = long_ago.into();
+    std::fs::write(&file, v.to_string()).unwrap();
+
+    // the timer of `refreshInterval`: nothing new, nothing younger
+    assert_eq!(run("idle", 2_000, 52), (52.0, long_ago));
+    // another session's fresh response, then the idle one again with its old, lower numbers
+    let (used, seen) = run("busy", 700, 69);
+    assert!(used == 69.0 && seen > long_ago);
+    assert_eq!(run("idle", 2_000, 52), (69.0, seen));
+}
+
+#[test]
 fn a_status_line_refresh_that_spent_nothing_is_no_sign_of_life() {
     let f = fixture(None);
     let env = [("KLOBUK_RUN", f.run_id.as_str())];

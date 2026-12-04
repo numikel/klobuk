@@ -179,6 +179,11 @@ fn status_shows_the_latest_usage_reading_and_its_age() {
         "{text}"
     );
     assert!(
+        text.contains("5-hour window 42% used, resets in 59 min, at ")
+            || text.contains("5-hour window 42% used, resets in 1 h 00 min, at "),
+        "{text}"
+    );
+    assert!(
         text.contains("(read 2 min ago); weekly window 77% used, reset since (read 2 min ago)"),
         "{text}"
     );

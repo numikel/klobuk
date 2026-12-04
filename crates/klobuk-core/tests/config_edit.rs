@@ -822,3 +822,21 @@ fn the_maximum_reading_age_is_a_budget_field_of_at_least_a_minute() {
         assert!(set_key("", key, bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn what_happens_after_a_limit_reset_is_a_choice_of_two_values() {
+    let key = "limits.after_reset";
+    let field = fields().iter().find(|f| f.key == key).unwrap();
+    assert_eq!(
+        (field.group, field.kind),
+        (ConfigGroup::Budgets, FieldKind::Choice(&["resume", "wait"]))
+    );
+    assert_eq!(field.default_value().as_deref(), Some("resume"));
+    assert_eq!(applies(key), Applies::NextTick);
+    for value in ["wait", "resume"] {
+        let out = set_key("", key, value).unwrap();
+        let c = Config::from_toml(&out).unwrap();
+        assert_eq!(serde_json::to_value(c.limits.after_reset).unwrap(), value);
+    }
+    assert!(set_key("", key, "never").is_err());
+}
