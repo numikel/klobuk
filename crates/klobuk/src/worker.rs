@@ -1255,6 +1255,11 @@ fn parse_option(line: &str) -> Option<Opt> {
     let l = l.trim_start_matches(['❯', '>']).trim_start();
     let digits: String = l.chars().take_while(char::is_ascii_digit).collect();
     let text = l[digits.len()..].strip_prefix(". ")?;
+    // a preview box shares the line with the option, a padded gap away
+    let boxed = text
+        .match_indices(['┌', '│', '└', '├'])
+        .find(|(at, _)| text[..*at].ends_with("  "));
+    let text = boxed.map_or(text, |(at, _)| &text[..at]);
     Some(Opt {
         n: digits.parse().ok()?,
         text: text.trim().to_string(),
@@ -1272,7 +1277,35 @@ pub(crate) fn options(screen: &str) -> Vec<Opt> {
     else {
         return Vec::new();
     };
-    lines[first..].iter().filter_map(|l| parse_option(l)).collect()
+    let mut found: Vec<Opt> = lines[first..].iter().filter_map(|l| parse_option(l)).collect();
+    if preview_footer_focused(screen) {
+        found.iter_mut().for_each(|o| o.cursor = false);
+    }
+    found
+}
+
+/// Whether the dialog on the pane draws its options beside a preview box. There (Claude Code 2.1.337)
+/// a digit only moves the highlight, Enter picks it and `n` opens a notes field. Told by the `Notes:`
+/// row right under the box, which stays in the last lines of a pane when the options scroll off it.
+pub(crate) fn has_previews(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(bottom) = lines.iter().rposition(|l| l.contains('┘')) else {
+        return false;
+    };
+    let below = &lines[bottom + 1..];
+    below.iter().take(2).any(|l| l.contains("Notes:"))
+        && !below.iter().any(|l| parse_option(l).is_some_and(|o| o.n == 1))
+}
+
+/// Down from the last option of a preview dialog moves the pointer to `Chat about this` (which has no
+/// number there) while the list keeps its own mark.
+pub(crate) fn preview_footer_focused(screen: &str) -> bool {
+    has_previews(screen)
+        && screen.lines().any(|l| {
+            l.trim_start()
+                .strip_prefix(['❯', '>'])
+                .is_some_and(|rest| rest.trim_start().starts_with("Chat about this"))
+        })
 }
 
 /// The two options Claude Code adds to every question: they open a text box instead of answering.
@@ -4512,6 +4545,30 @@ mod tests {
         // every tab answered but the review page is not on the screen: the one-key flow
         let answered = TABS_REVIEW.replace("1. Submit answers", "1. Something else");
         assert_eq!(dialog_step(&answered), DialogStep::Single);
+    }
+
+    #[test]
+    fn a_dialog_with_previews_is_told_apart_and_its_box_stays_out_of_the_options() {
+        let preview = "Which one?\n\n❯ 1. Table                      ┌────────┐\n  2. List                       │ 1. row │\n                                └────────┘\n\n                                Notes: press n to add notes\n\n  Chat about this";
+        assert!(has_previews(preview));
+        let read: Vec<(u32, String, bool)> = options(preview)
+            .into_iter()
+            .map(|o| (o.n, o.text, o.cursor))
+            .collect();
+        assert_eq!(read, [(1, "Table".into(), true), (2, "List".into(), false)]);
+        // the pointer on the footer: the list keeps its mark, but Enter picks none of it
+        let footer = preview.replace("  Chat about this", "❯ Chat about this");
+        assert!(preview_footer_focused(&footer) && !preview_footer_focused(preview));
+        assert!(options(&footer).iter().all(|o| !o.cursor));
+        for plain in [
+            "Do you want to proceed?\n ❯ 1. Yes\n   2. No",
+            // a table in the worker's prose, with notes under it, is not a dialog with previews
+            "└────────┘\nsome text\nmore text\nNotes: see above",
+            // an old preview dialog above a newer plain one
+            "└────────┘\n\nNotes: press n to add notes\n❯ 1. Yes\n  2. No",
+        ] {
+            assert!(!has_previews(plain), "{plain:?}");
+        }
     }
 
     #[test]

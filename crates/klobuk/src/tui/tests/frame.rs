@@ -113,16 +113,16 @@ fn the_answer_overlay_is_a_centred_accent_box_with_the_worker_screen_and_the_moc
             "Keep the old --scope flag as an alias?",
             "❯ 1. Yes, keep it",
             "4. Chat about this",
-            "1-4 choose   Enter send the highlighted one   ↑/↓ move   t type a reply   Esc close, send nothing",
+            "↑/↓ move   1-4 y n Enter answer   t type a reply   Esc close, send nothing",
         ] {
             assert!(t.contains(needle), "{width}: {needle:?}:\n{t}");
         }
         // accent border, bold title, key letters accent + bold, words dim
         let (fg, _) = cell_style(&a, "┌ answer", "┌ answer");
         assert_eq!(fg, Color::Cyan, "accent border");
-        let (fg, m) = cell_style(&a, "1-4 choose", "Enter");
+        let (fg, m) = cell_style(&a, "1-4 y n Enter", "Enter");
         assert_eq!((fg, m.contains(Modifier::BOLD)), (Color::Cyan, true));
-        assert!(cell_style(&a, "1-4 choose", "move").1.contains(Modifier::DIM));
+        assert!(cell_style(&a, "1-4 y n Enter", "move").1.contains(Modifier::DIM));
         // centred: the same margin on both sides of the box, and the chrome rows stay visible
         let top = t.lines().find(|l| l.contains("┌ answer")).unwrap();
         // measured from the corners: the view behind the box may print text left and right of it
@@ -138,21 +138,23 @@ fn the_answer_overlay_is_a_centred_accent_box_with_the_worker_screen_and_the_moc
 #[test]
 fn a_narrow_answer_overlay_shortens_its_hints_instead_of_cutting_them() {
     let mut a = open_overlay();
-    a.set_screen("Do you want to proceed?\n 1. Yes\n 2. No".into());
+    // 80 columns is the smallest frame: only the row of a tabbed dialog (with `k`) is too long for it
+    a.set_screen("←  ☐ A  ☐ B  ✔ Submit  →\nPick?\n 1. Yes\n 2. No".into());
     let t = render_to_text(&a, 80, 24);
     assert!(
-        t.contains("1-2 choose   Enter send   ↑/↓ move   t type   Esc close"),
+        t.contains("↑/↓ move   1-2 Enter answer   k keys   t type   Esc close"),
         "{t}"
     );
+    assert!(render_to_text(&a, 120, 30).contains("↑/↓ move   1-2 Enter answer   k raw keys   t type a reply"));
 }
 
 #[test]
 fn the_number_of_choices_in_the_hint_follows_the_screen() {
     let mut a = open_overlay();
     a.set_screen("pick one\n 1. a\n 2. b\n 3. c".into());
-    assert!(render_to_text(&a, 100, 24).contains("1-3 choose"));
+    assert!(render_to_text(&a, 100, 24).contains("1-3 y n Enter answer"));
     a.set_screen("no numbers here".into());
-    assert!(render_to_text(&a, 100, 24).contains("1-9 choose"));
+    assert!(render_to_text(&a, 100, 24).contains("1-9 y n Enter answer"));
 }
 
 #[test]

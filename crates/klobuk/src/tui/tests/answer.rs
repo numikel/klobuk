@@ -52,7 +52,7 @@ fn overlay_hint_line_and_typed_reply_stay_visible_in_short_panes() {
         a.set_screen("Do you want to proceed?\n 1. Yes\n 2. No".into());
         let keys = render_to_text(&a, 100, height);
         assert!(
-            keys.contains("1-2 choose   Enter send the highlighted one   ↑/↓ move   t type a reply")
+            keys.contains("↑/↓ move   1-2 y n Enter answer   t type a reply")
                 && keys.contains("Esc close, send nothing"),
             "key hints hidden at height {height}:\n{keys}"
         );
@@ -87,14 +87,8 @@ fn digit_in_the_overlay_sends_keys_and_does_not_switch_views() {
 }
 
 #[test]
-fn enter_up_down_y_n_are_sent_as_keys() {
-    for (k, name) in [
-        (code(KeyCode::Enter), "enter"),
-        (code(KeyCode::Up), "up"),
-        (code(KeyCode::Down), "down"),
-        (key('y'), "y"),
-        (key('n'), "n"),
-    ] {
+fn enter_y_n_are_sent_as_keys_and_close() {
+    for (k, name) in [(code(KeyCode::Enter), "enter"), (key('y'), "y"), (key('n'), "n")] {
         let mut a = open_overlay();
         assert_eq!(
             a.handle_key(k),
@@ -194,7 +188,10 @@ fn a_two_question_dialog_is_answered_tab_by_tab_and_klobuk_sends_the_submit_step
     a.set_screen(TABS_FIRST.into());
     let t = render_to_text(&a, 120, 30);
     assert!(t.contains("question 1 of 2"), "{t}");
-    assert!(t.contains("Pick A or B?") && t.contains("1-4 choose"), "{t}");
+    assert!(
+        t.contains("Pick A or B?") && t.contains("1-4 Enter answer"),
+        "{t}"
+    );
     assert!(t.contains("k raw keys"), "{t}");
 
     let mut sent = keys_of(a.handle_key(key('1')));
@@ -253,7 +250,7 @@ fn enter_on_a_tab_answers_the_highlighted_option_and_the_last_one_submits() {
             .replace("❯ 1. X", "  1. X")
             .replace("  2. Y", "❯ 2. Y"),
     );
-    assert!(!waiting(&a), "a moved cursor is a new screen");
+    // the overlay still follows the pane, but that holds no key back
     assert_eq!(keys_of(a.handle_key(code(KeyCode::Enter))), ["enter", "submit"]);
     assert!(matches!(a.mode(), Mode::Normal));
 }
@@ -281,11 +278,7 @@ fn a_digit_beyond_the_options_and_the_free_text_options_never_submit() {
 fn a_one_question_dialog_keeps_the_one_key_flow() {
     // the header chip of a single question has no Submit tab behind it
     let single = "☐ Scope alias\n\nKeep the old --scope flag as an alias?\n\n❯ 1. Yes, keep it\n  2. No, remove it\n  3. Type something.\n  4. Chat about this";
-    for (k, expected) in [
-        (key('1'), "1"),
-        (code(KeyCode::Enter), "enter"),
-        (code(KeyCode::Down), "down"),
-    ] {
+    for (k, expected) in [(key('1'), "1"), (code(KeyCode::Enter), "enter")] {
         let mut a = open_overlay();
         a.set_screen(single.into());
         let t = render_to_text(&a, 120, 30);
@@ -419,6 +412,374 @@ fn the_overlay_takes_the_pane_text_from_the_preview_feed_too() {
     assert!(!waiting(&a));
     let t = render_to_text(&a, 120, 30);
     assert!(t.contains("question 2 of 2"), "{t}");
+}
+
+// ---- arrows move, the other keys answer (asf-247) --------------------------------------------------
+
+const SINGLE: &str = "☐ Scope alias\n\nKeep the old --scope flag as an alias?\n\n❯ 1. Yes, keep it\n  2. No, remove it\n  3. Type something.\n  4. Chat about this";
+const UNKNOWN: &str = "The agent is thinking about something else";
+
+// The side-by-side layout Claude Code 2.1.337 draws when options carry previews (sample content).
+const PREVIEW_SINGLE: &str = "☐ Layout\n\nWhich layout should the report use?\n\n❯ 1. Table                      ┌──────────────────┐\n  2. List                       │ name   count     │\n                                │ alpha  3         │\n                                └──────────────────┘\n\n                                Notes: press n to add notes\n\n──────────\n  Chat about this\n\nEnter to select · ↑/↓ to navigate · n to add notes · Esc to cancel";
+
+fn preview_tab(row: &str) -> String {
+    PREVIEW_SINGLE.replace("☐ Layout", row)
+}
+
+fn preview_first() -> String {
+    preview_tab("←  ☐ Layout  ☐ Colour  ✔ Submit  →")
+}
+
+fn preview_last() -> String {
+    preview_tab("←  ☒ Colour  ☐ Layout  ✔ Submit  →")
+}
+
+/// What one key leaves behind.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum After {
+    Closed,
+    /// The overlay stays, answering as usual.
+    Open,
+    /// The overlay stays in key mode.
+    Raw,
+    /// The overlay stays and takes a typed reply.
+    Typing,
+}
+use After::{Closed, Open, Raw, Typing};
+
+/// The columns of the table.
+const COLUMNS: [&str; 10] = ["up", "down", "2", "9", "enter", "y", "n", "k", "t", "esc"];
+
+fn press_of(column: &str) -> KeyEvent {
+    match column {
+        "up" => code(KeyCode::Up),
+        "down" => code(KeyCode::Down),
+        "enter" => code(KeyCode::Enter),
+        "esc" => code(KeyCode::Esc),
+        c => key(c.chars().next().expect("a key")),
+    }
+}
+
+/// One cell: the keys that go to the pane (space separated, empty for none) and what is left.
+type Cell = (&'static str, After);
+
+fn check_row(name: &str, screen: &str, raw: bool, cells: [Cell; 10]) {
+    for (column, (sent, after)) in COLUMNS.into_iter().zip(cells) {
+        let mut a = open_overlay();
+        a.set_screen(screen.into());
+        if raw {
+            a.handle_key(key('k'));
+        }
+        let keys = match a.handle_key(press_of(column)) {
+            Action::None => String::new(),
+            other => keys_of(other).join(" "),
+        };
+        let left = match a.mode() {
+            Mode::Normal => Closed,
+            Mode::Answer { text: Some(_), .. } => Typing,
+            Mode::Answer { walk, .. } if walk.raw => Raw,
+            Mode::Answer { .. } => Open,
+            other => panic!("{name} x {column}: {other:?}"),
+        };
+        assert_eq!((keys.as_str(), left), (sent, after), "{name} x {column}");
+    }
+}
+
+#[test]
+fn the_table_of_dialog_step_and_key_for_one_question_review_and_unknown() {
+    for (name, screen) in [("one question", SINGLE), ("unknown screen", UNKNOWN)] {
+        check_row(
+            name,
+            screen,
+            false,
+            [
+                ("up", Open),
+                ("down", Open),
+                ("2", Closed),
+                ("9", Closed),
+                ("enter", Closed),
+                ("y", Closed),
+                ("n", Closed),
+                ("", Raw),
+                ("", Typing),
+                ("", Closed),
+            ],
+        );
+    }
+    check_row(
+        "review page",
+        TABS_REVIEW,
+        false,
+        [
+            ("up", Open),
+            ("down", Open),
+            ("2", Closed),
+            ("9", Closed),
+            ("enter", Closed),
+            ("y", Closed),
+            ("n", Closed),
+            ("", Raw),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+}
+
+#[test]
+fn the_table_of_dialog_step_and_key_for_several_questions_and_key_mode() {
+    check_row(
+        "tab that is not the last",
+        TABS_FIRST,
+        false,
+        [
+            ("up", Open),
+            ("down", Open),
+            ("2", Open),
+            ("", Open),
+            ("enter", Open),
+            ("", Open),
+            ("", Open),
+            ("", Raw),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+    check_row(
+        "last tab",
+        TABS_SECOND,
+        false,
+        [
+            ("up", Open),
+            ("down", Open),
+            ("2 submit", Closed),
+            ("", Open),
+            ("enter submit", Closed),
+            ("", Open),
+            ("", Open),
+            ("", Raw),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+    check_row(
+        "key mode",
+        TABS_FIRST,
+        true,
+        [
+            ("up", Raw),
+            ("down", Raw),
+            ("2", Raw),
+            ("9", Raw),
+            ("enter", Raw),
+            ("y", Raw),
+            ("n", Raw),
+            ("", Open),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+}
+
+#[test]
+fn the_table_of_dialog_step_and_key_for_options_with_previews() {
+    check_row(
+        "one question with previews",
+        PREVIEW_SINGLE,
+        false,
+        [
+            ("up", Open),
+            ("down", Open),
+            ("", Open),
+            ("", Open),
+            ("enter", Closed),
+            ("", Open),
+            ("", Open),
+            ("", Raw),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+    check_row(
+        "preview tab that is not the last",
+        &preview_first(),
+        false,
+        [
+            ("up", Open),
+            ("down", Open),
+            ("", Open),
+            ("", Open),
+            ("enter", Open),
+            ("", Open),
+            ("", Open),
+            ("", Raw),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+    check_row(
+        "last preview tab",
+        &preview_last(),
+        false,
+        [
+            ("up", Open),
+            ("down", Open),
+            ("", Open),
+            ("", Open),
+            ("enter submit", Closed),
+            ("", Open),
+            ("", Open),
+            ("", Raw),
+            ("", Typing),
+            ("", Closed),
+        ],
+    );
+}
+
+#[test]
+fn a_preview_tab_says_that_digits_do_not_answer_and_records_the_clean_label() {
+    for screen in [PREVIEW_SINGLE.to_string(), preview_first()] {
+        let mut a = open_overlay();
+        a.set_screen(screen);
+        for width in [120, 80] {
+            let t = render_to_text(&a, width, 30);
+            assert!(t.contains("digits do not answer"), "{t}");
+            assert!(t.contains("↑/↓ move   Enter answer"), "{t}");
+        }
+        assert_eq!(a.handle_key(key('2')), Action::None);
+        assert!(!waiting(&a), "nothing went out");
+    }
+    let mut a = open_overlay();
+    a.set_screen(preview_first());
+    keys_of(a.handle_key(code(KeyCode::Enter)));
+    assert!(
+        matches!(a.mode(), Mode::Answer { walk, .. } if walk.picked == ["Layout: 1 Table"]),
+        "the preview box is not part of the label: {:?}",
+        a.mode()
+    );
+}
+
+#[test]
+fn a_digit_is_held_back_when_the_first_options_scrolled_off_a_preview_pane() {
+    let cut: String = PREVIEW_SINGLE.lines().skip(6).collect::<Vec<_>>().join("\n");
+    let mut a = open_overlay();
+    a.set_screen(cut);
+    assert_eq!(a.handle_key(key('2')), Action::None);
+    assert!(matches!(a.mode(), Mode::Answer { .. }));
+}
+
+#[test]
+fn enter_with_the_pointer_on_chat_about_this_of_a_preview_tab_picks_no_option() {
+    // Down from the last option moves the pointer to the footer; the list keeps its own mark
+    let footer = preview_last()
+        .replace("❯ 1. Table", "  1. Table")
+        .replace("  2. List", "❯ 2. List")
+        .replace("  Chat about this", "❯ Chat about this");
+    let mut a = open_overlay();
+    a.set_screen(footer);
+    assert_eq!(keys_of(a.handle_key(code(KeyCode::Enter))), ["enter"]);
+    assert!(
+        matches!(a.mode(), Mode::Answer { walk, .. } if walk.picked.is_empty()),
+        "no option was answered, so no Submit step"
+    );
+}
+
+#[test]
+fn arrows_keep_a_one_question_dialog_and_the_review_page_open_and_show_the_moved_highlight() {
+    let moved_single = SINGLE
+        .replace("❯ 1. Yes", "  1. Yes")
+        .replace("  2. No", "❯ 2. No");
+    let moved_review = TABS_REVIEW
+        .replace("❯ 1. Submit", "  1. Submit")
+        .replace("  2. Cancel", "❯ 2. Cancel");
+    for (screen, moved, highlight) in [
+        (SINGLE, moved_single, "❯ 2. No, remove it"),
+        (TABS_REVIEW, moved_review, "❯ 2. Cancel"),
+    ] {
+        let mut a = open_overlay();
+        a.set_screen(screen.into());
+        assert_eq!(keys_of(a.handle_key(code(KeyCode::Down))), ["down"]);
+        // the Inbox asks for no pane by itself: the overlay has to
+        a.view = View::Inbox;
+        assert_eq!(a.peek_wanted(), Some(id("asf-2")));
+        a.set_screen(screen.into()); // read before Claude Code redrew
+        assert_eq!(a.peek_wanted(), Some(id("asf-2")));
+        a.set_screen(moved);
+        let t = render_to_text(&a, 120, 30);
+        assert!(t.contains(highlight), "{t}");
+        assert!(!t.contains("waiting for Claude Code"), "{t}");
+    }
+}
+
+#[test]
+fn two_quick_arrows_end_on_the_final_highlight() {
+    let first = SINGLE
+        .replace("❯ 1. Yes", "  1. Yes")
+        .replace("  2. No", "❯ 2. No");
+    let second = SINGLE
+        .replace("❯ 1. Yes", "  1. Yes")
+        .replace("  3. Type", "❯ 3. Type");
+    let mut a = open_overlay();
+    a.set_screen(SINGLE.into());
+    keys_of(a.handle_key(code(KeyCode::Down)));
+    keys_of(a.handle_key(code(KeyCode::Down)));
+    a.set_screen(first); // only the first move is drawn yet
+    assert_eq!(a.peek_wanted(), Some(id("asf-2")), "still following");
+    a.set_screen(second);
+    assert!(render_to_text(&a, 120, 30).contains("❯ 3. Type something."));
+}
+
+#[test]
+fn an_arrow_the_pane_ignores_refuses_no_key_and_the_follow_ends_by_itself() {
+    use std::time::Duration;
+    for screen in [SINGLE, TABS_FIRST] {
+        // Up on the first option: the pane stays as it was
+        for next in [
+            code(KeyCode::Up),
+            code(KeyCode::Down),
+            key('1'),
+            code(KeyCode::Enter),
+        ] {
+            let mut a = open_overlay();
+            a.set_screen(screen.into());
+            keys_of(a.handle_key(code(KeyCode::Up)));
+            a.set_screen(screen.into());
+            keys_of(a.handle_key(next));
+        }
+        // after a few unchanged reads the overlay stops asking, with nothing to report
+        let mut a = open_overlay();
+        a.set_screen(screen.into());
+        keys_of(a.handle_key(code(KeyCode::Up)));
+        for _ in 0..10 {
+            a.set_screen(screen.into());
+        }
+        assert!(!waiting(&a));
+        a.view = View::Inbox;
+        assert_eq!(a.peek_wanted(), None);
+        assert_eq!(a.status, None);
+        // and with no read at all (runtime down) the clock ends it
+        keys_of(a.handle_key(code(KeyCode::Up)));
+        a.advance(Duration::from_secs(10));
+        a.advance(Duration::from_secs(14));
+        assert!(!waiting(&a));
+    }
+}
+
+#[test]
+fn an_arrow_does_not_cut_short_the_wait_for_the_next_tab() {
+    let mut a = open_overlay();
+    a.set_screen(TABS_FIRST.into());
+    keys_of(a.handle_key(key('1')));
+    assert_eq!(a.handle_key(code(KeyCode::Down)), Action::None);
+    assert_eq!(a.handle_key(key('2')), Action::None);
+}
+
+#[test]
+fn the_key_mode_hint_tells_moving_from_answering() {
+    let mut a = open_overlay();
+    a.set_screen(SINGLE.into());
+    a.handle_key(key('k'));
+    let t = render_to_text(&a, 120, 30);
+    assert!(t.contains("↑/↓ ←/→ Tab move   1-9 y n Enter answer"), "{t}");
 }
 
 /// Types `text` in the open overlay and presses Enter.

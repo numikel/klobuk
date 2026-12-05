@@ -19,7 +19,9 @@ use super::bindings::{b, footer_hints, Binding, Group, ModeKind, Slot, ANY};
 use super::chrome;
 use super::snapshot::{text_width, trunc, wrap_text, Snapshot};
 use super::theme::{Mark, Theme};
-use crate::worker::{dialog_step, is_free_text, options, DialogStep, SUBMIT_KEY};
+use crate::worker::{
+    dialog_step, has_previews, is_free_text, options, preview_footer_focused, DialogStep, SUBMIT_KEY,
+};
 
 /// What the input line is typing for.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +78,9 @@ pub enum Mode {
 /// How long the overlay waits for the pane to move on after a key before it takes keys again.
 pub const WAIT_TTL: Duration = Duration::from_secs(3);
 
+/// How many times the pane is read again after Up or Down (about a second of the event loop).
+const MOVE_LOOKS: u8 = 5;
+
 /// What the answer overlay remembers while it walks through a dialog with several questions (tabs).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Walk {
@@ -91,8 +96,11 @@ pub struct Walk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wait {
     before: String,
-    /// Tabs that have to read as answered (the same count as before for a key that only moves the cursor).
+    /// Tabs that have to read as answered (the same count as before for a key that stays on the tab).
     answered: usize,
+    /// Reads left of the follow after Up or Down; 0 for a wait that holds keys back until the pane
+    /// moves on.
+    looks: u8,
     /// When the overlay first saw the wait (the app stamps it in `advance`), for the [`WAIT_TTL`].
     pub since: Option<Duration>,
 }
@@ -102,21 +110,41 @@ impl Wait {
         Wait {
             before: screen.to_string(),
             answered,
+            looks: 0,
             since: None,
         }
     }
+
+    /// After Up or Down: read the pane a few times so the moved highlight shows. Whether the pane
+    /// ignored the key (first or last option) cannot be told, so nothing waits for a change.
+    fn follow() -> Wait {
+        Wait {
+            looks: MOVE_LOOKS,
+            ..Wait::new("", 0)
+        }
+    }
+
+    fn holds_keys(&self) -> bool {
+        self.looks == 0
+    }
 }
 
-/// Stores a freshly read pane and ends the wait when it shows what the wait was for: the text changed
-/// and, in a tabbed dialog, as many tabs are answered as the key should have answered.
+/// Stores a freshly read pane. A wait that holds keys ends when the pane shows what it was for: the
+/// text changed and, in a tabbed dialog, as many tabs are answered as the key should have answered.
+/// A follow ends after its reads.
 pub fn take_screen(screen: &mut String, walk: &mut Walk, text: String) {
-    if let Some(w) = &walk.wait {
-        let moved = text != w.before
-            && match dialog_step(&text) {
-                DialogStep::Question { answered, .. } => answered >= w.answered,
-                DialogStep::Review { .. } | DialogStep::Single => true,
-            };
-        if moved {
+    if let Some(w) = &mut walk.wait {
+        let done = if w.holds_keys() {
+            text != w.before
+                && match dialog_step(&text) {
+                    DialogStep::Question { answered, .. } => answered >= w.answered,
+                    DialogStep::Review { .. } | DialogStep::Single => true,
+                }
+        } else {
+            w.looks -= 1;
+            w.looks == 0
+        };
+        if done {
             walk.wait = None;
         }
     }
@@ -275,18 +303,27 @@ pub const BINDINGS: &[Binding] = &[
     ),
     // ---- Answer overlay ----
     b(
-        "1 - 9",
-        "send",
-        "send that number key to the worker",
+        "Up / Down",
+        "move",
+        "move the highlight in the worker's pane; the window stays open",
         Group::Window,
         ANY,
         &[M::Answer],
         Slot::Hint,
     ),
     b(
-        "Enter / Up / Down",
-        "send",
-        "send that key to the worker",
+        "1 - 9",
+        "answer",
+        "answer with that option (options with previews: use Up/Down and Enter)",
+        Group::Window,
+        ANY,
+        &[M::Answer],
+        Slot::Hint,
+    ),
+    b(
+        "Enter",
+        "answer",
+        "answer with the highlighted option",
         Group::Window,
         ANY,
         &[M::Answer],
@@ -294,7 +331,7 @@ pub const BINDINGS: &[Binding] = &[
     ),
     b(
         "y / n",
-        "send",
+        "answer",
         "send y or n to the worker",
         Group::Window,
         ANY,
@@ -503,13 +540,16 @@ fn key_name(code: KeyCode, raw: bool) -> Option<String> {
 
 /// Keys inside the answer overlay: nothing else is bound while it is open.
 ///
-/// A dialog with one question (or none the overlay knows): digits, Enter, Up, Down, `y` and `n` go to
-/// the worker pane as keys and close the overlay, as they always did. A dialog with several questions
-/// (a tab row `☐ First  ☐ Second  ✔ Submit`) is walked one question at a time: a digit (or Enter on the
+/// Up and Down only move: the key goes to the pane, the overlay stays open and reads the pane again.
+///
+/// A dialog with one question (or none the overlay knows), and the review page: digits, Enter, `y` and
+/// `n` go to the worker pane as keys and close the overlay. A dialog with several questions (a tab row
+/// `☐ First  ☐ Second  ✔ Submit`) is walked one question at a time: a digit (or Enter on the
 /// highlighted option) answers the open tab and the overlay waits for the pane to show the next one;
-/// the answer to the last tab also sends the Submit step ([`SUBMIT_KEY`]) and closes. `k` switches to
-/// key mode (every key goes to the pane, Left/Right/Tab too, the overlay stays open), `t` types a
-/// reply, Esc closes without sending.
+/// the answer to the last tab also sends the Submit step ([`SUBMIT_KEY`]) and closes. Where the
+/// options have previews only Enter answers, so digits, `y` and `n` are not sent. `k` switches to key
+/// mode (every key goes to the pane, Left/Right/Tab too, the overlay stays open), `t` types a reply,
+/// Esc closes without sending.
 fn handle_answer_key(
     key: KeyEvent,
     id: IssueId,
@@ -600,21 +640,35 @@ fn handle_answer_key(
     let Some(name) = key_name(key.code, walk.raw) else {
         return keep(id, screen, walk);
     };
+    let moves = matches!(key.code, KeyCode::Up | KeyCode::Down);
     if walk.raw {
         // Key mode: the key goes out and the overlay stays, re-reading the pane to show what it did.
-        walk.wait = Some(Wait::new(&screen, 0));
+        walk.wait = Some(if moves {
+            Wait::follow()
+        } else {
+            Wait::new(&screen, 0)
+        });
         return stay_and_send(id, screen, walk, vec![name]);
     }
-    match dialog_step(&screen) {
+    let step = dialog_step(&screen);
+    if matches!(step, DialogStep::Question { .. }) && walk.wait.as_ref().is_some_and(Wait::holds_keys) {
+        // The pane is still moving: a key now would land on the tab that is going away.
+        return keep(id, screen, walk);
+    }
+    if moves {
+        walk.wait = Some(Wait::follow());
+        return stay_and_send(id, screen, walk, vec![name]);
+    }
+    // Beside a preview a digit only moves the highlight and `n` opens the notes: neither answers.
+    if has_previews(&screen) && key.code != KeyCode::Enter {
+        return keep(id, screen, walk);
+    }
+    match step {
         DialogStep::Question {
             tabs,
             index,
             answered,
         } => {
-            if walk.wait.is_some() {
-                // The pane is still moving: a digit now would land on the tab that is going away.
-                return keep(id, screen, walk);
-            }
             let opts = options(&screen);
             let found = match name.as_str() {
                 "enter" => opts.iter().find(|o| o.cursor),
@@ -623,20 +677,18 @@ fn handle_answer_key(
                     .ok()
                     .and_then(|n| opts.iter().find(|o| o.n == n)),
             };
-            match (name.as_str(), found) {
-                // Up/Down, or an option that opens a text box: only the key goes out and the tab stays
-                // open; the next peek shows what the pane did.
-                ("up" | "down", _) => {
-                    walk.wait = Some(Wait::new(&screen, answered));
-                    stay_and_send(id, screen, walk, vec![name])
-                }
-                (_, Some(o)) if is_free_text(o) => {
+            // An option that opens a text box (or the unnumbered `Chat about this` under previews):
+            // only the key goes out and the tab stays open; the next peek shows what the pane did.
+            let opens_text =
+                found.is_some_and(is_free_text) || (name == "enter" && preview_footer_focused(&screen));
+            match found {
+                _ if opens_text => {
                     walk.wait = Some(Wait::new(&screen, answered));
                     stay_and_send(id, screen, walk, vec![name])
                 }
                 // A digit beyond the options, y/n, Enter with no cursor on the pane: nothing to answer.
-                (_, None) => keep(id, screen, walk),
-                (_, Some(o)) => {
+                None => keep(id, screen, walk),
+                Some(o) => {
                     let label = tabs.get(index).map_or("", |t| t.label.as_str());
                     walk.picked.push(format!("{label}: {} {}", o.n, o.text));
                     walk.wait = Some(Wait::new(&screen, answered + 1));
@@ -873,17 +925,26 @@ fn dialog_note(screen: &str, walk: &Walk, theme: &Theme) -> Option<Line<'static>
             theme.warn(),
         ));
     }
+    let previews = has_previews(screen);
     match dialog_step(screen) {
         DialogStep::Question { tabs, index, .. } => {
             let mut note = format!("question {} of {}", index + 1, tabs.len());
+            // before the picks, so that a long list of them cannot push it off the row
+            if previews {
+                note.push_str(" · previews: digits do not answer, ↑/↓ then Enter");
+            }
             if !walk.picked.is_empty() {
                 note.push_str(&format!(" · picked {}", walk.picked.join(", ")));
             }
-            if walk.wait.is_some() {
+            if walk.wait.as_ref().is_some_and(Wait::holds_keys) {
                 note.push_str(" · waiting for Claude Code...");
             }
             Some(Line::styled(note, theme.bold()))
         }
+        DialogStep::Single if previews => Some(Line::styled(
+            "options with previews: digits do not answer, ↑/↓ then Enter",
+            theme.bold(),
+        )),
         DialogStep::Review { .. } => Some(Line::styled(
             "review page: 1 or Enter submits the answers, 2 cancels",
             theme.bold(),
@@ -898,7 +959,7 @@ fn dialog_note(screen: &str, walk: &Walk, theme: &Theme) -> Option<Line<'static>
 
 /// `key text` pairs for the hint row of a window: key letters accent + bold, the words dim.
 fn hint_row(theme: &Theme, pairs: &[(String, &str)]) -> Line<'static> {
-    let mut spans = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
     for (i, (key, text)) in pairs.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("   "));
@@ -907,6 +968,36 @@ fn hint_row(theme: &Theme, pairs: &[(String, &str)]) -> Line<'static> {
         spans.push(Span::styled(format!(" {text}"), theme.dim()));
     }
     Line::from(spans)
+}
+
+/// The hint row outside key mode and text entry: the arrows move, the keys named "answer" close the
+/// window (or go on to the next question). A box too narrow for the long wording gets the short one.
+fn answer_hints(theme: &Theme, screen: &str, tabbed: bool, width: u16) -> Line<'static> {
+    let n = option_count(screen);
+    let answer = if has_previews(screen) {
+        "Enter".to_string()
+    } else if tabbed {
+        // y and n answer no question tab
+        format!("1-{n} Enter")
+    } else {
+        format!("1-{n} y n Enter")
+    };
+    let row = |keys: &str, typed: &str, close: &str| {
+        let mut pairs = vec![("↑/↓".to_string(), "move"), (answer.clone(), "answer")];
+        if tabbed {
+            // a dialog with several questions offers key mode too
+            pairs.push(("k".into(), keys));
+        }
+        pairs.push(("t".into(), typed));
+        pairs.push(("Esc".into(), close));
+        hint_row(theme, &pairs)
+    };
+    let long = row("raw keys", "type a reply", "close, send nothing");
+    if long.width() <= width as usize {
+        long
+    } else {
+        row("keys", "type", "close")
+    }
 }
 
 /// The centred answer box: the worker's own screen, the last lines of its pane (that is where its
@@ -954,61 +1045,17 @@ fn answer_overlay(
         tail.iter().map(|l| Line::from((*l).to_string())).collect()
     };
     frame.render_widget(Paragraph::new(shown), body);
-    let choose = format!("1-{}", option_count(screen));
     let row = match text {
         None if walk.raw => hint_row(
             theme,
             &[
-                ("1-9 y n Enter ↑/↓ ←/→ Tab".into(), "send"),
+                ("↑/↓ ←/→ Tab".into(), "move"),
+                ("1-9 y n Enter".into(), "answer"),
                 ("k".into(), "back"),
                 ("Esc".into(), "close"),
             ],
         ),
-        // A dialog with several questions offers `k` (key mode) too; the box is at most 104 wide, so the
-        // wording is shorter than the one-question row to fit its 88 columns.
-        None if tabbed && hints.width >= 88 => hint_row(
-            theme,
-            &[
-                (choose, "choose"),
-                ("Enter".into(), "send highlighted"),
-                ("↑/↓".into(), "move"),
-                ("k".into(), "raw keys"),
-                ("t".into(), "type a reply"),
-                ("Esc".into(), "close"),
-            ],
-        ),
-        None if tabbed => hint_row(
-            theme,
-            &[
-                (choose, "choose"),
-                ("Enter".into(), "send"),
-                ("↑/↓".into(), "move"),
-                ("k".into(), "keys"),
-                ("t".into(), "type"),
-                ("Esc".into(), "close"),
-            ],
-        ),
-        // The long wording needs 97 columns; a narrower box gets the short one rather than a cut-off line.
-        None if hints.width >= 97 => hint_row(
-            theme,
-            &[
-                (choose, "choose"),
-                ("Enter".into(), "send the highlighted one"),
-                ("↑/↓".into(), "move"),
-                ("t".into(), "type a reply"),
-                ("Esc".into(), "close, send nothing"),
-            ],
-        ),
-        None => hint_row(
-            theme,
-            &[
-                (choose, "choose"),
-                ("Enter".into(), "send"),
-                ("↑/↓".into(), "move"),
-                ("t".into(), "type"),
-                ("Esc".into(), "close"),
-            ],
-        ),
+        None => answer_hints(theme, screen, tabbed, hints.width),
         Some(buf) => Line::from(vec![
             Span::styled("reply: ", theme.key()),
             Span::raw(format!("{buf}▏")),

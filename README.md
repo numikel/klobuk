@@ -389,8 +389,11 @@ When a worker asks a question (AskUserQuestion in its pane) or hits a permission
 becomes `blocked`, a BLOCKER comment with the last screen lines lands in your inbox, and every TUI
 view shows a banner `klobuk-N is waiting for your answer`. A non-blocking question is a QUESTION
 comment addressed to `human`; `klobuk issue finish` refuses until it has an ANSWER. Answer from the
-TUI (`a` opens the question with its options: `1`–`4` choose, `t` type, `Esc` close) or from the
-shell:
+TUI or from the shell. In the TUI, `a` opens the question with its options. `↑`/`↓` move the
+highlight and the window stays open; a digit or `Enter` answers (on a one-question dialog and a
+permission prompt `y`/`n` are sent too); `t` types a reply; `Esc` closes without sending. Where the
+options have previews, only `Enter` on the highlighted option answers, so move with the arrows. From
+the shell:
 
 ```bash
 klobuk run reply mp-3 "Use the existing Tokenizer; do not add a dependency."
