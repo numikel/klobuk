@@ -236,7 +236,7 @@ fn red_setup(verify_main_after: bool) -> Red {
         "import os, sys\n\
          open(sys.argv[1], 'a').write(os.getcwd() + '\\n')\n\
          if os.path.exists('PASS'):\n    sys.exit(0)\n\
-         print('PASS marker missing in', os.getcwd())\n\
+         print('PASS marker missing')\n\
          sys.exit(7)\n",
     )
     .unwrap();

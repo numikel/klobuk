@@ -1223,7 +1223,7 @@ fn gated(script: &str, stages: &str, verify_main_after: bool) -> Gated {
 }
 
 impl Gated {
-    /// Where each run of the gate happened, oldest first.
+    /// Where each run of the gate happened, oldest first. Full paths: no message may print them.
     fn runs(&self) -> Vec<String> {
         std::fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -1422,7 +1422,7 @@ fn a_merge_gate_in_flight_does_not_stop_the_loop() {
     let (lines, stderr) = live.stop();
     assert_eq!(queue_states(&g), vec![MergeState::Merged], "{lines:?}\n{stderr}");
     assert_eq!(g.issue_status(&a), "done");
-    assert_eq!(g.runs().len(), 1, "the gate ran once: {:?}", g.runs());
+    assert_eq!(g.runs().len(), 1, "the gate ran once");
     let merged = lines
         .iter()
         .flat_map(|l| {
@@ -1470,7 +1470,7 @@ fn serve_does_not_exit_at_the_tick_limit_while_a_gate_run_is_in_flight() {
     let summary = &lines.last().expect("the summary")["result"];
     assert_eq!(summary["reason"], "all_done", "{lines:?}");
     assert!(summary["ticks"].as_u64().unwrap() > 2, "{summary}");
-    assert_eq!(g.runs().len(), 1, "the gate ran once: {:?}", g.runs());
+    assert_eq!(g.runs().len(), 1, "the gate ran once");
 }
 
 #[test]
@@ -1637,12 +1637,7 @@ fn only_one_gate_run_is_in_flight_and_the_queue_stays_fifo() {
     let mut live = LiveServe::start(&g.repo, &LOOP);
     assert_eq!(live.first["result"]["gate_run"]["issue"], a.as_str());
     std::thread::sleep(Duration::from_secs(3)); // several ticks with the first gate held
-    assert_eq!(
-        g.runs().len(),
-        1,
-        "no second gate run while one is in flight: {:?}",
-        g.runs()
-    );
+    assert_eq!(g.runs().len(), 1, "no second gate run while one is in flight");
     assert_eq!(queue_states(&g), vec![MergeState::Gating, MergeState::Queued]);
 
     g.release();
@@ -1832,12 +1827,7 @@ fn verification_of_finished_runs_leaves_the_tick_and_shares_the_single_slot() {
     assert_eq!(first["gate_run"]["issue"], a.as_str(), "{first}");
     assert_eq!(first["started"], serde_json::json!([c]), "{first}");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(
-        g.runs().len(),
-        1,
-        "the second run waits for the slot: {:?}",
-        g.runs()
-    );
+    assert_eq!(g.runs().len(), 1, "the second run waits for the slot");
 
     g.release();
     live.wait_until(|_| {

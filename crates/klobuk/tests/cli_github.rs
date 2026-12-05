@@ -182,7 +182,7 @@ fn verify_main_after_runs_the_gates_in_the_root_after_pull_ff_and_halts_the_tick
         &script,
         "import os, sys\n\
          if os.path.exists('PASS'):\n    sys.exit(0)\n\
-         print('PASS marker missing in', os.getcwd())\n\
+         print('PASS marker missing')\n\
          sys.exit(7)\n",
     )
     .unwrap();
