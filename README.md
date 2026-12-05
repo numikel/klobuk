@@ -742,16 +742,25 @@ cargo install cargo-audit --locked   # once
 cargo audit
 ```
 
-A failure (exit code 1, `error: … vulnerability found`) means a crate in `Cargo.lock` has a known
-vulnerability; the report names the advisory, the crate and the patched versions. It can appear with
-no change in this repository, because advisories are published independently. It blocks CI and
-releases until the crate is upgraded or replaced. Warnings (for example a yanked or unmaintained
-crate) are printed but do not fail the check. Exit code 2 means the check itself did not run (for
-example `Cargo.lock` could not be read); it fails CI too.
+Any exit code but 0 fails CI and stops a release. Exit code 1 does not by itself mean a
+vulnerability, so read the printed message:
+
+| Exit code | Printed message | Meaning |
+| --- | --- | --- |
+| 1 | a report per advisory, then `error: 1 vulnerability found!` (or `… vulnerabilities found!`) | A crate in `Cargo.lock` has a known vulnerability |
+| 1 | `error: couldn't fetch advisory database: …` or `error: error loading advisory database: …` | The database could not be downloaded or read; nothing was checked |
+| 1 | `error: cargo-audit fatal error: …` | `.cargo/audit.toml` could not be read or parsed; nothing was checked |
+| 2 | another `error: …`, for example `Couldn't load Cargo.lock` | `Cargo.lock` could not be located or loaded, or the audit itself failed |
+
+For a vulnerability, the report names the advisory, the crate and the patched versions. It can
+appear with no change in this repository, because advisories are published independently, and it
+blocks until the crate is upgraded, replaced or acknowledged (below). Warnings (for example a
+yanked or unmaintained crate) are printed but do not fail the check.
 
 When a vulnerability cannot be fixed yet, acknowledge it in `.cargo/audit.toml`: add the advisory id
 to `ignore`, with a comment above it giving the date and the reason, and have the change reviewed
-like any other:
+like any other. A mistyped id is accepted without a message, so run `cargo audit` after the edit
+and check that it passes:
 
 ```toml
 [advisories]
