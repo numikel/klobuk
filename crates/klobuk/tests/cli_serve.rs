@@ -2808,3 +2808,32 @@ fn serve_asks_the_probe_and_shows_why_it_brought_nothing() {
         "{status}"
     );
 }
+
+#[test]
+fn a_held_prompt_for_a_pane_that_is_gone_is_handed_to_the_human() {
+    let repo = Repo::initialised();
+    let a = queued_with_merge_gate(&repo, "refs/heads/nope");
+    usage(&repo, Some((95.0, 3_600)), Some((10.0, 400_000)));
+    repo.ok(&["serve", "--once"]);
+
+    // the owner closed the pane while the loop was paused
+    let state = repo.path().join(".factory/fake-runtime.json");
+    let mut fake: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    fake["agents"] = serde_json::json!({});
+    std::fs::write(&state, fake.to_string()).unwrap();
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    repo.ok(&["serve", "--once"]);
+
+    let comments = SqliteStore::open(&repo.path().join(".factory/factory.db"))
+        .unwrap()
+        .comments(&a.parse().unwrap())
+        .unwrap();
+    let told: Vec<&str> = comments
+        .iter()
+        .map(|c| c.body.as_str())
+        .filter(|body| body.contains("could not be sent"))
+        .collect();
+    assert_eq!(told.len(), 1, "once: {comments:?}");
+}

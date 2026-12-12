@@ -116,7 +116,7 @@ fn tui_once_config_view_shows_the_groups_with_labels_and_the_note() {
         "Reviewer",
         "Per issue",
         "After a limit reset",
-        "Gate fix rounds",
+        "Review rounds",
     ] {
         assert!(text.contains(label), "missing {label} in:\n{text}");
     }

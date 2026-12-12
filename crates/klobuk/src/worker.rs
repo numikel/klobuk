@@ -2886,8 +2886,9 @@ impl<'a> Worker<'a> {
             let idle = info
                 .as_ref()
                 .is_some_and(|i| matches!(i.state, AgentState::Idle | AgentState::Done));
-            // only a run that was sent back (it has an exit reason) can have a prompt waiting
-            if idle
+            // only a run that was sent back (it has an exit reason) can have a prompt waiting; a pane
+            // that is gone meanwhile gets it too, so that the failed send reaches the human
+            if (idle || info.is_none())
                 && run.state == RunState::Working
                 && issue.status == Status::InProgress
                 && run.exit_reason.is_some()
