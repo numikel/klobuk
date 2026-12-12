@@ -184,7 +184,9 @@ fn status_shows_the_latest_usage_reading_and_its_age() {
         "{text}"
     );
     assert!(
-        text.contains("(read 2 min ago); weekly window 77% used, reset since (read 2 min ago)"),
+        text.contains(
+            "(read 2 min ago by a session); weekly window 77% used, reset since (read 2 min ago by a session)"
+        ),
         "{text}"
     );
     let v: serde_json::Value = serde_json::from_str(status(true).trim()).unwrap();
@@ -703,4 +705,40 @@ fn doctor_flags_an_unreadable_private_file_without_quoting_it() {
     );
     assert!(c["detail"].as_str().unwrap().contains("not valid"), "{c}");
     assert!(!text.contains("zedwick"), "{text}");
+}
+
+#[test]
+fn repo_status_names_where_the_usage_reading_came_from() {
+    let repo = Repo::initialised();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let window = |used: u32, source: &str| {
+        format!(
+            r#"{{"used_percentage":{used},"resets_at":{},"observed_at":{now}{source}}}"#,
+            now + 3_600
+        )
+    };
+    // the private file of the tests stands in the repository root, and so does the reading
+    let reading = format!(
+        r#"{{"five_hour":{},"seven_day":{}}}"#,
+        window(41, r#","source":"probe""#),
+        window(63, "")
+    );
+    std::fs::write(repo.path().join("limits.json"), reading).unwrap();
+    let res = repo.ok(&["repo", "status"]);
+    assert_eq!(res["limits"]["five_hour"]["source"], "probe", "{res}");
+    assert_eq!(res["limits"]["seven_day"]["source"], "session", "{res}");
+    assert!(res["probe_failure"].is_null(), "{res}");
+    let out = repo.klobuk().args(["repo", "status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ago by the probe"), "{text}");
+    assert!(text.contains("ago by a session"), "{text}");
+
+    std::fs::remove_file(repo.path().join("limits.json")).unwrap();
+    let failed = format!(r#"{{"attempted_at":{now},"failure":"no answer within 60 s"}}"#);
+    std::fs::write(repo.path().join("limits-probe.json"), failed).unwrap();
+    let res = repo.ok(&["repo", "status"]);
+    assert_eq!(res["probe_failure"], "no answer within 60 s", "{res}");
+    let out = repo.klobuk().args(["repo", "status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("usage limits: no reading (probe failed "), "{text}");
 }

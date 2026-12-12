@@ -52,9 +52,10 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
-use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx};
+use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::output::{print_ok, AppError, Rendered};
 use crate::tui::app::unanswered_questions;
+use crate::usage_probe::Probe;
 use crate::worker::{self, GateMode, GateRun, GateSlot, Job, WatchResult, Worker};
 
 use super::merge::{self, tick_all, TickResult};
@@ -252,20 +253,15 @@ fn tick_inline(
     beat: &mut dyn FnMut(),
 ) -> Result<TickReport, AppError> {
     let worker = Worker::new(ctx)?;
-    // paused for the usage limits: no verification and no queued item, whose failures would be sent to
-    // a worker; verdicts are still read (see `merge::poll`)
-    let hold = ctx.pause().is_some();
-    let watch = if hold {
+    // paused for the usage limits: no verification
+    let watch = if ctx.brake().pause().is_some() {
         worker.watch_in(GateMode::Background)?
     } else {
         worker.watch()?
     };
-    // asked again: the watch may just have seen a usage-limit message
-    let merge = if ctx.pause().is_some() {
-        merge::poll(ctx, merge::main_check_owed(ctx)?)?
-    } else {
-        tick_all(ctx, false)?
-    };
+    // the queue goes on during a pause: gates and merges use no account usage, and what they would
+    // start or send is held where it is started or sent
+    let merge = tick_all(ctx, false)?;
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
     let limits = limits_news(ctx, &worker, reminders)?;
     // Last, so the notifications see the state this tick has just produced.
@@ -299,12 +295,12 @@ struct LimitNews {
 /// The pause in force at the end of a tick, the age of the reading behind it, and the notification
 /// about the pause or about its end.
 fn limits_news(ctx: &Ctx, worker: &Worker<'_>, reminders: &mut RemindState) -> Result<LimitNews, AppError> {
-    let pause = ctx.pause();
+    let pause = ctx.brake().pause();
     let now = local_now();
     let notice = remind::notify_limits(ctx, &*worker.rt, reminders, pause.as_ref(), now)?;
     let reading_age_s = pause
-        .and(ctx.limits_file.as_deref())
-        .and_then(read_limits)
+        .and(ctx.limits_file.as_ref())
+        .and_then(|f| read_limits(&f.path))
         .and_then(|r| r.observed_at())
         .map(|at| (now.unix_timestamp() - at).max(0));
     Ok(LimitNews {
@@ -320,8 +316,10 @@ fn limits_news(ctx: &Ctx, worker: &Worker<'_>, reminders: &mut RemindState) -> R
 /// come before a new gate run starts, so a long queue never delays a worker start. A red `main` after a
 /// merge halts the tick: no further gate run starts on top of it.
 ///
-/// While the loop is paused for the usage limits, a verification or a queue gate is neither started nor
-/// concluded (its failure goes back to a worker); a check of main, which tells only the human, is.
+/// A pause for the usage limits does not stop the merge queue, which uses no account usage: what a gate
+/// run or a rebase would send to a worker is held until the pause ends (see `Worker::send_back_fix`).
+/// Only a new verification waits for the limits; one that already runs is concluded, so that it does not
+/// keep the gate slot.
 fn tick_background(
     ctx: &Ctx,
     dispatch: bool,
@@ -334,13 +332,7 @@ fn tick_background(
     let mut gate_event = false;
     let mut transitions = Vec::new();
     let mut items = Vec::new();
-    let hold = ctx.pause().is_some();
-    let finished = if !hold || slot.current().is_some_and(|g| g.kind == "main") {
-        slot.take_finished()
-    } else {
-        None
-    };
-    if let Some(finished) = finished {
+    if let Some(finished) = slot.take_finished() {
         gate_event = true;
         match finished.job {
             Job::Verify(job) => transitions.extend(worker.conclude_verification(job, finished.results)?),
@@ -356,19 +348,19 @@ fn tick_background(
     transitions.append(&mut watch.transitions);
     watch.transitions = transitions;
     // a merge would change the tree that a running check of main is testing (or that just came back red)
-    // during a pause an owed check of main does not start, so nothing may be merged on top of it
-    let unchecked = hold && merge::main_check_owed(ctx)?;
-    let polled = merge::poll(ctx, main_red || slot.checks_main() || unchecked)?;
+    let polled = merge::poll(ctx, main_red || slot.checks_main())?;
     items.extend(polled.items);
     cleanup.append(polled.cleanup);
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
 
-    // asked again: the watch may just have seen a usage-limit message
-    if !main_red && ctx.pause().is_none() {
+    if !main_red {
         let next = merge::start_next(ctx, slot)?;
         items.extend(next.items);
         cleanup.append(next.cleanup);
-        watch.transitions.extend(worker.start_verification(slot)?);
+        // asked after the watch, which may just have seen a usage-limit message
+        if ctx.brake().pause().is_none() {
+            watch.transitions.extend(worker.start_verification(slot)?);
+        }
     }
     gate_event |= slot.started() != started_before;
 
@@ -570,7 +562,7 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
         busy,
         gate_busy,
         can_start,
-        paused: ctx.pause().is_some(),
+        paused: ctx.brake().pause().is_some(),
         questions_waiting: questions_waiting(ctx)?,
         waits: owner_waits(ctx)?,
     })
@@ -804,7 +796,10 @@ impl Heartbeat {
 pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     let mut ctx = Ctx::load(cli)?;
     // the loop, and only the loop, is held back by the usage limits
-    ctx.limits_file = limits_path();
+    ctx.limits_file = limits_path().map(|path| LimitsFile {
+        probe: path.parent().and_then(Probe::from_env),
+        path,
+    });
     let mut reminders = RemindState::new();
     if a.once {
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {})?;

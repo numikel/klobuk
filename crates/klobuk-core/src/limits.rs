@@ -365,15 +365,12 @@ pub fn judge(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Brake {
 pub fn blind(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> bool {
     [WindowKind::FiveHour, WindowKind::Weekly]
         .into_iter()
-        .any(|kind| {
-            reserve(cfg, kind) > 0 && reading.and_then(|r| r.counted(kind, cfg, now)).is_none()
-        })
+        .any(|kind| reserve(cfg, kind) > 0 && reading.and_then(|r| r.counted(kind, cfg, now)).is_none())
 }
 
 /// Whether the probe may run again after its last attempt at `last`; never with an interval of 0.
 pub fn probe_due(last: Option<i64>, interval_minutes: u32, now: i64) -> bool {
-    interval_minutes > 0
-        && last.is_none_or(|at| at > now || now - at >= i64::from(interval_minutes) * 60)
+    interval_minutes > 0 && last.is_none_or(|at| at > now || now - at >= i64::from(interval_minutes) * 60)
 }
 
 /// The reading in the text of `claude -p /usage` asked at `asked_at` with its time zone set to UTC:

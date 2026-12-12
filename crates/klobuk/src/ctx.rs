@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use klobuk_core::config::{AfterReset, LimitsCfg};
-use klobuk_core::limits::{self, countdown, Brake, Pause, Reading, Stored, WindowKind};
+use klobuk_core::limits::{self, countdown, Brake, Pause, Reading, Source, Stored, WindowKind};
 use klobuk_core::{lane, Config, IssueStore};
 use klobuk_store::serve_pulse::fmt_age;
 use klobuk_store::SqliteStore;
@@ -18,6 +18,7 @@ use crate::cli::Cli;
 use crate::commands::hook::ENV_RUN;
 use crate::git;
 use crate::output::AppError;
+use crate::usage_probe::Probe;
 
 pub const FACTORY_DIR: &str = ".factory";
 pub const CONFIG_FILE: &str = "config.toml";
@@ -31,7 +32,13 @@ pub struct Ctx {
     pub lane: String,
     /// The usage reading the brake is judged on. Only `klobuk serve` sets it: `None` (every one-shot
     /// command) means nothing is held back.
-    pub limits_file: Option<PathBuf>,
+    pub limits_file: Option<LimitsFile>,
+}
+
+/// Where the usage reading is, and how to ask for one while no session reports.
+pub struct LimitsFile {
+    pub path: PathBuf,
+    pub probe: Option<Probe>,
 }
 
 /// Where to start looking for the repository: `--repo` or the current directory.
@@ -96,8 +103,10 @@ impl Ctx {
 
     /// What the usage limits allow right now: the file and the reserves are read at every call. With
     /// `limits.after_reset = "wait"` a pause is written down and stays until [`Ctx::release_hold`].
+    /// It never probes: this is the form for reporting; [`Ctx::pause`] and
+    /// [`Ctx::may_start_session`] are asked before account usage is spent.
     pub fn brake(&self) -> Brake {
-        let Some(path) = &self.limits_file else {
+        let Some(LimitsFile { path, .. }) = &self.limits_file else {
             return Brake::Open;
         };
         let cfg = &self.config.limits;
@@ -151,13 +160,32 @@ impl Ctx {
         }
     }
 
-    /// The pause in force, if any.
+    /// Asks the usage probe first when the reading leaves the limits unknown. A held pause stands
+    /// whatever the answer, so it is not asked for one.
+    fn refresh_reading(&self) {
+        let Some(LimitsFile {
+            path,
+            probe: Some(probe),
+        }) = &self.limits_file
+        else {
+            return;
+        };
+        let cfg = &self.config.limits;
+        if cfg.after_reset == AfterReset::Wait && self.held().is_some() {
+            return;
+        }
+        probe.refresh(path, cfg, OffsetDateTime::now_utc().unix_timestamp());
+    }
+
+    /// The pause in force, if any, asked before something is sent to a worker.
     pub fn pause(&self) -> Option<Pause> {
+        self.refresh_reading();
         self.brake().pause()
     }
 
     /// Whether the loop may start one more session (a worker or a reviewer) now.
     pub fn may_start_session(&self) -> Result<bool, AppError> {
+        self.refresh_reading();
         let brake = self.brake();
         if brake == Brake::Open {
             return Ok(true);
@@ -296,7 +324,7 @@ pub fn record_status(path: &Path, input: &Value, now: i64) -> std::io::Result<()
 }
 
 /// Writes `value` in one rename, so a reader never sees half a file.
-fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -320,6 +348,8 @@ pub struct LimitsLine {
     pub shorter: Vec<String>,
     /// The age of the newest API response behind the reading (`40 s`); `None` without a reading.
     pub age: Option<String>,
+    /// Who reported that newest response.
+    pub source: Option<Source>,
 }
 
 impl LimitsLine {
@@ -334,11 +364,24 @@ impl LimitsLine {
 }
 
 /// What `reading` says at `now` under `cfg`. Only the windows that count are named (see
-/// [`Reading::counted`]); with none the limits are unknown.
-pub fn limits_line(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> LimitsLine {
-    let age = reading
-        .and_then(Reading::observed_at)
-        .map(|at| fmt_age((now - at).max(0)));
+/// [`Reading::counted`]); with none the limits are unknown, and a `failure` of the probe (why, when)
+/// says what stands in the way.
+pub fn limits_line(
+    reading: Option<&Reading>,
+    cfg: &LimitsCfg,
+    now: i64,
+    failure: Option<(String, i64)>,
+) -> LimitsLine {
+    let newest = reading.and_then(|r| {
+        [r.five_hour, r.seven_day]
+            .into_iter()
+            .flatten()
+            .max_by_key(|w| w.observed_at)
+    });
+    let age = newest.map(|w| fmt_age((now - w.observed_at).max(0)));
+    let source = newest.map(|w| w.source);
+    let probe_failed =
+        failure.map(|(why, at)| format!("probe failed {} ago: {why}", fmt_age((now - at).max(0))));
     let known: Vec<_> = [WindowKind::FiveHour, WindowKind::Weekly]
         .into_iter()
         .filter_map(|kind| Some((kind, reading?.counted(kind, cfg, now)?)))
@@ -358,11 +401,21 @@ pub fn limits_line(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Limi
             })
             .collect();
         let age = age.as_deref().unwrap_or_default();
-        format!("limits: {} · read {age} ago", windows.join(" · "))
+        let by = source.map(Source::label).unwrap_or_default();
+        format!("limits: {} · read {age} ago ({by})", windows.join(" · "))
+    };
+    let unknown = |why: String| {
+        let short = probe_failed
+            .as_ref()
+            .map(|_| "limits: unknown (probe failed)".to_string());
+        (format!("limits: unknown ({why})"), Vec::from_iter(short))
     };
     let (text, shorter) = match (&age, known.is_empty()) {
-        (None, _) => ("limits: unknown (no reading)".to_string(), Vec::new()),
-        (Some(age), true) => (format!("limits: unknown (last reading {age} old)"), Vec::new()),
+        (None, _) => unknown(probe_failed.clone().unwrap_or_else(|| "no reading".to_string())),
+        (Some(age), true) => unknown(match &probe_failed {
+            Some(failed) => format!("last reading {age} old; {failed}"),
+            None => format!("last reading {age} old"),
+        }),
         (Some(_), false) => {
             let mut shorter = vec![form(0, 1), form(0, 2), form(1, 2), form(2, 2)];
             let text = form(0, 0);
@@ -371,7 +424,12 @@ pub fn limits_line(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Limi
             (text, shorter)
         }
     };
-    LimitsLine { text, shorter, age }
+    LimitsLine {
+        text,
+        shorter,
+        age,
+        source,
+    }
 }
 
 /// Now, in the local offset of this machine (UTC when it cannot be read): for the times people see.
@@ -585,6 +643,9 @@ pub fn klobuk_bin() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use klobuk_core::limits::Source;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     struct Fx {
         _dir: tempfile::TempDir,
@@ -778,21 +839,24 @@ mod tests {
                 used_percentage: 42.4,
                 resets_at: 100_000,
                 observed_at,
+                source: Source::Session,
             }),
             seven_day: None,
         };
-        let text = |r: Option<&Reading>| limits_line(r, &cfg, 10_000).text;
+        let text = |r: Option<&Reading>| limits_line(r, &cfg, 10_000, None).text;
         assert_eq!(text(None), "limits: unknown (no reading)");
         assert_eq!(
             text(Some(&reading(9_701))),
-            "limits: 5-hour 42% (resets in 1 d 01 h) · read 4 min ago"
+            "limits: 5-hour 42% (resets in 1 d 01 h) · read 4 min ago (session)"
         );
         assert_eq!(
             text(Some(&reading(9_699))),
             "limits: unknown (last reading 5 min old)"
         );
         assert_eq!(
-            limits_line(Some(&reading(9_960)), &cfg, 10_000).age.as_deref(),
+            limits_line(Some(&reading(9_960)), &cfg, 10_000, None)
+                .age
+                .as_deref(),
             Some("40 s")
         );
     }
@@ -805,13 +869,14 @@ mod tests {
                 used_percentage,
                 resets_at: now + resets_in,
                 observed_at: now - 40,
+                source: Source::Session,
             })
         };
         let reading = Reading {
             five_hour: window(69.0, 2 * 3_600 + 5 * 60),
             seven_day: window(30.0, 6 * 86_400 + 8 * 3_600),
         };
-        let line = limits_line(Some(&reading), &LimitsCfg::default(), now);
+        let line = limits_line(Some(&reading), &LimitsCfg::default(), now, None);
         let forms: Vec<&str> = std::iter::once(&line.text)
             .chain(&line.shorter)
             .map(String::as_str)
@@ -819,15 +884,15 @@ mod tests {
         assert_eq!(
             forms,
             [
-                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago",
-                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (6 d 08 h) · read 40 s ago",
-                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% · read 40 s ago",
-                "limits: 5-hour 69% (2 h 05 min) · weekly 30% · read 40 s ago",
-                "limits: 5-hour 69% · weekly 30% · read 40 s ago",
+                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago (session)",
+                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (6 d 08 h) · read 40 s ago (session)",
+                "limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% · read 40 s ago (session)",
+                "limits: 5-hour 69% (2 h 05 min) · weekly 30% · read 40 s ago (session)",
+                "limits: 5-hour 69% · weekly 30% · read 40 s ago (session)",
             ]
         );
         assert_eq!(line.fit(200), forms[0]);
-        assert_eq!(line.fit(79), forms[2]);
+        assert_eq!(line.fit(81), forms[2]);
         assert_eq!(line.fit(10), forms[4], "nothing fits: the shortest");
         // a countdown of minutes
         let soon = Reading {
@@ -835,9 +900,91 @@ mod tests {
             seven_day: None,
         };
         assert_eq!(
-            limits_line(Some(&soon), &LimitsCfg::default(), now).text,
-            "limits: 5-hour 69% (resets in 12 min) · read 40 s ago"
+            limits_line(Some(&soon), &LimitsCfg::default(), now, None).text,
+            "limits: 5-hour 69% (resets in 12 min) · read 40 s ago (session)"
         );
+    }
+
+    #[test]
+    fn a_failed_probe_is_said_where_the_limits_are_unknown() {
+        let cfg = LimitsCfg::default();
+        let failure = Some(("no answer within 60 s".to_string(), 9_880));
+        let line = limits_line(None, &cfg, 10_000, failure.clone());
+        assert_eq!(
+            line.text,
+            "limits: unknown (probe failed 2 min ago: no answer within 60 s)"
+        );
+        assert_eq!(line.fit(40), "limits: unknown (probe failed)");
+        let reading = |observed_at| Reading {
+            five_hour: Some(klobuk_core::limits::Window {
+                used_percentage: 42.0,
+                resets_at: 100_000,
+                observed_at,
+                source: Source::Probe,
+            }),
+            seven_day: None,
+        };
+        assert_eq!(
+            limits_line(Some(&reading(9_000)), &cfg, 10_000, failure.clone()).text,
+            "limits: unknown (last reading 16 min old; probe failed 2 min ago: no answer within 60 s)"
+        );
+        // a reading that counts says more than an earlier failure
+        assert_eq!(
+            limits_line(Some(&reading(9_960)), &cfg, 10_000, failure).text,
+            "limits: 5-hour 42% (resets in 1 d 01 h) · read 40 s ago (probe)"
+        );
+    }
+
+    #[test]
+    fn the_probe_is_asked_only_before_acting_and_only_without_a_reading() {
+        let fx = fixture();
+        let mut ctx = fx.ctx;
+        let path = ctx.root.join("usage.json");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let probe = Probe::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let soon = OffsetDateTime::now_utc() + time::Duration::hours(2);
+            let month = soon.month().to_string();
+            let reset = format!("{} {}, {}", &month[..3], soon.day(), clock_12h(soon));
+            let result = format!(
+                "Current session: 95% used · resets {reset} (UTC)\n\
+                 Current week (all models): 10% used · resets {reset} (UTC)"
+            );
+            Ok(serde_json::json!({ "is_error": false, "num_turns": 0, "result": result }).to_string())
+        });
+        ctx.limits_file = Some(LimitsFile {
+            path: path.clone(),
+            probe: Some(probe),
+        });
+        // reporting never asks
+        assert_eq!(ctx.brake(), Brake::NoReading);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        // about to start a session: asked, and the answer holds it back
+        assert!(!ctx.may_start_session().unwrap());
+        assert_eq!(ctx.pause().map(|p| p.used_percentage), Some(95.0));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // a session reports: not asked
+        std::fs::remove_file(ctx.root.join("limits-probe.json")).unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let window = format!(
+            r#"{{"used_percentage":10,"resets_at":{},"observed_at":{now}}}"#,
+            now + 600
+        );
+        std::fs::write(&path, format!(r#"{{"five_hour":{window},"seven_day":{window}}}"#)).unwrap();
+        assert!(ctx.may_start_session().unwrap());
+        assert!(ctx.pause().is_none());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    fn clock_12h(t: OffsetDateTime) -> String {
+        let hour = match t.hour() % 12 {
+            0 => 12,
+            h => h,
+        };
+        let half = if t.hour() < 12 { "am" } else { "pm" };
+        format!("{hour}:{:02}{half}", t.minute())
     }
 
     #[test]
@@ -852,7 +999,10 @@ mod tests {
             );
             std::fs::write(&path, text).unwrap();
         };
-        ctx.limits_file = Some(path.clone());
+        ctx.limits_file = Some(LimitsFile {
+            path: path.clone(),
+            probe: None,
+        });
         let held = |ctx: &Ctx| ctx.pause().map(|p| (p.used_percentage, p.until_resumed));
 
         // the default: the reset ends the pause
@@ -901,7 +1051,10 @@ mod tests {
         let fx = fixture();
         let mut ctx = fx.ctx;
         assert_eq!(ctx.brake(), Brake::Open, "no file set: no brake");
-        ctx.limits_file = Some(path.clone());
+        ctx.limits_file = Some(LimitsFile {
+            path: path.clone(),
+            probe: None,
+        });
         assert_eq!(ctx.brake(), Brake::NoReading, "a broken file");
         assert!(ctx.may_start_session().unwrap(), "nothing runs: one may start");
     }

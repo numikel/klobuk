@@ -525,7 +525,10 @@ fn the_usage_text_gives_both_windows_with_their_reset_instants() {
         five_hour: Some(probed(41.0, SESSION_RESET)),
         seven_day: Some(probed(63.0, WEEK_RESET)),
     };
-    assert_eq!(parse_usage(&screen(SESSION_LINE, WEEK_LINE), ASKED), Some(expected.clone()));
+    assert_eq!(
+        parse_usage(&screen(SESSION_LINE, WEEK_LINE), ASKED),
+        Some(expected.clone())
+    );
     // the shape of an older version, without the part of the window that has passed, and CRLF endings
     let short = screen(
         "Current session: 41% used · resets Jan 7, 6:20pm (UTC)",
@@ -562,12 +565,27 @@ fn anything_unexpected_in_the_usage_text_gives_no_reading() {
         (SESSION_LINE, ""),
         ("", WEEK_LINE),
         // changed wording
-        ("Current session: 41% consumed · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        (
+            "Current session: 41% consumed · resets Jan 7, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
         ("Current session: 41% used", WEEK_LINE),
-        ("Current session: 41% used · renews Jan 7, 6:20pm (UTC)", WEEK_LINE),
-        ("Current session: 41% used · extra · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
-        ("Current session: many% used · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
-        ("Current session: -1% used · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        (
+            "Current session: 41% used · renews Jan 7, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
+        (
+            "Current session: 41% used · extra · resets Jan 7, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
+        (
+            "Current session: many% used · resets Jan 7, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
+        (
+            "Current session: -1% used · resets Jan 7, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
         // other date formats
         ("Current session: 41% used · resets 6:20pm (UTC)", WEEK_LINE),
         ("Current session: 41% used · resets 07/01 18:20 (UTC)", WEEK_LINE),
@@ -575,15 +593,31 @@ fn anything_unexpected_in_the_usage_text_gives_no_reading() {
         ("Current session: 41% used · resets Jan 7, 18:20 (UTC)", WEEK_LINE),
         ("Current session: 41% used · resets Feb 30, 6pm (UTC)", WEEK_LINE),
         // a time zone the probe did not ask for: its offset is not known here
-        ("Current session: 41% used · resets Jan 7, 6:20pm (Europe/Warsaw)", WEEK_LINE),
+        (
+            "Current session: 41% used · resets Jan 7, 6:20pm (Europe/Warsaw)",
+            WEEK_LINE,
+        ),
         ("Current session: 41% used · resets Jan 7, 6:20pm", WEEK_LINE),
         // a reset that no window of this length can have
-        ("Current session: 41% used · resets Jan 9, 6:20pm (UTC)", WEEK_LINE),
-        ("Current session: 41% used · resets Jan 6, 6:20pm (UTC)", WEEK_LINE),
-        (SESSION_LINE, "Current week (all models): 63% used · resets Feb 2, 12am (UTC)"),
+        (
+            "Current session: 41% used · resets Jan 9, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
+        (
+            "Current session: 41% used · resets Jan 6, 6:20pm (UTC)",
+            WEEK_LINE,
+        ),
+        (
+            SESSION_LINE,
+            "Current week (all models): 63% used · resets Feb 2, 12am (UTC)",
+        ),
     ];
     for (session, week) in cases {
-        assert_eq!(parse_usage(&screen(session, week), ASKED), None, "{session} / {week}");
+        assert_eq!(
+            parse_usage(&screen(session, week), ASKED),
+            None,
+            "{session} / {week}"
+        );
     }
     let twice = screen(&format!("{SESSION_LINE}\n{SESSION_LINE}"), WEEK_LINE);
     assert_eq!(parse_usage(&twice, ASKED), None);
@@ -609,7 +643,12 @@ fn a_probe_reading_of_a_window_already_stored_is_the_same_window() {
     let five = merged.five_hour.unwrap();
     // confirmed: the stored numbers, dated and sourced by the probe
     assert_eq!(
-        (five.used_percentage, five.resets_at, five.observed_at, five.source),
+        (
+            five.used_percentage,
+            five.resets_at,
+            five.observed_at,
+            five.source
+        ),
         (41.6, SESSION_RESET + 40, ASKED, Source::Probe)
     );
     // an hour apart is another window: the rules for two readings apply, the later reset wins

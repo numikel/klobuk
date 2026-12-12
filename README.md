@@ -326,6 +326,7 @@ alone can use both up. `klobuk serve` therefore keeps a reserve of each:
 | `limits.five_hour_reserve_pct` | `10` | Percent of the 5-hour window that stays unused (0 to 50; `0` turns this brake off) |
 | `limits.weekly_reserve_pct` | `10` | The same for the weekly window |
 | `limits.max_reading_age_minutes` | `5` | A reading older than this counts as unknown (at least 1) |
+| `limits.probe_interval_minutes` | `5` | Without a current reading, ask `claude -p /usage` at most this often (`0` never asks) |
 | `limits.after_reset` | `resume` | After the reset of a window the loop paused for: `resume` goes on by itself, `wait` stays paused until you start `klobuk serve` again |
 
 When a window's use reaches 100 minus its reserve, the loop pauses. By default it goes on by itself
@@ -333,8 +334,9 @@ once that window resets. With `limits.after_reset = "wait"` it stays paused past
 stop it (Ctrl+C) and start `klobuk serve` again; a single `klobuk serve --once` does not resume it.
 During the pause it starts no worker or reviewer, sends no review findings,
 gate failure or conflict back to a worker, and sends no turn again after an API error.
-Verifications and queue gates wait too, because their failure would go back to a worker. Running
-sessions finish their turn, and an already approved branch may still merge. A session that stops on
+The merge queue goes on, because rebases, gates and merges use no account usage: an approved branch
+merges, and a gate failure or a conflict found meanwhile is held and sent to its worker when the
+pause ends. A new verification waits for the limits. Running sessions finish their turn. A session that stops on
 `You've hit your session limit` or `You've hit your weekly limit` stays `working` and gets one short
 continue message after the pause. `serve` says which kind of pause it is,
 `paused for usage limits: 5-hour window 93% used, resumes at 19:10` or
@@ -347,7 +349,25 @@ starts and once when it ends. `--until-done` keeps waiting through a pause.
 [status line command](https://code.claude.com/docs/en/statusline), which every worker and reviewer
 runs as `klobuk hook status`. klobuk keeps the latest reading in `limits.json` next to the private
 file (see [What the export keeps out of git](#what-the-export-keeps-out-of-git)), one file for all
-repositories of your user. It reads nothing from the network and no credentials.
+repositories of your user. klobuk reads no credentials and calls no endpoint itself.
+
+**When no session reports**, the reading ages out: between tasks, or while gates run for half an
+hour. Before it starts a worker or a reviewer, sends findings back or prompts a worker again,
+`klobuk serve` then asks Claude Code itself: it runs `claude -p /usage`, without a shell, in
+`--safe-mode`, and reads the two lines `Current session` and `Current week (all models)`. That makes
+no model request and costs nothing. The answer is stored in `limits.json` like a reading of a
+session, dated by the time of the probe. The probe runs at most once in
+`limits.probe_interval_minutes`, never twice at a time (one `limits-probe.lock` for all your
+repositories), and is stopped after 60 seconds.
+
+> [!NOTE]
+> Claude Code does not document `/usage` for `-p`, and its answer is prose. klobuk asks for the
+> times in UTC and takes both lines or nothing. If the command, the flags or the wording change, the
+> probe brings nothing and the limits are **unknown**, never guessed; the header and
+> `klobuk repo status` say why the probe failed. Should an answer ever cost a model request, klobuk
+> drops it and does not probe again for 24 hours. `claude` must be a program on `PATH` (the native
+> installer's `claude.exe` on Windows; an npm `claude.cmd` needs a shell and is not run). The
+> variable `KLOBUK_USAGE_PROBE` names another program to run instead, or `off`.
 
 The factory's sessions set `refreshInterval` to 60 seconds, so Claude Code also runs the command
 while a session only waits. What it passes then is what the session last received, and
@@ -359,17 +379,18 @@ younger. Several sessions report into the same file, some of them with old numbe
 starts the next window.
 
 The TUI's second header line shows the latest percentages, the time left until each window resets and
-the age of the newest response behind them, for example
-`limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago`
+the age of the newest response behind them and where it came from, a factory session or the probe,
+for example
+`limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago (session)`
 (on a narrow terminal the weekly countdown is shortened first), or `limits: unknown`. A reading older
 than `max_reading_age_minutes` is unknown, with one exception: a window that was at its level keeps
 the loop paused until it resets.
 
 - **The limits are shared** with everything else on the account, your own Claude sessions included.
-- **The brake works only while factory sessions report.** What you use elsewhere is seen with the
-  next report of a factory session, not before.
+- **The brake sees your other use only when it asks.** While factory sessions report, what you use
+  elsewhere is seen with their next report; otherwise with the next probe.
 - **Without a valid reading** (a fresh machine, every window past its reset, or an old reading
-  below the level) the loop starts at most one session at a time, whatever `max_parallel` says, until a session reports. Claude Code
+  below the level, and a probe that brought nothing) the loop starts at most one session at a time, whatever `max_parallel` says, until a session or a probe reports. Claude Code
   sends no `rate_limits` to API-key users: set both reserves to `0` there, which turns the brake and
   this rule off.
 
@@ -607,6 +628,7 @@ max_parallel = 2          # reviewers running at once; the next verified item wa
 five_hour_reserve_pct = 10 # percent of the 5-hour window left unused (0 to 50; 0: brake off)
 weekly_reserve_pct = 10    # the same for the weekly window
 max_reading_age_minutes = 5 # an older reading counts as unknown; a window at its level still holds
+probe_interval_minutes = 5  # without a current reading, ask `claude -p /usage` at most this often; 0: never
 
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)

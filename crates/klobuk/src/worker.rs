@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use klobuk_core::config::{GateWhen, SelfTest};
-use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Window, WindowKind};
+use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
 use klobuk_core::*;
 use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
 use klobuk_vcs::{run_gates, GitCli};
@@ -125,6 +125,10 @@ pub const SENT_BACK: &str = "merge.sent_back";
 /// [`SENT_BACK`]. Same payload plus the `headline` of the failure, and `kind` is `gate` or `conflict`.
 /// The rounds that `[merge] gate_max_rounds` limits are the events of this kind.
 pub const FIX_SENT_BACK: &str = "run.fix_sent_back";
+
+/// Event for a prompt of [`FIX_SENT_BACK`] that a pause for the usage limits held (its payload has
+/// `held`) and that has now been sent.
+const FIX_DELIVERED: &str = "run.fix_delivered";
 
 /// Event a successful verification appends to its run: the branch `head` the gates ran on and their
 /// `gates` results. The merge queue reads it to skip gates that already passed on that very commit
@@ -2311,6 +2315,13 @@ impl<'a> Worker<'a> {
     /// `verifying`, it has no pane, the agent is gone, or it waits on a dialog (`blocked`) and a prompt
     /// would answer that dialog instead of reaching Claude.
     pub fn send_back(&self, id: &IssueId, text: &str, why: &str) -> Result<Run, AppError> {
+        let (run, h) = self.reachable(id)?;
+        self.deliver(&h, text)?;
+        self.reopen(&run, why)
+    }
+
+    /// The latest run of `id` and its pane, when it can be sent back (see [`Worker::send_back`]).
+    fn reachable(&self, id: &IssueId) -> Result<(Run, AgentHandle), AppError> {
         let run = self.run_for(id)?;
         if !matches!(run.state, RunState::Succeeded | RunState::Verifying) {
             return Err(AppError::conflict(format!(
@@ -2326,17 +2337,25 @@ impl<'a> Worker<'a> {
                 format!("the agent of {id} is {} and cannot take a prompt", info.state),
             ));
         }
+        Ok((run, h))
+    }
+
+    fn deliver(&self, h: &AgentHandle, text: &str) -> Result<(), AppError> {
         match self.rt.prompt(
-            &h,
+            h,
             text,
             &[AgentState::Working],
             self.ctx.config.worker.prompt_timeout_ms,
         ) {
             Ok(_) | Err(RuntimeError::Timeout(_)) => {}
             // The text can sit in Claude's input box with Enter swallowed (see `launch`): press it once.
-            Err(RuntimeError::Stalled(_)) => self.rt.send_keys(&h, &["enter"]).map_err(rt_err)?,
+            Err(RuntimeError::Stalled(_)) => self.rt.send_keys(h, &["enter"]).map_err(rt_err)?,
             Err(e) => return Err(rt_err(e)),
         }
+        Ok(())
+    }
+
+    fn reopen(&self, run: &Run, why: &str) -> Result<Run, AppError> {
         Ok(self.ctx.store.update_run(
             &run.id,
             &RunPatch {
@@ -2353,6 +2372,9 @@ impl<'a> Worker<'a> {
     /// worker gets one line that points at it, the run is reopened as `working`, the issue is
     /// `in-progress` again and a STATUS (not a BLOCKER) goes to everyone. The round counts against
     /// `[merge] gate_max_rounds`.
+    ///
+    /// During a pause for the usage limits all of this happens but the prompt: the event keeps it, and
+    /// [`Worker::watch`] sends it once the limits allow.
     ///
     /// The inner `Err` is why the worker was not sent back (rounds used up, the run is not sent back
     /// at all, no pane, the agent is gone or waits on a dialog); nothing but the file has changed then.
@@ -2382,7 +2404,14 @@ impl<'a> Worker<'a> {
             failure.headline
         );
         let why = format!("sent back to the worker: {}", failure.headline);
-        let sent = match self.send_back(id, &prompt, &why) {
+        let held = self.ctx.pause().is_some();
+        let sent = self.reachable(id).and_then(|(run, h)| {
+            if !held {
+                self.deliver(&h, &prompt)?;
+            }
+            self.reopen(&run, &why)
+        });
+        let sent = match sent {
             Ok(run) => run,
             Err(e) => return Ok(Err(e.message)),
         };
@@ -2400,6 +2429,7 @@ impl<'a> Worker<'a> {
                 "file": file_rel,
                 "head": self.vcs.head(&wt).ok(),
                 "headline": failure.headline,
+                "held": held.then_some(&prompt),
             }),
         })?;
         self.ctx.store.add_comment(&NewComment {
@@ -2408,12 +2438,66 @@ impl<'a> Worker<'a> {
             kind: CommentType::Status,
             to_lane: LANE_ALL.to_string(),
             body: format!(
-                "{}; sent to the worker (round {round} of {}, {file_rel})",
-                failure.headline, self.ctx.config.merge.gate_max_rounds
+                "{}; {} (round {round} of {}, {file_rel})",
+                failure.headline,
+                if held {
+                    "held for the worker until the usage limits allow it"
+                } else {
+                    "sent to the worker"
+                },
+                self.ctx.config.merge.gate_max_rounds
             ),
             reply_to: None,
         })?;
         Ok(Ok(sent))
+    }
+
+    /// The prompt of the newest send-back of `run` while it is still held.
+    fn held_prompt(&self, run: &Run) -> Result<Option<String>, AppError> {
+        let events = events_of(self.ctx, &run.issue_id, &[FIX_SENT_BACK, FIX_DELIVERED])?;
+        Ok(events
+            .iter()
+            .rev()
+            .find(|e| e.run_id.as_ref() == Some(&run.id))
+            .filter(|e| e.kind == FIX_SENT_BACK)
+            .and_then(|e| e.payload["held"].as_str().map(str::to_string)))
+    }
+
+    /// Sends a held prompt once the usage limits allow it.
+    fn send_held(&self, run: &Run, h: &AgentHandle, prompt: &str) -> Result<Option<Transition>, AppError> {
+        if self.ctx.pause().is_some() {
+            return Ok(None);
+        }
+        // written before the send: a crash in it must not turn into a prompt on every tick
+        self.ctx.store.append_event(&NewEvent {
+            kind: FIX_DELIVERED.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({}),
+        })?;
+        let result = match self.deliver(h, prompt) {
+            Ok(()) => String::new(),
+            Err(e) => {
+                self.blocker(
+                    run,
+                    format!(
+                        "The prompt held for {id} during the pause for the usage limits could not be sent: {error}. \
+                         Send it with `klobuk run reply {id} <text>`: {prompt}",
+                        id = run.issue_id,
+                        error = e.message
+                    ),
+                )?;
+                format!("; the send failed: {}", e.message)
+            }
+        };
+        Ok(Some(Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to: run.state,
+            detail: format!("the usage limits allow it: the held prompt was sent{result}"),
+        }))
     }
 
     /// A sent-back worker that fixed the branch but never ran `klobuk issue finish`: its run is `working`,
@@ -2802,6 +2886,17 @@ impl<'a> Worker<'a> {
             let idle = info
                 .as_ref()
                 .is_some_and(|i| matches!(i.state, AgentState::Idle | AgentState::Done));
+            // only a run that was sent back (it has an exit reason) can have a prompt waiting
+            if idle
+                && run.state == RunState::Working
+                && issue.status == Status::InProgress
+                && run.exit_reason.is_some()
+            {
+                if let Some(prompt) = self.held_prompt(run)? {
+                    transitions.extend(self.send_held(run, &handle, &prompt)?);
+                    continue;
+                }
+            }
             if idle && run.state == RunState::Working && issue.status != Status::InReview {
                 let screen = self.rt.read(&handle, API_PANE_LINES).unwrap_or_default();
                 if let Some(end) = limit_ending(&screen) {
@@ -2900,16 +2995,16 @@ impl<'a> Worker<'a> {
     /// outage the agent got over. After `worker.api_retries` resends the next sight of the error stalls
     /// the run with a BLOCKER. No run attempt and no review round is used.
     fn recover_api_error(&self, run: &Run, h: &AgentHandle) -> Result<Option<Transition>, AppError> {
-        // nothing is sent while the loop is paused for the usage limits, and no resend is counted
-        if self.ctx.pause().is_some() {
-            return Ok(None);
-        }
         let Ok(screen) = self.rt.read(h, API_PANE_LINES) else {
             return Ok(None);
         };
         let Some(end) = api_error_ending(&screen) else {
             return Ok(None);
         };
+        // nothing is sent while the loop is paused for the usage limits, and no resend is counted
+        if self.ctx.pause().is_some() {
+            return Ok(None);
+        }
         let events = events_of(self.ctx, &run.issue_id, &[API_ERROR, API_RESEND])?;
         let current = events
             .iter()
@@ -3078,7 +3173,7 @@ impl<'a> Worker<'a> {
     /// not said so. Returns when the run is due to go on (Unix seconds).
     fn note_limit(&self, run: &Run, end: &LimitEnding) -> Result<i64, AppError> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let file = self.ctx.limits_file.as_deref();
+        let file = self.ctx.limits_file.as_ref().map(|f| f.path.as_path());
         let reported = file
             .and_then(read_limits)
             .and_then(|r| r.valid(end.window, now))
@@ -3092,6 +3187,8 @@ impl<'a> Worker<'a> {
                     used_percentage: 100.0,
                     resets_at,
                     observed_at: now,
+                    // the pane of a factory session said so
+                    source: Source::Session,
                 },
             );
             if let Err(e) = record_limits(path, full) {

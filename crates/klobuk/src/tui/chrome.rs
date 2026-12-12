@@ -96,13 +96,20 @@ fn header_line(app: &App) -> Line<'static> {
 fn limits_row(snap: &Snapshot, theme: &Theme, width: usize) -> Option<(String, Style)> {
     match snap.serve.as_ref().and_then(|i| i.state.pause_line()) {
         Some(pause) => {
-            let age = snap.limits.as_ref().and_then(|l| l.age.as_ref());
+            let age = snap
+                .limits
+                .as_ref()
+                .and_then(|l| Some((l.age.as_ref()?, l.source?)));
             let mut line = match age {
-                Some(age) => format!("{pause} · {age} old"),
+                Some((age, by)) => format!("{pause} · {age} old ({})", by.label()),
                 None => pause.to_string(),
             };
-            if super::snapshot::text_width(&line) > width {
-                line = line.replacen(" window ", " ", 1);
+            // the words that say least go first: the age and its source stay
+            let shorter = [(" window ", " "), ("usage limits", "limits"), (" old (", " (")];
+            for (long, short) in shorter {
+                if super::snapshot::text_width(&line) > width {
+                    line = line.replacen(long, short, 1);
+                }
             }
             Some((line, theme.warn()))
         }

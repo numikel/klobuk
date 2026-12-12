@@ -2714,3 +2714,97 @@ fn an_old_reading_below_the_level_is_unknown_and_an_old_one_at_the_level_still_p
     assert!(res["paused"].is_null(), "{res}");
     assert_eq!(dispatch()["started"], serde_json::json!([]));
 }
+
+// ---- the merge queue during a pause for the usage limits (asf-267) ----
+
+/// A repo with one queued item and a gate of the merge stage that verifies `rev`: red for a ref that
+/// is not there. The worker's verification does not run it.
+fn queued_with_merge_gate(repo: &Repo, rev: &str) -> String {
+    let cfg = repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str(&format!(
+        "\n[[gate]]\nname = \"merge-check\"\ncmd = [\"git\", \"rev-parse\", \"--verify\", \"-q\", \"{rev}\"]\nwhen = [\"merge\"]\n"
+    ));
+    std::fs::write(&cfg, s).unwrap();
+    use_fake_runtime(repo);
+    let a = repo.create_issue("first", &["--ready", "--scope", "src/**"]);
+    finish_work(repo, &a, "src/x.rs");
+    repo.ok(&["run", "verify", &a]);
+    assert_eq!(queue(repo)[0].state, MergeState::Queued);
+    a
+}
+
+#[test]
+fn a_paused_loop_still_gates_and_merges_the_queue() {
+    for background in [false, true] {
+        let repo = Repo::initialised();
+        queued_with_merge_gate(&repo, "HEAD");
+        // open work that the pause holds back: the loop of `--until-done` must not end
+        repo.create_issue("later", &["--ready", "--scope", "docs/**"]);
+        usage(&repo, Some((95.0, 3_600)), Some((10.0, 400_000)));
+        let started = ops(&repo, "start_agent").len();
+        if background {
+            let mut live =
+                LiveServe::start(&repo, &["serve", "--until-done", "--dispatch", "--interval", "1"]);
+            live.wait_until(|_| queue(&repo)[0].state == MergeState::Merged);
+            live.stop();
+        } else {
+            repo.ok(&["serve", "--once", "--dispatch"]);
+        }
+        assert_eq!(
+            queue(&repo)[0].state,
+            MergeState::Merged,
+            "background: {background}"
+        );
+        assert_eq!(ops(&repo, "start_agent").len(), started, "nothing started");
+    }
+}
+
+#[test]
+fn a_gate_failure_during_a_pause_is_sent_back_once_the_limits_allow() {
+    let repo = Repo::initialised();
+    let a = queued_with_merge_gate(&repo, "refs/heads/nope");
+    usage(&repo, Some((95.0, 3_600)), Some((10.0, 400_000)));
+    let prompts = ops(&repo, "prompt").len();
+
+    repo.ok(&["serve", "--once"]);
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(queue(&repo)[0].state, MergeState::Failed, "the queue went on");
+    assert_eq!(ops(&repo, "prompt").len(), prompts, "nothing is sent");
+    assert_eq!(repo.ok(&["issue", "show", &a])["issue"]["status"], "in-progress");
+
+    // the worker finished and sits idle
+    fake_of(&repo)
+        .script(serde_json::json!({ "info": [{"state": "idle"}] }))
+        .unwrap();
+    usage_low(&repo);
+    repo.ok(&["serve", "--once"]);
+    repo.ok(&["serve", "--once"]);
+    let sent = ops(&repo, "prompt");
+    assert_eq!(sent.len(), prompts + 1, "sent once: {sent:?}");
+    let text = sent.last().unwrap()["text"].as_str().unwrap();
+    assert!(text.contains("gate-1.md"), "{text}");
+}
+
+#[test]
+fn serve_asks_the_probe_and_shows_why_it_brought_nothing() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    // the files of the probe stand in the repository root here
+    usage_file(&repo, "{ not json");
+    let out = repo
+        .klobuk()
+        .env(common::ENV_PROBE, "klobuk-no-such-program")
+        .args(["serve", "--once", "--dispatch", "--json"])
+        .output()
+        .unwrap();
+    let res: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // unknown limits: one session at a time, as without a probe
+    assert_eq!(res["result"]["started"], serde_json::json!([a]), "{res}");
+    let status = repo.ok(&["repo", "status"]);
+    assert_eq!(
+        status["probe_failure"], "claude is not installed or not on PATH",
+        "{status}"
+    );
+}

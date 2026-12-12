@@ -4,6 +4,7 @@ mod ctx;
 mod git;
 mod output;
 mod tui;
+mod usage_probe;
 mod worker;
 
 use clap::error::ErrorKind;

@@ -9,6 +9,8 @@ use tempfile::TempDir;
 
 /// The variable that replaces the location of the private watch-list file.
 pub const ENV_PRIVATE_FILE: &str = "KLOBUK_PRIVATE_FILE";
+/// The variable that names the program of the usage probe, or `off`.
+pub const ENV_PROBE: &str = "KLOBUK_USAGE_PROBE";
 
 /// A temporary git repository (no spaces in path) with `klobuk` available.
 pub struct Repo {
@@ -128,6 +130,8 @@ pub fn klobuk_at(cwd: &Path, root: &Path) -> Command {
     c.env_remove("KLOBUK_RUN");
     c.env_remove("KLOBUK_LANE");
     c.env(ENV_PRIVATE_FILE, root.join("no-private-file.toml"));
+    // `serve` must never ask the real `claude` for the account's limits
+    c.env(ENV_PROBE, "off");
     for account in ["USERNAME", "USER", "LOGNAME"] {
         c.env_remove(account);
     }

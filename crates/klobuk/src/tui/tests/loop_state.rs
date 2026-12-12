@@ -122,7 +122,7 @@ fn a_paused_loop_gets_a_second_header_line_that_says_why() {
 #[test]
 fn the_second_header_line_shows_the_limits_with_their_age_or_says_unknown() {
     for text in [
-        "limits: 5-hour 42% · weekly 17% · read 40 s ago",
+        "limits: 5-hour 42% · weekly 17% · read 40 s ago (session)",
         "limits: unknown (last reading 12 min old)",
         "limits: unknown (no reading)",
     ] {
@@ -131,6 +131,7 @@ fn the_second_header_line_shows_the_limits_with_their_age_or_says_unknown() {
             text: text.into(),
             shorter: Vec::new(),
             age: None,
+            source: None,
         });
         let frame = render_to_text(&app_on(View::Board, s), 80, 24);
         assert_eq!(line_of(&frame, 1), format!(" {text}"), "{frame}");
@@ -149,12 +150,18 @@ fn a_paused_header_line_keeps_the_age_and_fits_80_columns() {
     };
     let mut s = with_loop(snapshot(), state, ServeMode::Dispatch);
     s.limits = Some(LimitsLine {
-        text: "limits: 5-hour 93% · read 2 min ago".into(),
+        text: "limits: 5-hour 93% · read 2 min ago (probe)".into(),
         shorter: Vec::new(),
         age: Some("2 min".into()),
+        source: Some(klobuk_core::limits::Source::Probe),
     });
     let frame = render_to_text(&app_on(View::Board, s), 80, 24);
-    assert_eq!(line_of(&frame, 1), format!(" {pause} · 2 min old"), "{frame}");
+    let pause = pause.replacen(" window ", " ", 1);
+    assert_eq!(
+        line_of(&frame, 1),
+        format!(" {pause} · 2 min old (probe)"),
+        "{frame}"
+    );
 }
 
 #[test]
@@ -165,6 +172,7 @@ fn the_countdowns_fit_the_width_and_the_weekly_one_gives_way_first() {
             used_percentage,
             resets_at: now + resets_in,
             observed_at: now - 40,
+            source: klobuk_core::limits::Source::Session,
         })
     };
     let reading = klobuk_core::limits::Reading {
@@ -176,20 +184,21 @@ fn the_countdowns_fit_the_width_and_the_weekly_one_gives_way_first() {
         Some(&reading),
         &klobuk_core::config::LimitsCfg::default(),
         now,
+        None,
     ));
     let a = app_on(View::Board, s);
     for (width, want) in [
         (
             120,
-            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago",
+            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago (session)",
+        ),
+        (
+            94,
+            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (6 d 08 h) · read 40 s ago (session)",
         ),
         (
             84,
-            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (6 d 08 h) · read 40 s ago",
-        ),
-        (
-            80,
-            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% · read 40 s ago",
+            " limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% · read 40 s ago (session)",
         ),
     ] {
         let frame = render_to_text(&a, width, 24);
@@ -208,11 +217,11 @@ fn a_pause_line_too_wide_for_the_terminal_drops_a_word_before_the_age() {
     for (pause, shown) in [
         (
             "paused for usage limits: weekly window 93% used, resumes at 03-04 00:00",
-            "paused for usage limits: weekly 93% used, resumes at 03-04 00:00",
+            "paused for limits: weekly 93% used, resumes at 03-04 00:00 · 2 min",
         ),
         (
             "paused for usage limits until you resume (weekly window 93% used)",
-            "paused for usage limits until you resume (weekly window 93% used)",
+            "paused for limits until you resume (weekly 93% used) · 2 min old",
         ),
     ] {
         let mut s = with_loop(snapshot(), state(pause), ServeMode::Dispatch);
@@ -220,9 +229,10 @@ fn a_pause_line_too_wide_for_the_terminal_drops_a_word_before_the_age() {
             text: "limits: unknown (no reading)".into(),
             shorter: Vec::new(),
             age: Some("2 min".into()),
+            source: Some(klobuk_core::limits::Source::Session),
         });
         let frame = render_to_text(&app_on(View::Board, s), 80, 24);
-        assert_eq!(line_of(&frame, 1), format!(" {shown} · 2 min old"), "{frame}");
+        assert_eq!(line_of(&frame, 1), format!(" {shown} (session)"), "{frame}");
     }
 }
 

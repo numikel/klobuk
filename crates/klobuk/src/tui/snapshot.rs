@@ -22,6 +22,7 @@ use super::overlays::InputTarget;
 use super::theme::Mark;
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
+use crate::usage_probe::last_failure;
 use crate::worker::{read_gate_live, GateLive, FIX_SENT_BACK};
 
 /// The event the merge queue appends when a review round starts (`commands/merge.rs`); its payload
@@ -889,6 +890,7 @@ pub fn load_snapshot(
             limits_path().and_then(|p| read_limits(&p)).as_ref(),
             &cfg.limits,
             time::OffsetDateTime::now_utc().unix_timestamp(),
+            limits_path().and_then(|p| last_failure(&p)),
         )),
         gate_live,
         gates: cfg
