@@ -6,6 +6,9 @@
 //! absent. This module holds the pure half: the reading, the decision and the texts. The binary reads
 //! and writes the file.
 //!
+//! While no session reports, the binary may ask `claude -p /usage` instead; [`parse_usage`] reads that
+//! text, which is prose Claude Code does not document for `-p`.
+//!
 //! `rate_limits` does not say when the server sent it, and a status line run caused by a timer hands in
 //! what the session last received. What tells the two apart is `cost.total_api_duration_ms` ("Total
 //! time spent waiting for API responses in milliseconds"): it changes only with a response.
@@ -14,7 +17,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use time::{Duration, OffsetDateTime, Time, Weekday};
+use time::{Date, Duration, Month, OffsetDateTime, Time, Weekday};
 
 use crate::config::LimitsCfg;
 
@@ -25,14 +28,43 @@ const SESSION_KEPT_S: i64 = 7 * 86_400;
 /// else, and each write is a chance to lose another session's one.
 const SEEN_STEP_S: i64 = 3_600;
 
+/// Reset times closer than this name the same window: `/usage` prints them to the minute, and no two
+/// windows of one kind reset that close to each other.
+const SAME_RESET_S: u64 = 300;
+
+/// How far a reset of `/usage` may lie outside the window it belongs to.
+const RESET_SLACK: Duration = Duration::HOUR;
+
+/// Where a window's numbers came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The status line of a running factory session.
+    #[default]
+    Session,
+    /// The headless `/usage` probe.
+    Probe,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Session => "session",
+            Source::Probe => "probe",
+        }
+    }
+}
+
 /// One window as it was last seen.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub used_percentage: f64,
     /// Unix epoch seconds.
     pub resets_at: i64,
-    /// Unix epoch seconds of the API response the numbers came with.
+    /// Unix epoch seconds of the API response the numbers came with, or of the probe.
     pub observed_at: i64,
+    #[serde(default)]
+    pub source: Source,
 }
 
 /// The latest known state of both windows.
@@ -69,6 +101,7 @@ impl Reading {
                 used_percentage: w.get("used_percentage")?.as_f64()?,
                 resets_at: w.get("resets_at")?.as_f64()? as i64,
                 observed_at,
+                source: Source::Session,
             })
         };
         let reading = Reading {
@@ -84,6 +117,29 @@ impl Reading {
         Reading {
             five_hour: newest(self.five_hour, newer.five_hour),
             seven_day: newest(self.seven_day, newer.seven_day),
+        }
+    }
+
+    /// `self`, a probe's reading, in the terms of `stored`, so that the rules of [`Reading::updated`]
+    /// see the same window where there is one. `/usage` rounds: a reset within a few minutes of the
+    /// stored one is the stored one, and a use less than a point below it confirms it.
+    pub fn aligned_to(self, stored: &Reading) -> Reading {
+        let align = |new: Option<Window>, old: Option<Window>| {
+            let (Some(mut new), Some(old)) = (new, old) else {
+                return new;
+            };
+            if new.resets_at.abs_diff(old.resets_at) <= SAME_RESET_S {
+                new.resets_at = old.resets_at;
+                let below = old.used_percentage - new.used_percentage;
+                if below > 0.0 && below < 1.0 {
+                    new.used_percentage = old.used_percentage;
+                }
+            }
+            Some(new)
+        };
+        Reading {
+            five_hour: align(self.five_hour, stored.five_hour),
+            seven_day: align(self.seven_day, stored.seven_day),
         }
     }
 
@@ -143,11 +199,15 @@ fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
         new
     } else if new.used_percentage < old.used_percentage {
         old
-    } else {
+    } else if new.observed_at > old.observed_at {
+        // the same numbers again, seen later
         Window {
-            observed_at: old.observed_at.max(new.observed_at),
+            observed_at: new.observed_at,
+            source: new.source,
             ..old
         }
+    } else {
+        old
     })
 }
 
@@ -299,6 +359,94 @@ pub fn judge(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Brake {
         None if known => Brake::Open,
         None => Brake::NoReading,
     }
+}
+
+/// Whether a window the brake watches has no counted reading at `now`: the moment to probe.
+pub fn blind(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> bool {
+    [WindowKind::FiveHour, WindowKind::Weekly]
+        .into_iter()
+        .any(|kind| {
+            reserve(cfg, kind) > 0 && reading.and_then(|r| r.counted(kind, cfg, now)).is_none()
+        })
+}
+
+/// Whether the probe may run again after its last attempt at `last`; never with an interval of 0.
+pub fn probe_due(last: Option<i64>, interval_minutes: u32, now: i64) -> bool {
+    interval_minutes > 0
+        && last.is_none_or(|at| at > now || now - at >= i64::from(interval_minutes) * 60)
+}
+
+/// The reading in the text of `claude -p /usage` asked at `asked_at` with its time zone set to UTC:
+///
+/// ```text
+/// Current session: 41% used · 23m of 5h · resets Jan 7, 6:20pm (UTC)
+/// Current week (all models): 63% used · day 2 of 7 · resets Jan 12, 12am (UTC)
+/// ```
+///
+/// Both lines or nothing: a line that is missing, doubled or worded otherwise gives `None`, never a
+/// guess. The part about the time passed is optional.
+pub fn parse_usage(text: &str, asked_at: i64) -> Option<Reading> {
+    let now = OffsetDateTime::from_unix_timestamp(asked_at).ok()?;
+    let window = |prefix: &str, length: Duration| {
+        let mut lines = text.lines().filter_map(|l| l.trim().strip_prefix(prefix));
+        let (line, None) = (lines.next()?, lines.next()) else {
+            return None;
+        };
+        usage_window(line, now, length)
+    };
+    Some(Reading {
+        five_hour: Some(window("Current session: ", Duration::hours(5))?),
+        seven_day: Some(window("Current week (all models): ", Duration::days(7))?),
+    })
+}
+
+fn usage_window(line: &str, now: OffsetDateTime, length: Duration) -> Option<Window> {
+    let parts: Vec<&str> = line.split(" · ").collect();
+    let (used, rest) = parts.split_first()?;
+    let (reset, passed) = rest.split_last()?;
+    if !passed.iter().all(|p| p.contains(" of ")) {
+        return None;
+    }
+    let used: f64 = used.strip_suffix("% used")?.parse().ok()?;
+    let reset = reset.strip_prefix("resets ")?.strip_suffix(" (UTC)")?;
+    (used.is_finite() && used >= 0.0).then_some(Window {
+        used_percentage: used,
+        resets_at: usage_reset(reset, now, length)?,
+        observed_at: now.unix_timestamp(),
+        source: Source::Probe,
+    })
+}
+
+/// `Jan 7, 6:20pm` in UTC, in the year that puts it within one window of `length` from `now`.
+fn usage_reset(text: &str, now: OffsetDateTime, length: Duration) -> Option<i64> {
+    let (date, time) = text.split_once(", ")?;
+    let (month, day) = date.split_once(' ')?;
+    let month = month_of(month)?;
+    let day: u8 = day.parse().ok()?;
+    let time = clock(time)?;
+    (now.year() - 1..=now.year() + 1)
+        .filter_map(|year| Date::from_calendar_date(year, month, day).ok())
+        .map(|date| date.with_time(time).assume_utc())
+        .find(|t| *t >= now - RESET_SLACK && *t <= now + length + RESET_SLACK)
+        .map(OffsetDateTime::unix_timestamp)
+}
+
+fn month_of(text: &str) -> Option<Month> {
+    Some(match text {
+        "Jan" => Month::January,
+        "Feb" => Month::February,
+        "Mar" => Month::March,
+        "Apr" => Month::April,
+        "May" => Month::May,
+        "Jun" => Month::June,
+        "Jul" => Month::July,
+        "Aug" => Month::August,
+        "Sep" => Month::September,
+        "Oct" => Month::October,
+        "Nov" => Month::November,
+        "Dec" => Month::December,
+        _ => return None,
+    })
 }
 
 /// The window a usage-limit line of Claude Code is about; `None` for any other line. The texts are the

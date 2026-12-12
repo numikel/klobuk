@@ -412,6 +412,9 @@ pub struct LimitsCfg {
     /// A window read longer ago than this (>= 1) counts as unknown, unless it was at its level: that
     /// stays true until the window resets.
     pub max_reading_age_minutes: u32,
+    /// Without a counted reading `klobuk serve` asks `claude -p /usage`, at most once in this many
+    /// minutes; `0` never asks.
+    pub probe_interval_minutes: u32,
     /// What the loop does once the window it paused for has reset.
     pub after_reset: AfterReset,
 }
@@ -436,6 +439,7 @@ impl Default for LimitsCfg {
             five_hour_reserve_pct: 10,
             weekly_reserve_pct: 10,
             max_reading_age_minutes: 5,
+            probe_interval_minutes: 5,
             after_reset: AfterReset::Resume,
         }
     }
@@ -547,10 +551,11 @@ every_minutes = 30 # then again this often while it still waits; 0 reminds only 
 interval_s = 10           # seconds between ticks; >= 1
 # max_ticks = 600         # with --until-done: stop after this many ticks (the pulse and the TUI then say `max_ticks`); absent: no limit
 
-[limits]                  # the account's subscription limits, as factory sessions report them; shared with everything else on the account
+[limits]                  # the account's subscription limits, as factory sessions or the `/usage` probe report them; shared with everything else on the account
 five_hour_reserve_pct = 10 # percent of the 5-hour window that stays unused (0 to 50): at 100 minus this, `klobuk serve` starts and sends nothing until the window resets; 0 turns this brake off
 weekly_reserve_pct = 10   # the same for the weekly window
 max_reading_age_minutes = 5 # a reading older than this counts as unknown (one session at a time); a window at its level still holds the loop until it resets
+probe_interval_minutes = 5 # without a current reading, `klobuk serve` asks `claude -p /usage` at most this often (no model request); 0: never ask
 after_reset = "resume"      # resume | wait: after the reset of a window the loop paused for, go on by itself, or stay paused until you start `klobuk serve` again
 "#;
 

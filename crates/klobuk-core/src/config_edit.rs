@@ -44,6 +44,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "minutes after which a usage reading counts as unknown (>= 1); a window at its level still holds the loop until it resets",
     ),
     (
+        "limits.probe_interval_minutes",
+        "minutes between two `claude -p /usage` probes while no session reports the usage limits; 0 never probes",
+    ),
+    (
         "limits.after_reset",
         "what a loop paused for usage limits does after the reset: resume (go on by itself) or wait (stay paused until you start `klobuk serve` again)",
     ),
@@ -168,6 +172,7 @@ const APPLIES: &[(&str, Applies)] = &[
     ("limits.five_hour_reserve_pct", Applies::NextTick),
     ("limits.weekly_reserve_pct", Applies::NextTick),
     ("limits.max_reading_age_minutes", Applies::NextTick),
+    ("limits.probe_interval_minutes", Applies::NextTick),
     ("limits.after_reset", Applies::NextTick),
     ("scheduler.max_parallel", Applies::NextTick),
     ("review.required", Applies::NextTick),
@@ -367,6 +372,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Budgets,
         kind: FieldKind::Number,
         help: "older usage readings count as unknown",
+    },
+    ConfigField {
+        key: "limits.probe_interval_minutes",
+        label: "Usage probe (min)",
+        group: ConfigGroup::Budgets,
+        kind: FieldKind::Number,
+        help: "ask /usage at most this often (0: never)",
     },
     ConfigField {
         key: "limits.after_reset",

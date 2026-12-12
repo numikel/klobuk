@@ -15,6 +15,7 @@ fn window(used: f64, resets_at: i64) -> Window {
         used_percentage: used,
         resets_at,
         observed_at: NOW - 5,
+        source: Source::Session,
     }
 }
 
@@ -172,7 +173,8 @@ fn the_status_line_input_gives_both_windows_with_the_observation_time() {
         Some(Window {
             used_percentage: 23.5,
             resets_at: LATER,
-            observed_at: NOW
+            observed_at: NOW,
+            source: Source::Session,
         })
     );
     assert_eq!(r.seven_day.unwrap().used_percentage, 41.0);
@@ -321,6 +323,7 @@ fn a_reading_just_under_the_maximum_age_counts_and_just_over_it_does_not() {
             used_percentage: used,
             resets_at: LATER,
             observed_at: NOW - age,
+            source: Source::Session,
         }),
         seven_day: None,
     };
@@ -488,4 +491,159 @@ fn after_a_reset_the_loop_resumes_by_default_or_waits_and_the_pause_says_which()
         pause_text(&p, now),
         "paused for usage limits until you resume (5-hour window 93% used)"
     );
+}
+
+// ---- the headless `/usage` text (asf-267); every value is invented ----
+
+const ASKED: i64 = datetime!(2030-01-07 14:00 UTC).unix_timestamp();
+const SESSION_RESET: i64 = datetime!(2030-01-07 18:20 UTC).unix_timestamp();
+const WEEK_RESET: i64 = datetime!(2030-01-12 00:00 UTC).unix_timestamp();
+
+const SESSION_LINE: &str = "Current session: 41% used · 23m of 5h · resets Jan 7, 6:20pm (UTC)";
+const WEEK_LINE: &str = "Current week (all models): 63% used · day 2 of 7 · resets Jan 12, 12am (UTC)";
+
+fn screen(session: &str, week: &str) -> String {
+    format!(
+        "You are currently using your subscription to power your Claude Code usage\n\n\
+         {session}\n{week}\n\nWhat's contributing to your usage?\n\nLast 24h · 12 requests · 1 sessions\n  \
+         50%  Compact before you step away · run /compact\n"
+    )
+}
+
+fn probed(used: f64, resets_at: i64) -> Window {
+    Window {
+        used_percentage: used,
+        resets_at,
+        observed_at: ASKED,
+        source: Source::Probe,
+    }
+}
+
+#[test]
+fn the_usage_text_gives_both_windows_with_their_reset_instants() {
+    let expected = Reading {
+        five_hour: Some(probed(41.0, SESSION_RESET)),
+        seven_day: Some(probed(63.0, WEEK_RESET)),
+    };
+    assert_eq!(parse_usage(&screen(SESSION_LINE, WEEK_LINE), ASKED), Some(expected.clone()));
+    // the shape of an older version, without the part of the window that has passed, and CRLF endings
+    let short = screen(
+        "Current session: 41% used · resets Jan 7, 6:20pm (UTC)",
+        "Current week (all models): 63% used · resets Jan 12, 12am (UTC)",
+    )
+    .replace('\n', "\r\n");
+    assert_eq!(parse_usage(&short, ASKED), Some(expected));
+}
+
+#[test]
+fn a_reset_in_the_next_year_and_a_fraction_of_a_percent_are_read() {
+    let now = datetime!(2030-12-30 22:00 UTC).unix_timestamp();
+    let text = screen(
+        "Current session: 0% used · resets Dec 31, 2:05am (UTC)",
+        "Current week (all models): 7.5% used · resets Jan 2, 3pm (UTC)",
+    );
+    let r = parse_usage(&text, now).unwrap();
+    let five = r.five_hour.unwrap();
+    let week = r.seven_day.unwrap();
+    assert_eq!(
+        (five.used_percentage, five.resets_at),
+        (0.0, datetime!(2030-12-31 02:05 UTC).unix_timestamp())
+    );
+    assert_eq!(
+        (week.used_percentage, week.resets_at),
+        (7.5, datetime!(2031-01-02 15:00 UTC).unix_timestamp())
+    );
+}
+
+#[test]
+fn anything_unexpected_in_the_usage_text_gives_no_reading() {
+    let cases: &[(&str, &str)] = &[
+        // a line missing
+        (SESSION_LINE, ""),
+        ("", WEEK_LINE),
+        // changed wording
+        ("Current session: 41% consumed · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        ("Current session: 41% used", WEEK_LINE),
+        ("Current session: 41% used · renews Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        ("Current session: 41% used · extra · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        ("Current session: many% used · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        ("Current session: -1% used · resets Jan 7, 6:20pm (UTC)", WEEK_LINE),
+        // other date formats
+        ("Current session: 41% used · resets 6:20pm (UTC)", WEEK_LINE),
+        ("Current session: 41% used · resets 07/01 18:20 (UTC)", WEEK_LINE),
+        ("Current session: 41% used · resets Monday 6pm (UTC)", WEEK_LINE),
+        ("Current session: 41% used · resets Jan 7, 18:20 (UTC)", WEEK_LINE),
+        ("Current session: 41% used · resets Feb 30, 6pm (UTC)", WEEK_LINE),
+        // a time zone the probe did not ask for: its offset is not known here
+        ("Current session: 41% used · resets Jan 7, 6:20pm (Europe/Warsaw)", WEEK_LINE),
+        ("Current session: 41% used · resets Jan 7, 6:20pm", WEEK_LINE),
+        // a reset that no window of this length can have
+        ("Current session: 41% used · resets Jan 9, 6:20pm (UTC)", WEEK_LINE),
+        ("Current session: 41% used · resets Jan 6, 6:20pm (UTC)", WEEK_LINE),
+        (SESSION_LINE, "Current week (all models): 63% used · resets Feb 2, 12am (UTC)"),
+    ];
+    for (session, week) in cases {
+        assert_eq!(parse_usage(&screen(session, week), ASKED), None, "{session} / {week}");
+    }
+    let twice = screen(&format!("{SESSION_LINE}\n{SESSION_LINE}"), WEEK_LINE);
+    assert_eq!(parse_usage(&twice, ASKED), None);
+    assert_eq!(parse_usage("", ASKED), None);
+}
+
+#[test]
+fn a_probe_reading_of_a_window_already_stored_is_the_same_window() {
+    // the status line gives the reset to the second and the use with decimals
+    let earlier = |used, resets_at| Window {
+        observed_at: ASKED - 600,
+        ..window(used, resets_at)
+    };
+    let stored = Reading {
+        five_hour: Some(earlier(41.6, SESSION_RESET + 40)),
+        seven_day: Some(earlier(60.0, WEEK_RESET)),
+    };
+    let probe = Reading {
+        five_hour: Some(probed(41.0, SESSION_RESET)),
+        seven_day: Some(probed(63.0, WEEK_RESET - 3_600)),
+    };
+    let merged = stored.clone().updated(probe.aligned_to(&stored));
+    let five = merged.five_hour.unwrap();
+    // confirmed: the stored numbers, dated and sourced by the probe
+    assert_eq!(
+        (five.used_percentage, five.resets_at, five.observed_at, five.source),
+        (41.6, SESSION_RESET + 40, ASKED, Source::Probe)
+    );
+    // an hour apart is another window: the rules for two readings apply, the later reset wins
+    assert_eq!(merged.seven_day, stored.seven_day);
+}
+
+#[test]
+fn the_brake_is_blind_while_a_window_it_watches_has_no_counted_reading() {
+    let cfg = LimitsCfg::default();
+    assert!(blind(None, &cfg, NOW));
+    assert!(blind(Some(&reading(Some(10.0), None)), &cfg, NOW));
+    assert!(!blind(Some(&reading(Some(10.0), Some(10.0))), &cfg, NOW));
+    let old = NOW + 3_000;
+    assert!(blind(Some(&reading(Some(10.0), Some(10.0))), &cfg, old));
+    let weekly_only = LimitsCfg {
+        five_hour_reserve_pct: 0,
+        ..LimitsCfg::default()
+    };
+    assert!(!blind(Some(&reading(None, Some(10.0))), &weekly_only, NOW));
+    let off = LimitsCfg {
+        weekly_reserve_pct: 0,
+        ..weekly_only
+    };
+    assert!(!blind(None, &off, NOW));
+}
+
+#[test]
+fn a_probe_is_due_once_per_interval() {
+    assert!(probe_due(None, 5, NOW));
+    assert!(!probe_due(Some(NOW - 299), 5, NOW));
+    assert!(probe_due(Some(NOW - 300), 5, NOW));
+    // a clock that went back must not silence the probe
+    assert!(probe_due(Some(NOW + 3_600), 5, NOW));
+    // 0 turns the probe off
+    assert!(!probe_due(None, 0, NOW));
+    assert_eq!(LimitsCfg::default().probe_interval_minutes, 5);
 }
