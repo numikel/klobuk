@@ -130,6 +130,27 @@ fn paths_in(s: &str) -> Vec<String> {
     after.split(',').filter_map(clean_path).collect()
 }
 
+/// The colon of `tests/a.rs:12` starts a line range; any other colon ends a label.
+fn after_label(s: &str) -> Option<(&str, &str)> {
+    s.split_once(':')
+        .filter(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `Create: a.rs` or `**Test**: a.rs` in a Files block; `tests/**` is a path, not a label.
+fn is_labelled_item(item: &str) -> bool {
+    after_label(item).is_some_and(|(label, _)| {
+        let label = label.trim_start_matches('*').to_ascii_lowercase();
+        ["create", "modify", "test", "delete", "edit", "add"]
+            .iter()
+            .any(|k| label.starts_with(k))
+    })
+}
+
+/// `**Files:**`, or a bare `**Files**` heading; `files/list.txt` is a path.
+fn is_files_line(bare: &str) -> bool {
+    bare.starts_with("files") && (after_label(bare).is_some() || !bare.contains([':', '/', '.']))
+}
+
 fn numbers_in(s: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -285,7 +306,7 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
             explicit[idx] = Some(numbers_in(trimmed));
             continue;
         }
-        if bare.starts_with("files") {
+        if is_files_line(&bare) {
             let inline = paths_in(trimmed);
             if inline.is_empty() {
                 files_mode = true;
@@ -296,11 +317,7 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
         }
         if files_mode && trimmed.starts_with("- ") {
             let item = trimmed.trim_start_matches("- ");
-            let lower_item = item.to_ascii_lowercase();
-            let paths = if ["create", "modify", "test", "delete", "edit", "add"]
-                .iter()
-                .any(|k| lower_item.starts_with(k))
-            {
+            let paths = if is_labelled_item(item) {
                 paths_in(item)
             } else {
                 clean_path(item).into_iter().collect()
@@ -734,6 +751,43 @@ Some prose about the task.
             ["src/a.rs"]
         );
         assert_eq!(scope_of_line("Files: **, *, src/a.rs"), ["src/a.rs"]);
+    }
+
+    #[test]
+    fn a_path_that_starts_like_a_label_is_still_a_path() {
+        let paths = [
+            "tests/**",
+            "addons/x.rs",
+            "editor.rs",
+            "modify.rs",
+            "files/list.txt",
+            "files.toml",
+            "**/files/**",
+        ];
+        assert_eq!(scope_of(&paths), paths);
+        assert_eq!(
+            scope_of(&["tests/a.rs:12-30", "files/b.rs:7", "**files/c.rs**"]),
+            ["tests/a.rs", "files/b.rs", "files/c.rs"]
+        );
+    }
+
+    #[test]
+    fn a_labelled_item_gives_only_its_paths() {
+        assert_eq!(
+            scope_of(&[
+                "**Create:** `src/a.rs`",
+                "**Test**: tests/a.rs",
+                "Modify (small): src/b.rs",
+                "Tests:tests/b.rs",
+            ]),
+            ["src/a.rs", "tests/a.rs", "src/b.rs", "tests/b.rs"]
+        );
+        // a Files heading may come without a colon
+        for heading in ["**Files**", "Files to touch"] {
+            let md = format!("## Task 1: A\n{heading}\n- src/a.rs\n");
+            let p = parse_md_tasks(&md).unwrap();
+            assert_eq!(p.tasks[0].file_scope, ["src/a.rs"], "{heading}");
+        }
     }
 
     /// Tasks at `###`, with a deeper heading inside one and higher ones after them.
