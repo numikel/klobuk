@@ -36,6 +36,17 @@ pub struct ParsedPlan {
     pub title: String,
     pub goal: Option<String>,
     pub tasks: Vec<DraftTask>,
+    /// Checkbox lines the parser attached to no task, in document order.
+    #[serde(default)]
+    pub ignored: Vec<IgnoredCheckboxes>,
+}
+
+/// Checkbox lines under a heading that follows the end of a task and belongs to none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoredCheckboxes {
+    /// The nearest heading above them, as written (`## Rollout`).
+    pub heading: String,
+    pub count: usize,
 }
 
 fn strip_bold(s: &str) -> &str {
@@ -72,9 +83,21 @@ fn task_heading(line: &str) -> Option<(u32, String, bool)> {
     Some((number, title, parallel))
 }
 
+/// `**path**` → `path`. A leading `**/` is a glob segment, not a bold marker (`**/target/**`).
+fn strip_bold_pair(p: &str) -> &str {
+    match p.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+        Some(inner) if !inner.starts_with('/') => inner,
+        _ => p,
+    }
+}
+
 fn clean_path(raw: &str) -> Option<String> {
-    let p = raw.trim().trim_matches(|c| c == '`' || c == '*').trim();
-    if p.is_empty() {
+    fn unquoted(s: &str) -> &str {
+        s.trim().trim_matches('`').trim()
+    }
+    let p = unquoted(strip_bold_pair(unquoted(raw)));
+    // empty, or nothing but stars
+    if p.chars().all(|c| c == '*') {
         return None;
     }
     // drop a trailing `:12-34` line range (but not a Windows drive like `C:/`)
@@ -93,10 +116,17 @@ fn clean_path(raw: &str) -> Option<String> {
 
 /// Paths from a files line: `- Create: a.rs`, `- Files: a, b`, `Files: a`.
 fn paths_in(s: &str) -> Vec<String> {
-    let after = match s.find(':') {
-        Some(i) => s[i + 1..].trim_start().trim_start_matches("**").trim(),
-        None => return Vec::new(),
+    let Some((label, after)) = s.split_once(':') else {
+        return Vec::new();
     };
+    let mut after = after.trim();
+    // a bold label (`**Files:** a`) closes right after the colon, or after the last path
+    if label.matches("**").count() % 2 == 1 {
+        after = after
+            .strip_prefix("**")
+            .or_else(|| after.strip_suffix("**"))
+            .unwrap_or(after);
+    }
     after.split(',').filter_map(clean_path).collect()
 }
 
@@ -114,6 +144,11 @@ fn numbers_in(s: &str) -> Vec<u32> {
         }
     }
     out
+}
+
+fn is_checkbox(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("- [ ]") || lower.starts_with("- [x]")
 }
 
 fn acceptance_text(line: &str) -> String {
@@ -134,12 +169,40 @@ fn acceptance_text(line: &str) -> String {
     t.to_string()
 }
 
+/// `## Title` → 2: at most 3 spaces of indent, 1 to 6 `#`, then a space or the end of the line.
+fn heading_level(line: &str) -> Option<usize> {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let rest = t.trim_start_matches('#');
+    let level = t.len() - rest.len();
+    let ends = rest.is_empty() || rest.starts_with([' ', '\t']);
+    ((1..=6).contains(&level) && ends).then_some(level)
+}
+
+/// A line that can open or close a fenced code block: the character, the run length, the rest.
+fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let t = line.trim_start();
+    let c = t.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = t.trim_start_matches(c);
+    let len = t.len() - rest.len();
+    // ```` ```a``` ```` on one line is inline code, not a fence
+    (len >= 3 && !(c == '`' && rest.contains('`'))).then_some((c, len, rest))
+}
+
 pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
     let mut title: Option<String> = None;
     let mut goal: Option<String> = None;
     let mut tasks: Vec<DraftTask> = Vec::new();
     let mut explicit: Vec<Option<Vec<u32>>> = Vec::new();
     let mut files_mode = false;
+    // heading level of the current task; 0 before the first one
+    let mut task_level = 0;
+    // a section heading ended the current task and no task heading followed yet
+    let mut outside = false;
+    let mut ignored: Vec<IgnoredCheckboxes> = Vec::new();
+    let mut open_fence: Option<(char, usize)> = None;
 
     for raw in md.lines() {
         let line = raw.trim_end();
@@ -156,6 +219,31 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
             });
             explicit.push(None);
             files_mode = false;
+            let t = line.trim_start();
+            task_level = t.len() - t.trim_start_matches('#').len();
+            outside = false;
+            open_fence = None;
+            continue;
+        }
+        match (open_fence, fence(line)) {
+            (None, Some((c, len, _))) => open_fence = Some((c, len)),
+            (Some((c, len)), Some((d, n, rest))) if c == d && n >= len && rest.trim().is_empty() => {
+                open_fence = None
+            }
+            _ => {}
+        }
+        // code comments (`# ...`) inside a fence are not headings
+        if open_fence.is_none() && heading_level(line).is_some_and(|level| outside || level <= task_level) {
+            outside = true;
+            ignored.push(IgnoredCheckboxes {
+                heading: line.trim().to_string(),
+                count: 0,
+            });
+        }
+        if outside {
+            if let Some(section) = ignored.last_mut() {
+                section.count += usize::from(is_checkbox(line.trim()));
+            }
             continue;
         }
         let Some(task) = tasks.last_mut() else {
@@ -181,13 +269,12 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
             continue;
         };
         let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
         if trimmed.is_empty() {
             files_mode = false;
             task.body.push('\n');
             continue;
         }
-        if lower.starts_with("- [ ]") || lower.starts_with("- [x]") {
+        if is_checkbox(trimmed) {
             files_mode = false;
             task.acceptance.push(acceptance_text(trimmed));
             continue;
@@ -256,7 +343,13 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
         }
     }
     let title = title.unwrap_or_else(|| tasks[0].title.clone());
-    Ok(ParsedPlan { title, goal, tasks })
+    ignored.retain(|section| section.count > 0);
+    Ok(ParsedPlan {
+        title,
+        goal,
+        tasks,
+        ignored,
+    })
 }
 
 /// Which markdown dialect to parse.
@@ -460,6 +553,7 @@ pub fn parse_spec_kit(md: &str) -> Result<ParsedPlan, PlanParseError> {
         title: title.unwrap_or_else(|| tasks[0].title.clone()),
         goal: None,
         tasks,
+        ignored: Vec::new(),
     })
 }
 
@@ -574,6 +668,180 @@ Some prose about the task.
         let p = parse_md_tasks("## Task 1: Only\n- [ ] x\n").unwrap();
         assert_eq!(p.title, "Only");
         assert!(p.goal.is_none());
+    }
+
+    /// The scope of a one-task plan whose Files block has these list items.
+    fn scope_of(items: &[&str]) -> Vec<String> {
+        let list: String = items.iter().map(|i| format!("- {i}\n")).collect();
+        let md = format!("## Task 1: A\n**Files:**\n{list}");
+        parse_md_tasks(&md).unwrap().tasks.remove(0).file_scope
+    }
+
+    /// The scope of a one-task plan with this single line under the heading.
+    fn scope_of_line(line: &str) -> Vec<String> {
+        let md = format!("## Task 1: A\n{line}\n");
+        parse_md_tasks(&md).unwrap().tasks.remove(0).file_scope
+    }
+
+    #[test]
+    fn bold_around_a_whole_path_is_removed() {
+        assert_eq!(
+            scope_of(&[
+                "**src/a.rs**",
+                "**`src/b.rs`**",
+                "`**src/c.rs**`",
+                "Create: **src/d.rs**",
+                "**src/e.rs:3-9**",
+            ]),
+            ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"]
+        );
+        for line in [
+            "**Files:** src/a.rs",
+            "**Files**: src/a.rs",
+            "**Files: src/a.rs**",
+            "- **Files:** `src/a.rs`",
+        ] {
+            assert_eq!(scope_of_line(line), ["src/a.rs"], "{line}");
+        }
+    }
+
+    #[test]
+    fn glob_stars_stay_in_paths() {
+        let globs = ["assets/**", "**/*.rs", "assets/*.css", "**/target/**", "docs/*"];
+        assert_eq!(scope_of(&globs), globs);
+        assert_eq!(
+            scope_of(&[
+                "`src/**/mod.rs`",
+                "`**/*.md`",
+                "Modify: **/*.toml",
+                "**assets/****",
+            ]),
+            ["src/**/mod.rs", "**/*.md", "**/*.toml", "assets/**"]
+        );
+        for line in [
+            "Files: **/*.rs, assets/**",
+            "**Files:** **/*.rs, assets/**",
+            "**Files**: **/*.rs, assets/**",
+        ] {
+            assert_eq!(scope_of_line(line), ["**/*.rs", "assets/**"], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_path_of_only_stars_is_not_a_path() {
+        assert_eq!(
+            scope_of(&["*", "**", "****", "`**`", "Create: **", "src/a.rs"]),
+            ["src/a.rs"]
+        );
+        assert_eq!(scope_of_line("Files: **, *, src/a.rs"), ["src/a.rs"]);
+    }
+
+    /// Tasks at `###`, with a deeper heading inside one and higher ones after them.
+    const SECTIONS: &str = "# P
+
+## Tasks
+
+### Task 1: Parser
+- [ ] parse the header
+
+#### Edge cases
+Empty input stays empty.
+- [ ] handle empty input
+
+## Rollout
+
+Ship it on a quiet day.
+- [ ] tell the team
+- [x] watch the graphs
+
+### Task 2: Printer
+- [ ] print the header
+
+# Appendix
+- [ ] archive the notes
+";
+
+    #[test]
+    fn a_heading_of_the_same_or_a_higher_level_ends_the_task() {
+        let p = parse_md_tasks(SECTIONS).unwrap();
+        assert_eq!(p.tasks.len(), 2);
+        let (t1, t2) = (&p.tasks[0], &p.tasks[1]);
+        assert_eq!(t1.acceptance, ["parse the header", "handle empty input"]);
+        assert!(t1.body.contains("#### Edge cases"), "{}", t1.body);
+        assert!(t1.body.contains("Empty input stays empty."), "{}", t1.body);
+        assert!(!t1.body.contains("quiet day"), "{}", t1.body);
+        assert_eq!(t2.acceptance, ["print the header"]);
+        assert_eq!(t2.body, "");
+        assert_eq!(t2.depends_on, [1], "the implicit chain crosses a section");
+    }
+
+    #[test]
+    fn a_section_heading_ends_a_task_at_level_two() {
+        let md = "## Task 1: A\n- [ ] a\n### Detail\n- [ ] a2\n## Notes\n- [ ] n\n## Task 2: B\n- [ ] b\n";
+        let p = parse_md_tasks(md).unwrap();
+        assert_eq!(p.tasks[0].acceptance, ["a", "a2"]);
+        assert_eq!(p.tasks[1].acceptance, ["b"]);
+    }
+
+    #[test]
+    fn a_hash_line_that_is_not_a_heading_stays_in_the_task() {
+        let md = "### Task 1: A
+```bash
+# build first
+## still code
+```
+~~~~text
+# inside tildes
+~~~
+# still inside: the closing fence is shorter than the opening one
+~~~~
+#hashtag
+    # indented code
+- [ ] after the code
+";
+        let p = parse_md_tasks(md).unwrap();
+        let t = &p.tasks[0];
+        assert_eq!(t.acceptance, ["after the code"]);
+        assert!(t.body.contains("# build first"), "{}", t.body);
+        assert!(t.body.contains("#hashtag"), "{}", t.body);
+        assert!(t.body.contains("# indented code"), "{}", t.body);
+    }
+
+    #[test]
+    fn an_unclosed_fence_does_not_reach_into_the_next_task() {
+        let md = "### Task 1: A\n```\n\n### Task 2: B\n- [ ] b\n## Notes\n- [ ] n\n";
+        let p = parse_md_tasks(md).unwrap();
+        assert_eq!(p.tasks[1].acceptance, ["b"]);
+    }
+
+    fn ignored(heading: &str, count: usize) -> IgnoredCheckboxes {
+        IgnoredCheckboxes {
+            heading: heading.into(),
+            count,
+        }
+    }
+
+    #[test]
+    fn checkboxes_outside_any_task_are_counted_by_heading() {
+        let p = parse_md_tasks(SECTIONS).unwrap();
+        assert_eq!(p.ignored, [ignored("## Rollout", 2), ignored("# Appendix", 1)]);
+    }
+
+    #[test]
+    fn the_nearest_heading_is_named_and_one_without_checkboxes_is_not() {
+        let md = "### Task 1: A
+## Quiet
+no boxes here
+## Rollout
+### Staging
+- [X] one
+```sh
+# not a heading
+```
+- [ ] two
+";
+        let p = parse_md_tasks(md).unwrap();
+        assert_eq!(p.ignored, [ignored("### Staging", 2)]);
     }
 
     const SPEC_KIT: &str = r#"# Tasks: Hello CLI

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use klobuk_core::config::PlannerCfg;
+use klobuk_core::plan::IgnoredCheckboxes;
 use klobuk_core::*;
 use klobuk_runtime::llm::{planner_from_config, Structured, StructuredRequest};
 use serde::Serialize;
@@ -23,6 +24,8 @@ struct DryRun {
     title: String,
     goal: Option<String>,
     tasks: Vec<DraftTask>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ignored_checkboxes: Vec<IgnoredCheckboxes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prd_path: Option<String>,
 }
@@ -32,6 +35,8 @@ struct ImportResult {
     epic: Option<IssueId>,
     created: Vec<IssueId>,
     skipped: Vec<IssueId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ignored_checkboxes: Vec<IgnoredCheckboxes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,9 +69,22 @@ fn read_md(file: &Path) -> Result<String, AppError> {
     Ok(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
 }
 
+/// One line per section whose checkboxes belong to no task; empty when there is none.
+fn ignored_notes(ignored: &[IgnoredCheckboxes]) -> String {
+    ignored
+        .iter()
+        .map(|s| {
+            format!(
+                "\nnote: ignored {} checkbox line(s) outside any task under `{}`",
+                s.count, s.heading
+            )
+        })
+        .collect()
+}
+
 fn dry_run_view(plan: &ParsedPlan, prd_path: Option<String>) -> Result<Rendered, AppError> {
     let text = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}{}",
         plan.title,
         plan.goal.as_deref().unwrap_or(""),
         plan.tasks
@@ -76,7 +94,8 @@ fn dry_run_view(plan: &ParsedPlan, prd_path: Option<String>) -> Result<Rendered,
                 t.number, t.title, t.depends_on, t.file_scope
             ))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n"),
+        ignored_notes(&plan.ignored)
     );
     Rendered::new(
         &DryRun {
@@ -84,6 +103,7 @@ fn dry_run_view(plan: &ParsedPlan, prd_path: Option<String>) -> Result<Rendered,
             title: plan.title.clone(),
             goal: plan.goal.clone(),
             tasks: plan.tasks.clone(),
+            ignored_checkboxes: plan.ignored.clone(),
             prd_path,
         },
         text,
@@ -159,6 +179,7 @@ fn create_from_plan(
         epic,
         created,
         skipped,
+        ignored_checkboxes: plan.ignored.clone(),
         slug: None,
         prd_path: None,
         cost_usd: None,
@@ -181,14 +202,15 @@ fn import(
     let prefix = file.to_string_lossy().replace('\\', "/");
     let res = create_from_plan(&ctx, &plan, &prefix, no_epic)?;
     let text = format!(
-        "imported {}: {} created, {} skipped{}",
+        "imported {}: {} created, {} skipped{}{}",
         plan.title,
         res.created.len(),
         res.skipped.len(),
         res.epic
             .as_ref()
             .map(|e| format!(", epic {e}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        ignored_notes(&res.ignored_checkboxes)
     );
     Rendered::new(&res, text)
 }
@@ -272,6 +294,7 @@ fn tasks_from_value(v: &Value) -> Result<ParsedPlan, AppError> {
         title: epic_title,
         goal: epic_body,
         tasks,
+        ignored: Vec::new(),
     })
 }
 

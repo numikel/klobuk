@@ -84,6 +84,7 @@ fn import_dry_run_writes_nothing_and_reimport_skips_existing() {
     let res = r.ok(&["plan", "import", &plan, "--dry-run"]);
     assert_eq!(res["dry_run"], true);
     assert_eq!(res["tasks"].as_array().unwrap().len(), 3, "{res}");
+    assert!(res.get("ignored_checkboxes").is_none(), "{res}");
     assert_eq!(r.ok(&["issue", "list"]).as_array().unwrap().len(), 0);
     r.ok(&["plan", "import", &plan]);
     let again = r.ok(&["plan", "import", &plan]);
@@ -110,6 +111,57 @@ fn import_without_epic_and_bad_file() {
     let (code, ecode, msg) = r.err(&["plan", "import", empty.to_str().unwrap()]);
     assert_eq!((code, ecode.as_str()), (1, "validation"));
     assert!(msg.contains("no tasks"), "{msg}");
+}
+
+/// Glob scopes, and a checklist after the last task that belongs to none.
+const SECTIONED_PLAN: &str = r#"# Icon Set Plan
+
+### Task 1: Copy the assets
+
+**Files:**
+- Create: `assets/**`
+- Modify: **/*.css
+
+- [ ] icons are copied
+
+## Rollout
+
+- [ ] announce it
+- [ ] collect the feedback
+"#;
+
+#[test]
+fn import_shows_glob_scopes_and_the_ignored_checkboxes() {
+    let r = Repo::initialised();
+    let file = r.path().join("icons.md");
+    std::fs::write(&file, SECTIONED_PLAN).unwrap();
+    let plan = file.to_str().unwrap();
+    let note = "ignored 2 checkbox line(s) outside any task under `## Rollout`";
+    let ignored = serde_json::json!([{ "heading": "## Rollout", "count": 2 }]);
+    let printed = |args: &[&str]| {
+        let out = r.klobuk().args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let text = printed(&["plan", "import", plan, "--dry-run"]);
+    assert!(text.contains(r#"scope ["assets/**", "**/*.css"]"#), "{text}");
+    assert!(text.contains(note), "{text}");
+    let res = r.ok(&["plan", "import", plan, "--dry-run"]);
+    assert_eq!(
+        res["tasks"][0]["file_scope"],
+        serde_json::json!(["assets/**", "**/*.css"])
+    );
+    assert_eq!(
+        res["tasks"][0]["acceptance"],
+        serde_json::json!(["icons are copied"])
+    );
+    assert_eq!(res["ignored_checkboxes"], ignored);
+
+    let text = printed(&["plan", "import", plan]);
+    assert!(text.contains(note), "{text}");
+    let again = r.ok(&["plan", "import", plan]);
+    assert_eq!(again["ignored_checkboxes"], ignored);
 }
 
 fn fake_llm(repo: &Repo, responses: serde_json::Value) {
