@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use klobuk_core::ports::LoopHost;
 use klobuk_core::*;
 use serde_json::Value;
 
@@ -122,6 +123,29 @@ impl<E: Exec> HerdrRuntime<E> {
             "herdr {}: no JSON envelope in output",
             args.join(" ")
         )))
+    }
+
+    /// Runs a command that may print nothing on success (`pane run`): only an error envelope or a
+    /// non-zero exit is a failure.
+    fn call_quiet(&self, args: &[String]) -> Result<(), RuntimeError> {
+        let out = self.exec.run(&self.bin, args)?;
+        for text in [&out.stdout, &out.stderr] {
+            let envelope = serde_json::from_str::<Value>(text.trim()).ok();
+            if let Some(err) = envelope.as_ref().and_then(|v| v.get("error")) {
+                let code = err.get("code").and_then(Value::as_str).unwrap_or("unknown");
+                let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+                return Err(map_error(code, msg));
+            }
+        }
+        if out.status != 0 {
+            return Err(RuntimeError::Protocol(format!(
+                "herdr {} exited {}: {}",
+                args.join(" "),
+                out.status,
+                out.stderr.trim()
+            )));
+        }
+        Ok(())
     }
 
     fn agent_result(&self, args: &[String]) -> Result<AgentInfo, RuntimeError> {
@@ -359,6 +383,41 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
             args.push(snd.to_string());
         }
         self.call(&args).map(|_| ())
+    }
+}
+
+/// The line that starts `program` from the shell of a Herdr pane: PowerShell on Windows (seen live,
+/// 0.9.5), a POSIX shell elsewhere. A path without blanks or quotes needs no quoting and works in both.
+pub fn shell_line(program: &str, args: &[&str], windows: bool) -> String {
+    let program = if windows {
+        program.replace('\\', "/")
+    } else {
+        program.to_string()
+    };
+    let plain = program
+        .chars()
+        .all(|c| c.is_alphanumeric() || "_-.:/".contains(c));
+    let program = match (plain, windows) {
+        (true, _) => program,
+        (false, true) => format!("& '{}'", program.replace('\'', "''")),
+        (false, false) => format!("'{}'", program.replace('\'', r"'\''")),
+    };
+    let mut line = program;
+    for a in args {
+        line.push(' ');
+        line.push_str(a);
+    }
+    line
+}
+
+impl<E: Exec> LoopHost for HerdrRuntime<E> {
+    fn run_in_pane(&self, pane_id: &str, program: &str, args: &[&str]) -> Result<(), RuntimeError> {
+        let line = shell_line(program, args, cfg!(windows));
+        self.call_quiet(&[s("pane"), s("run"), pane_id.to_string(), line])
+    }
+
+    fn focus_workspace(&self, workspace_id: &str) -> Result<(), RuntimeError> {
+        self.call_quiet(&[s("workspace"), s("focus"), workspace_id.to_string()])
     }
 }
 

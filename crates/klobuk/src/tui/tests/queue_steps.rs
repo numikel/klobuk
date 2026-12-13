@@ -247,10 +247,10 @@ fn a_waiting_item_of_a_stopped_loop_says_so_instead_of_naming_a_holder() {
     )];
     s.gate_live = None;
     s.events.clear();
-    s.serve = Some(crate::tui::snapshot::LoopInfo {
-        state: klobuk_store::serve_pulse::LoopState::NeverStarted,
-        mode: klobuk_store::serve_pulse::ServeMode::Dispatch,
-    });
+    s.serve = Some(crate::tui::snapshot::LoopInfo::new(
+        klobuk_store::serve_pulse::LoopState::NeverStarted,
+        klobuk_store::serve_pulse::ServeMode::Dispatch,
+    ));
     s.derive();
     let (_, t) = open_queue(s);
     assert!(

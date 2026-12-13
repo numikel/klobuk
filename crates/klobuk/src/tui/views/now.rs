@@ -24,7 +24,8 @@ use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
-    age, first_line, fit, money, move_selection, offset_of, parse_time, trunc, Need, NeedSource, Snapshot,
+    age, first_line, fit, money, move_selection, offset_of, parse_time, trunc, LoopInfo, Need, NeedSource,
+    Snapshot,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -95,7 +96,7 @@ impl NowRow {
     /// What to say after a key that does not fit the row.
     pub fn advice(&self) -> String {
         match self {
-            NowRow::Loop => "Enter explains why the loop is not running".to_string(),
+            NowRow::Loop => "Enter explains why the loop is not running, S starts it".to_string(),
             NowRow::Need(n) => format!("this row takes {}", n.act.hint()),
             NowRow::Running(_) => "it is running".to_string(),
         }
@@ -385,6 +386,56 @@ pub fn is_overdue(snap: &Snapshot, need: &Need) -> bool {
     !due(&waiting, &BTreeMap::new(), &BTreeMap::new(), now, &cfg).is_empty()
 }
 
+/// Where the loop runs, in which mode, and the keys that act on it; `None` when no pulse was written.
+fn loop_line(info: &LoopInfo) -> Option<String> {
+    let pid = info.pid?;
+    let place = info.pane_id.as_ref().map(|p| format!("Herdr pane {p}"));
+    let focus = place.as_ref().map(|_| "L focus");
+    let mode = info.mode.as_str();
+    let parts: Vec<String> = if !info.state.is_running() {
+        let ran = match &place {
+            Some(place) => format!("it ran {mode} in {place}"),
+            None => format!("it ran {mode} in a terminal outside Herdr"),
+        };
+        // the reason first: a narrow terminal cuts the end of the line, and the NEEDS YOU row before it
+        let what = match &info.state {
+            LoopState::Stopped {
+                reason: Some(reason), ..
+            } => format!("stopped: {reason}"),
+            _ => "stopped".to_string(),
+        };
+        [
+            Some(what),
+            Some(ran),
+            focus.map(Into::into),
+            Some("S start".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        let what = match &info.stopping {
+            Some(reason) => format!("stopping: {reason}"),
+            None if info.state.pause_line().is_some() => format!("{mode}, paused for usage limits"),
+            None => mode.to_string(),
+        };
+        let place = place
+            .clone()
+            .unwrap_or_else(|| format!("a terminal outside Herdr (pid {pid})"));
+        let stop = info.stopping.is_none().then_some("X stop");
+        [
+            Some(what),
+            Some(place),
+            focus.map(Into::into),
+            stop.map(Into::into),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    Some(parts.join(" · "))
+}
+
 fn title(text: String, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(format!(" {text}"), theme.bold()))
 }
@@ -416,6 +467,12 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut selected_line = 0;
+    if let Some(line) = snap.serve.as_ref().and_then(loop_line) {
+        lines.push(Line::from(vec![
+            Span::styled(" LOOP  ", theme.bold()),
+            Span::styled(trunc(&line, width.saturating_sub(7)), theme.dim()),
+        ]));
+    }
     // fixed columns: margin 1, selector 2, mark 2, id, gap 2, label 15, gap 2, age 10, key 13 (`Enter explain`)
     let text_w = width
         .saturating_sub(1 + 2 + 2 + id_w + 2 + 15 + 2 + AGE_W + 13)
@@ -607,7 +664,7 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
             None => Action::None,
         },
         KeyCode::Char('f') => match row {
-            Some(NowRow::Loop) => Action::Status("the loop has no pane; Enter explains it".into()),
+            Some(NowRow::Loop) => Action::Status("L focuses the loop's pane; Enter explains it".into()),
             Some(r) => r.issue().map_or(Action::None, |i| Action::Focus(i.clone())),
             None => Action::None,
         },

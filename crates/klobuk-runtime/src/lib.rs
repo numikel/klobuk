@@ -10,6 +10,7 @@ pub mod llm;
 
 use std::path::Path;
 
+use klobuk_core::ports::LoopHost;
 use klobuk_core::{AgentRuntime, RuntimeError};
 
 pub use exec::{Exec, ExecOutput, SystemExec};
@@ -21,6 +22,17 @@ pub const FAKE_STATE_FILE: &str = ".factory/fake-runtime.json";
 
 /// Builds the runtime named in `[worker] runtime` (`herdr` | `fake`).
 pub fn from_config(name: &str, root: &Path) -> Result<Box<dyn AgentRuntime>, RuntimeError> {
+    match name {
+        "herdr" => Ok(Box::new(HerdrRuntime::new("herdr"))),
+        "fake" => Ok(Box::new(FakeRuntime::new(root.join(FAKE_STATE_FILE)))),
+        other => Err(RuntimeError::Protocol(format!(
+            "unknown runtime `{other}` (expected herdr or fake)"
+        ))),
+    }
+}
+
+/// [`from_config`] for the runtime as the place where `klobuk serve` can run.
+pub fn loop_host_from_config(name: &str, root: &Path) -> Result<Box<dyn LoopHost>, RuntimeError> {
     match name {
         "herdr" => Ok(Box::new(HerdrRuntime::new("herdr"))),
         "fake" => Ok(Box::new(FakeRuntime::new(root.join(FAKE_STATE_FILE)))),

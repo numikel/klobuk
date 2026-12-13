@@ -170,11 +170,33 @@ pub struct Snapshot {
     pub verdicts: BTreeMap<IssueId, Comment>,
 }
 
-/// The loop as [`serve_pulse::judge`] sees it, with the mode its restart command is shown in.
+/// The loop as [`serve_pulse::liveness`] sees it, with the mode its restart command is shown in and what
+/// its pulse says about where it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopInfo {
     pub state: LoopState,
     pub mode: ServeMode,
+    /// The process of the pulse; `None` when no pulse was ever written.
+    pub pid: Option<u32>,
+    /// The Herdr workspace and pane it runs (or ran) in; `None` in a terminal outside Herdr.
+    pub workspace_id: Option<String>,
+    pub pane_id: Option<String>,
+    /// The reason of a stop the loop accepted and is finishing its step for.
+    pub stopping: Option<String>,
+}
+
+impl LoopInfo {
+    /// A state about which no pulse says more.
+    pub fn new(state: LoopState, mode: ServeMode) -> LoopInfo {
+        LoopInfo {
+            state,
+            mode,
+            pid: None,
+            workspace_id: None,
+            pane_id: None,
+            stopping: None,
+        }
+    }
 }
 
 impl Snapshot {
@@ -191,13 +213,81 @@ impl Snapshot {
     /// banner under the tabs and the first NEEDS YOU row of the Now view.
     pub fn loop_notice(&self) -> Option<String> {
         let info = self.serve.as_ref()?;
-        info.state.banner(info.mode, self.stuck_waiting().as_deref())
+        info.state
+            .banner_with(&self.start_advice(info.mode), self.stuck_waiting().as_deref())
     }
 
     /// The notice with what it means and what to do, for the window `Enter` opens.
     pub fn loop_explanation(&self) -> Option<String> {
         let info = self.serve.as_ref()?;
-        info.state.explain(info.mode, self.stuck_waiting().as_deref())
+        info.state
+            .explain_with(&self.start_advice(info.mode), self.stuck_waiting().as_deref())
+    }
+
+    /// How to start the loop from here: the start key when the runtime answers, else the command for a
+    /// terminal of its own.
+    fn start_advice(&self, mode: ServeMode) -> String {
+        let command = match mode {
+            ServeMode::Dispatch => "klobuk serve --dispatch",
+            ServeMode::Observe => "klobuk serve",
+        };
+        match self.runtime_ok {
+            Some(true) => format!("press S or run {command}"),
+            Some(false) => format!("Herdr is not available, run in a separate terminal: {command}"),
+            None => command.to_string(),
+        }
+    }
+
+    /// What a stop leaves unfinished until the next loop (`left waiting: 2 workers, 1 merge`), and the
+    /// gate run it sits out first; `None` when nothing is in flight. A worker that waits for you is not
+    /// in flight.
+    pub fn left_waiting(&self) -> Option<String> {
+        let gate = self.gate_live.as_ref().map(|g| &g.issue);
+        // the gate run is finished and recorded before the loop exits, so its item is not left
+        let of_gate = |id: &IssueId| Some(id) == gate;
+        let workers = self
+            .runs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    RunState::Starting | RunState::Working | RunState::Finishing | RunState::Verifying
+                )
+            })
+            .filter(|r| !(r.state == RunState::Verifying && of_gate(&r.issue_id)))
+            .count();
+        let merges = self
+            .queue
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.state,
+                    MergeState::Queued
+                        | MergeState::Rebasing
+                        | MergeState::Gating
+                        | MergeState::Merging
+                        | MergeState::PrOpen
+                )
+            })
+            .filter(|m| !(m.state == MergeState::Gating && of_gate(&m.issue_id)))
+            .count();
+        let count = |n: usize, word: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {word}")),
+            n => Some(format!("{n} {word}s")),
+        };
+        let left: Vec<String> = [count(workers, "worker"), count(merges, "merge")]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut parts = Vec::new();
+        if !left.is_empty() {
+            parts.push(format!("left waiting: {}", left.join(", ")));
+        }
+        if let Some(issue) = gate {
+            parts.push(format!("the gate run of {issue} finishes first"));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     /// Recomputes the fields that are a pure function of the others (today: `needs_you`).
@@ -903,11 +993,19 @@ pub fn load_snapshot(
             .collect(),
         verdicts,
     };
-    // age only: a process lookup is a child process on Windows and the snapshot refreshes every few seconds
+    // the lock of the loop, or for a pulse without it the age only: a process lookup is a child process on
+    // Windows and the snapshot refreshes every few seconds
     let pulse = serve_pulse::read(&ctx.root).ok().flatten();
-    snap.serve = parse_time(&snap.now).map(|now| LoopInfo {
-        state: serve_pulse::judge(pulse.as_ref(), now, None),
-        mode: pulse.as_ref().map_or(ServeMode::Dispatch, |p| p.mode),
+    snap.serve = parse_time(&snap.now).map(|now| {
+        let state = serve_pulse::liveness(&ctx.root, pulse.as_ref(), now, None);
+        let mode = pulse.as_ref().map_or(ServeMode::Dispatch, |p| p.mode);
+        LoopInfo {
+            pid: pulse.as_ref().map(|p| p.pid),
+            workspace_id: pulse.as_ref().and_then(|p| p.workspace_id.clone()),
+            pane_id: pulse.as_ref().and_then(|p| p.pane_id.clone()),
+            stopping: pulse.as_ref().and_then(|p| p.stopping.clone()),
+            ..LoopInfo::new(state, mode)
+        }
     });
     snap.merged_today = merged_today(&snap, merge_all);
     snap.derive();

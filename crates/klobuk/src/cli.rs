@@ -127,6 +127,10 @@ pub struct TuiArgs {
     /// Initial view: board | agents | inbox | queue | log.
     #[arg(long)]
     pub view: Option<String>,
+    /// Make sure the loop runs: start `klobuk serve --dispatch` in its own Herdr workspace, or attach to
+    /// the loop that already runs. Closing the TUI stops nothing.
+    #[arg(long)]
+    pub serve: bool,
 }
 
 #[derive(Args, Debug)]
@@ -152,6 +156,13 @@ pub struct ServeArgs {
     /// start, even when something waits for your answer (the behaviour before the loop learned to wait).
     #[arg(long, requires = "until_done", conflicts_with = "once")]
     pub exit_when_waiting: bool,
+    /// Ask the running loop to stop and return at once. It finishes the step it is in (a gate run is
+    /// never cut off), records the reason and exits.
+    #[arg(long, conflicts_with_all = ["interval", "once", "dispatch", "until_done"])]
+    pub stop: bool,
+    /// With --stop: why the loop stops, as the TUI and `repo doctor` show it.
+    #[arg(long, requires = "stop", value_name = "TEXT")]
+    pub reason: Option<String>,
 }
 
 #[derive(Args, Debug)]

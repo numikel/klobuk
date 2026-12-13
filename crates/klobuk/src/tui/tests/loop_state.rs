@@ -7,7 +7,7 @@ use crate::tui::snapshot::LoopInfo;
 use klobuk_store::serve_pulse::{LoopState, PulseWait, ServeMode};
 
 fn with_loop(mut s: Snapshot, state: LoopState, mode: ServeMode) -> Snapshot {
-    s.serve = Some(LoopInfo { state, mode });
+    s.serve = Some(LoopInfo::new(state, mode));
     s
 }
 
@@ -284,7 +284,8 @@ fn every_view_but_now_carries_the_banner_with_the_reason_and_the_fix() {
         stopped(Some("max_ticks"), 14 * 60),
         ServeMode::Dispatch,
     );
-    let want = "the loop stopped 14 min ago: max_ticks (633) — start it again: klobuk serve --dispatch";
+    let want =
+        "the loop stopped 14 min ago: max_ticks (633) — start it again: press S or run klobuk serve --dispatch";
     for view in View::ALL.iter().copied().filter(|v| *v != View::Now) {
         let a = app_on(view, s.clone());
         let line = line_of(&render_to_text(&a, 120, 30), 2);
@@ -298,7 +299,7 @@ fn every_view_but_now_carries_the_banner_with_the_reason_and_the_fix() {
     let never = with_loop(snapshot(), LoopState::NeverStarted, ServeMode::Dispatch);
     let line = line_of(&render_to_text(&app_on(View::Board, never), 120, 30), 2);
     assert!(
-        line.contains("the loop is not running — start it: klobuk serve --dispatch"),
+        line.contains("the loop is not running — start it: press S or run klobuk serve --dispatch"),
         "{line:?}"
     );
 }
@@ -327,10 +328,7 @@ fn what_waits_for_your_answer_outranks_the_loop_banner() {
 #[test]
 fn a_stuck_loop_names_what_it_waits_for() {
     let mut s = blocked_snapshot();
-    s.serve = Some(LoopInfo {
-        state: stopped(Some("stuck"), 60),
-        mode: ServeMode::Dispatch,
-    });
+    s.serve = Some(LoopInfo::new(stopped(Some("stuck"), 60), ServeMode::Dispatch));
     s.derive();
     assert_eq!(
         s.loop_notice().as_deref(),
@@ -411,7 +409,8 @@ fn enter_on_the_loop_row_opens_the_explanation() {
         c.body
     );
     assert!(
-        c.body.contains("Start it again: klobuk serve --dispatch"),
+        c.body
+            .contains("Start it again: press S or run klobuk serve --dispatch"),
         "{}",
         c.body
     );

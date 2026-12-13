@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
-use super::app::{Action, View};
+use super::app::{Action, View, TUI_STOP_REASON};
 use super::bindings::{b, footer_hints, Binding, Group, ModeKind, Slot, ANY};
 use super::chrome;
 use super::snapshot::{text_width, trunc, wrap_text, Snapshot};
@@ -32,6 +32,8 @@ pub enum InputTarget {
     Budget(IssueId),
     /// An answer to QUESTION comment `.1` on the issue.
     Answer(IssueId, i64),
+    /// Why the loop is stopped.
+    StopReason,
 }
 
 /// One window on the overlay stack.
@@ -458,6 +460,12 @@ pub fn handle_key(mode: Mode, key: KeyEvent, scroll_max: u16) -> (Option<Mode>, 
         } => match key.code {
             KeyCode::Esc => (None, Action::None),
             KeyCode::Enter => {
+                // a stop always carries a reason: an empty line is the offered one
+                if target == InputTarget::StopReason {
+                    let typed = buf.trim();
+                    let reason = if typed.is_empty() { TUI_STOP_REASON } else { typed };
+                    return (None, Action::StopLoop(reason.to_string()));
+                }
                 if buf.trim().is_empty() {
                     return (None, Action::None);
                 }
@@ -467,6 +475,7 @@ pub fn handle_key(mode: Mode, key: KeyEvent, scroll_max: u16) -> (Option<Mode>, 
                     InputTarget::Config(key) => Action::SetConfig(key, text),
                     InputTarget::Budget(id) => Action::RaiseBudget(id, text),
                     InputTarget::Answer(id, question) => Action::Answer(id, question, text),
+                    InputTarget::StopReason => Action::StopLoop(text),
                 };
                 (None, action)
             }

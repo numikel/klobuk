@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use klobuk_core::*;
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyEventKind};
 
+use crate::commands::serve::{request_loop_stop, start_loop};
 use crate::ctx::{Ctx, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::worker::Worker;
@@ -384,6 +385,15 @@ fn execute(action: Action, ctx: &Ctx, worker: &Worker<'_>) -> Result<Option<Stri
     Ok(match action {
         // Peek is served by the event loop (it needs the app state); nothing to run here.
         Action::None | Action::Quit | Action::Refresh | Action::Peek(_) | Action::LoadDetail(_) => None,
+        // The event loop serves it too: it tells the app where the loop was started.
+        Action::StartLoop => None,
+        Action::StopLoop(reason) => Some(request_loop_stop(&ctx.root, &reason)?.line()),
+        Action::FocusLoop(workspace_id) => {
+            loop_host(ctx)?
+                .focus_workspace(&workspace_id)
+                .map_err(|e| AppError::new(crate::output::ErrorCode::Backend, e.to_string()))?;
+            Some(format!("focused the loop's workspace {workspace_id}"))
+        }
         Action::Tick | Action::Start(_) | Action::Verify(_) | Action::Retry(_) => None,
         // The app consumed these itself; none of them reaches the event loop.
         Action::Status(_)
@@ -441,6 +451,19 @@ fn execute(action: Action, ctx: &Ctx, worker: &Worker<'_>) -> Result<Option<Stri
     })
 }
 
+fn loop_host(ctx: &Ctx) -> Result<Box<dyn klobuk_core::ports::LoopHost>, AppError> {
+    klobuk_runtime::loop_host_from_config(&ctx.config.worker.runtime, &ctx.root)
+        .map_err(|e| AppError::new(crate::output::ErrorCode::Backend, e.to_string()))
+}
+
+/// What `klobuk tui --serve` found or did about the loop, shown when the TUI opens.
+#[derive(Debug, Default)]
+pub struct LoopNote {
+    pub text: String,
+    /// The workspace of a loop that was just started.
+    pub started_in: Option<String>,
+}
+
 /// One frame as text (for `klobuk tui --once` and debugging).
 pub fn run_once(ctx: &Ctx, view: Option<View>) -> Result<String, AppError> {
     let rt = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root).ok();
@@ -455,7 +478,7 @@ pub fn run_once(ctx: &Ctx, view: Option<View>) -> Result<String, AppError> {
     Ok(chrome::render_to_text(&app, 120, 30))
 }
 
-pub fn run_interactive(ctx: &Ctx, view: Option<View>) -> Result<(), AppError> {
+pub fn run_interactive(ctx: &Ctx, view: Option<View>, note: Option<LoopNote>) -> Result<(), AppError> {
     let worker = Worker::new(ctx)?;
     let mut app = App::new(load_snapshot(
         ctx,
@@ -466,6 +489,12 @@ pub fn run_interactive(ctx: &Ctx, view: Option<View>) -> Result<(), AppError> {
     app.theme = Theme::from_env();
     if let Some(v) = view {
         app.view = v;
+    }
+    if let Some(note) = note {
+        app.status = Some(note.text);
+        if let Some(workspace_id) = note.started_in {
+            app.loop_started(workspace_id);
+        }
     }
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, ctx, &worker);
@@ -522,7 +551,18 @@ fn event_loop(
                     Action::Retry(id) => Some(BgKind::Retry(id.clone())),
                     _ => None,
                 };
-                if let Some(kind) = kind {
+                if action == Action::StartLoop {
+                    match loop_host(ctx).and_then(|host| start_loop(&ctx.root, host.as_ref())) {
+                        Ok(ws) => {
+                            app.status = Some(format!(
+                                "starting the loop in Herdr workspace {}",
+                                ws.workspace_id
+                            ));
+                            app.loop_started(ws.workspace_id);
+                        }
+                        Err(e) => app.status = Some(e.message),
+                    }
+                } else if let Some(kind) = kind {
                     let label = kind.label();
                     match Background::spawn(kind, &ctx.root) {
                         Ok(b) => {

@@ -26,6 +26,13 @@
 //! runs without `--dispatch`). `--exit-when-waiting` ends a parked loop with `stuck` too, for
 //! scripts that want the exit code. `--max-ticks` ends either mode.
 //!
+//! One loop per repository: a running loop holds `serve_pulse::LoopLock` for its whole life, whoever
+//! started it, so a second one is refused and a crashed one is taken over at once.
+//! `klobuk serve --stop [--reason TEXT]` (and the TUI's stop key, through [`request_loop_stop`]) leaves a
+//! request the loop reads between its steps: it starts nothing more, waits for the gate run in flight,
+//! concludes it and records the reason. [`start_loop`] starts a loop in a Herdr workspace of its own for
+//! `klobuk tui --serve` and the TUI's start key.
+//!
 //! The config is re-read at the start of every tick (see `ConfigWatch`), so edits take effect
 //! without restarting the loop. Tick reports and the summary carry `questions_waiting`: the
 //! unanswered QUESTIONs to the human plus the runs in `blocked`, i.e. what waits for the operator.
@@ -42,24 +49,35 @@
 //! waited too long. One-shot commands never notify, only `serve`.
 
 use std::io::Write;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use klobuk_core::limits::pause_text;
+use klobuk_core::ports::LoopHost;
 use klobuk_core::remind::{EventIndex, WaitKind};
-use klobuk_core::{IssueFilter, IssueId, IssueStore, IssueType, MergeState, RunState};
-use klobuk_store::serve_pulse::{self, LoopState, Pulse, PulseWait, ServeMode};
+use klobuk_core::{
+    IssueFilter, IssueId, IssueStore, IssueType, MergeState, OpenWorkspace, RunState, WorkspaceRef,
+};
+use klobuk_store::serve_pulse::{self, LoopState, Pulse, PulseWait, ServeMode, StopRequest};
 use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
-use crate::output::{print_ok, AppError, Rendered};
+use crate::output::{print_ok, AppError, ErrorCode, Rendered};
 use crate::tui::app::unanswered_questions;
 use crate::usage_probe::Probe;
-use crate::worker::{self, GateMode, GateRun, GateSlot, Job, WatchResult, Worker};
+use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
 
 use super::merge::{self, tick_all, TickResult};
 use super::remind::{self, RemindState};
+
+/// The reason of a `klobuk serve --stop` that names none.
+pub const CLI_STOP_REASON: &str = "stopped with `klobuk serve --stop`";
+/// What starts a loop by hand, for when klobuk cannot start one.
+pub const MANUAL_START: &str = "klobuk serve --dispatch";
+/// How often a sleeping or draining loop looks for a stop request.
+const STOP_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Serialize)]
 pub struct TickReport {
@@ -172,17 +190,18 @@ fn waiting_line(n: usize) -> String {
 /// before gate runs left the tick; with one (the loop) they are handed to the slot.
 ///
 /// `beat` tells the pulse that the tick is alive; it runs around every worker start, which can block
-/// for the whole start window.
+/// for the whole start window. `halted` says a stop was asked for: no worker and no gate run starts.
 fn tick(
     ctx: &Ctx,
     dispatch: bool,
     reminders: &mut RemindState,
     gate: Option<&mut GateSlot>,
     beat: &mut dyn FnMut(),
+    halted: &dyn Fn() -> bool,
 ) -> Result<TickReport, AppError> {
     match gate {
         None => tick_inline(ctx, dispatch, reminders, beat),
-        Some(slot) => tick_background(ctx, dispatch, reminders, slot, beat),
+        Some(slot) => tick_background(ctx, dispatch, reminders, slot, beat, halted),
     }
 }
 
@@ -200,6 +219,7 @@ fn promote_and_dispatch(
     worker: &Worker<'_>,
     dispatch: bool,
     beat: &mut dyn FnMut(),
+    halted: &dyn Fn() -> bool,
 ) -> Result<Dispatched, AppError> {
     let promoted = ctx.store.promote_ready()?;
     let closed_epics = ctx.store.close_completed_epics()?;
@@ -209,7 +229,7 @@ fn promote_and_dispatch(
         let plan = super::run::current_plan(ctx)?;
         let slots = plan.slots.into_iter().map(|s| s.issue).collect();
         // asked before every start: a session that just started counts against the next one
-        let may_start = || ctx.may_start_session().unwrap_or(false);
+        let may_start = || !halted() && ctx.may_start_session().unwrap_or(false);
         (started, start_errors) = start_slots(slots, beat, may_start, |id| worker.start(id, None).map(drop));
     }
     Ok(Dispatched {
@@ -262,7 +282,7 @@ fn tick_inline(
     // the queue goes on during a pause: gates and merges use no account usage, and what they would
     // start or send is held where it is started or sent
     let merge = tick_all(ctx, false)?;
-    let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
+    let done = promote_and_dispatch(ctx, &worker, dispatch, beat, &|| false)?;
     let limits = limits_news(ctx, &worker, reminders)?;
     // Last, so the notifications see the state this tick has just produced.
     let remind::Notices { alerts, reminders } =
@@ -326,6 +346,7 @@ fn tick_background(
     reminders: &mut RemindState,
     slot: &mut GateSlot,
     beat: &mut dyn FnMut(),
+    halted: &dyn Fn() -> bool,
 ) -> Result<TickReport, AppError> {
     let worker = Worker::new(ctx)?;
     let started_before = slot.started();
@@ -334,11 +355,7 @@ fn tick_background(
     let mut items = Vec::new();
     if let Some(finished) = slot.take_finished() {
         gate_event = true;
-        match finished.job {
-            Job::Verify(job) => transitions.extend(worker.conclude_verification(job, finished.results)?),
-            Job::Merge(job) => items.extend(merge::conclude_merge(ctx, job, finished.results)?),
-            Job::Main(job) => items.push(merge::conclude_main(ctx, job, finished.results)?),
-        }
+        conclude(ctx, &worker, finished, &mut transitions, &mut items)?;
     }
     let main_red = items.iter().any(merge::is_main_red);
     // what the clean-up did for the merges concluded above; poll and start_next report their own
@@ -351,9 +368,9 @@ fn tick_background(
     let polled = merge::poll(ctx, main_red || slot.checks_main())?;
     items.extend(polled.items);
     cleanup.append(polled.cleanup);
-    let done = promote_and_dispatch(ctx, &worker, dispatch, beat)?;
+    let done = promote_and_dispatch(ctx, &worker, dispatch, beat, halted)?;
 
-    if !main_red {
+    if !main_red && !halted() {
         let next = merge::start_next(ctx, slot)?;
         items.extend(next.items);
         cleanup.append(next.cleanup);
@@ -387,6 +404,22 @@ fn tick_background(
         reading_age_s: limits.reading_age_s,
         limit_notice: limits.notice,
     })
+}
+
+/// Records what a finished gate run decided.
+fn conclude(
+    ctx: &Ctx,
+    worker: &Worker<'_>,
+    finished: Finished,
+    transitions: &mut Vec<Transition>,
+    items: &mut Vec<klobuk_core::MergeItem>,
+) -> Result<(), AppError> {
+    match finished.job {
+        Job::Verify(job) => transitions.extend(worker.conclude_verification(job, finished.results)?),
+        Job::Merge(job) => items.extend(merge::conclude_merge(ctx, job, finished.results)?),
+        Job::Main(job) => items.push(merge::conclude_main(ctx, job, finished.results)?),
+    }
+    Ok(())
 }
 
 fn text(t: &TickReport) -> String {
@@ -732,6 +765,13 @@ impl Heartbeat {
             warned: false,
         };
         hb.set_limits(cfg, a);
+        hb.pulse.lock = true;
+        // Herdr sets these in every pane, so the loop knows where it runs whoever started it there
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        if var("HERDR_ENV").as_deref() == Some("1") {
+            hb.pulse.workspace_id = var("HERDR_WORKSPACE_ID");
+            hb.pulse.pane_id = var("HERDR_PANE_ID");
+        }
         hb.save();
         hb
     }
@@ -755,6 +795,13 @@ impl Heartbeat {
 
     fn stop(&mut self, reason: impl Into<String>) {
         self.pulse.stop(reason, &now_rfc3339());
+        self.save();
+    }
+
+    /// A stop was accepted and the loop is finishing its step.
+    fn stopping(&mut self, reason: &str) {
+        self.pulse.stopping = Some(reason.to_string());
+        self.pulse.waiting.clear();
         self.save();
     }
 
@@ -793,8 +840,208 @@ impl Heartbeat {
     }
 }
 
+/// The pulse and the state of the loop of the repository at `root`, as of now.
+pub fn look_at_loop(root: &Path) -> (Option<Pulse>, LoopState) {
+    let pulse = serve_pulse::read(root).ok().flatten();
+    // only the pulse of a klobuk without the lock needs the process lookup
+    let alive = pulse
+        .as_ref()
+        .filter(|p| !p.lock && p.stopped_at.is_none())
+        .and_then(|p| serve_pulse::pid_alive(p.pid));
+    let state = serve_pulse::liveness(root, pulse.as_ref(), time::OffsetDateTime::now_utc(), alive);
+    (pulse, state)
+}
+
+/// Whether a loop runs on this repository, one that is starting or still waiting for its last gate run
+/// included.
+pub fn loop_is_up(root: &Path) -> bool {
+    serve_pulse::lock_held(root) == Some(true) || look_at_loop(root).1.is_running()
+}
+
+/// Why a second loop is refused while another one holds the lock.
+fn refusal(pulse: Option<&Pulse>, now: time::OffsetDateTime) -> String {
+    let who = match pulse.map(|p| (p, serve_pulse::judge(Some(p), now, None))) {
+        Some((p, LoopState::Running { age_s, .. })) => format!(
+            " (pid {}, last tick {} ago, started {})",
+            p.pid,
+            serve_pulse::fmt_age(age_s),
+            p.started_at
+        ),
+        // starting (the pulse is still the previous one) or waiting for its last gate run
+        _ => String::new(),
+    };
+    format!("another `klobuk serve` loop is running on this repo{who}; stop it first: klobuk serve --stop")
+}
+
+/// What `klobuk serve --stop` did.
+#[derive(Debug, Serialize)]
+pub struct StopOutcome {
+    /// `false`: no loop ran, so there was nothing to stop.
+    pub stop_requested: bool,
+    pub pid: Option<u32>,
+    pub reason: String,
+}
+
+impl StopOutcome {
+    pub fn line(&self) -> String {
+        match self.pid {
+            Some(pid) => format!(
+                "stop asked of the loop (pid {pid}): {} — it finishes its step, then exits",
+                self.reason
+            ),
+            None => "no loop is running; nothing to stop".to_string(),
+        }
+    }
+}
+
+/// Asks the running loop to stop for `reason`: the one graceful stop, behind `klobuk serve --stop` and
+/// the TUI's stop key. It does not wait for the loop to end.
+pub fn request_loop_stop(root: &Path, reason: &str) -> Result<StopOutcome, AppError> {
+    let reason = serve_pulse::clean_reason(reason, CLI_STOP_REASON);
+    let (pulse, state) = look_at_loop(root);
+    let running = pulse.filter(|_| state.is_running());
+    let Some(p) = running else {
+        if serve_pulse::lock_held(root) == Some(true) {
+            return Err(AppError::conflict(
+                "the loop is just starting or already on its way out; try again in a moment",
+            ));
+        }
+        return Ok(StopOutcome {
+            stop_requested: false,
+            pid: None,
+            reason,
+        });
+    };
+    if !p.lock {
+        return Err(AppError::conflict(format!(
+            "the loop (pid {}) was started by an older klobuk and cannot be asked to stop; press Ctrl+C in its terminal",
+            p.pid
+        )));
+    }
+    let request = StopRequest {
+        pid: p.pid,
+        reason: reason.clone(),
+    };
+    serve_pulse::request_stop(root, &request)
+        .map_err(|e| AppError::io(format!("cannot write the stop request: {e}")))?;
+    Ok(StopOutcome {
+        stop_requested: true,
+        pid: Some(p.pid),
+        reason,
+    })
+}
+
+/// The label of the workspace a loop is started in.
+pub fn loop_label(root: &Path) -> String {
+    let repo = root.file_name().map(|s| s.to_string_lossy().into_owned());
+    format!("klobuk loop: {}", repo.unwrap_or_default())
+}
+
+/// Starts `klobuk serve --dispatch` in a new workspace of the runtime, never as a child of this process.
+/// Refused while a loop is up. Without a runtime there is no other way it is started: the error says
+/// what to run by hand.
+pub fn start_loop(root: &Path, host: &dyn LoopHost) -> Result<WorkspaceRef, AppError> {
+    if loop_is_up(root) {
+        let pulse = serve_pulse::read(root).ok().flatten();
+        return Err(AppError::conflict(refusal(
+            pulse.as_ref(),
+            time::OffsetDateTime::now_utc(),
+        )));
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| AppError::io(format!("cannot find the klobuk executable: {e}")))?;
+    let exe = exe.to_string_lossy();
+    let exe = exe.strip_prefix(r"\\?\").unwrap_or(&exe);
+    let unavailable = |e: klobuk_core::RuntimeError| {
+        AppError::new(
+            ErrorCode::Backend,
+            format!("Herdr is not available ({e}); run `{MANUAL_START}` in a separate terminal"),
+        )
+    };
+    let workspace = host
+        .open_workspace(&OpenWorkspace {
+            cwd: root.to_path_buf(),
+            label: loop_label(root),
+            env: Vec::new(),
+        })
+        .map_err(unavailable)?;
+    if let Err(e) = host.run_in_pane(&workspace.pane_id, exe, &["serve", "--dispatch"]) {
+        // made just above and still empty
+        let _ = host.close_workspace(&workspace.workspace_id);
+        return Err(unavailable(e));
+    }
+    Ok(workspace)
+}
+
+/// The stop asked of this process, if one is pending.
+fn stop_asked(root: &Path) -> Option<String> {
+    serve_pulse::read_stop_request(root)
+        .filter(|r| r.pid == std::process::id())
+        .map(|r| r.reason)
+}
+
+/// Sleeps for the tick interval, or until a stop is asked for.
+fn sleep_until_stop(root: &Path, interval: Duration) {
+    let started = Instant::now();
+    while stop_asked(root).is_none() {
+        let left = interval.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(STOP_POLL));
+    }
+}
+
+/// The summary of a loop that was asked to stop.
+#[derive(Serialize)]
+struct Stopped {
+    ticks: u64,
+    reason: String,
+}
+
+/// Carries out a stop: waits for the gate run in flight (keeping the pulse alive meanwhile), records
+/// what it decided and writes the reason.
+fn stop_gracefully(
+    ctx: &Ctx,
+    gate: &mut GateSlot,
+    hb: &mut Heartbeat,
+    ticks: u64,
+    reason: String,
+) -> Result<Rendered, AppError> {
+    hb.stopping(&reason);
+    if gate.is_busy() {
+        eprintln!("klobuk serve: stop asked for; the gate run in flight finishes first");
+        let mut beat = Instant::now();
+        let finished = loop {
+            if let Some(finished) = gate.take_finished() {
+                break finished;
+            }
+            std::thread::sleep(STOP_POLL);
+            if beat.elapsed() >= Duration::from_secs(1) {
+                hb.touch();
+                beat = Instant::now();
+            }
+        };
+        let recorded =
+            Worker::new(ctx).and_then(|w| conclude(ctx, &w, finished, &mut Vec::new(), &mut Vec::new()));
+        if let Err(e) = recorded {
+            eprintln!("klobuk serve: cannot record the gate run: {}", e.message);
+        }
+        // reported by the tick that would have followed; there is none
+        let _ = merge::take_cleanup();
+    }
+    hb.stop(reason.clone());
+    serve_pulse::clear_stop_request(&ctx.root);
+    let text = format!("serve stopped: {reason} after {ticks} tick(s)");
+    Rendered::new(&Stopped { ticks, reason }, text)
+}
+
 pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     let mut ctx = Ctx::load(cli)?;
+    if a.stop {
+        let outcome = request_loop_stop(&ctx.root, a.reason.as_deref().unwrap_or_default())?;
+        return Rendered::new(&outcome, outcome.line());
+    }
     // the loop, and only the loop, is held back by the usage limits
     ctx.limits_file = limits_path().map(|path| LimitsFile {
         probe: path.parent().and_then(Probe::from_env),
@@ -802,16 +1049,26 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     });
     let mut reminders = RemindState::new();
     if a.once {
-        let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {})?;
+        let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false)?;
         return Rendered::new(&t, text(&t));
     }
     let (interval, _) = limits(a, &ctx.config);
+    // held until this function returns, the wait for a last gate run included
+    let lock = serve_pulse::acquire_lock(&ctx.root)
+        .map_err(|e| AppError::io(format!("cannot take the lock of the loop: {e}")))?;
     let on_disk = serve_pulse::read(&ctx.root).ok().flatten();
-    let alive = on_disk
-        .as_ref()
+    let now = time::OffsetDateTime::now_utc();
+    let Some(_lock) = lock else {
+        return Err(AppError::conflict(refusal(on_disk.as_ref(), now)));
+    };
+    // With the lock in hand the loop behind a pulse that held it is dead. Only a klobuk without the lock
+    // can still run next to us, and its pulse is judged by age and process.
+    let older = on_disk.as_ref().filter(|p| !p.lock);
+    let alive = older
         .filter(|p| p.stopped_at.is_none())
         .and_then(|p| serve_pulse::pid_alive(p.pid));
-    takeover_check(on_disk.as_ref(), time::OffsetDateTime::now_utc(), alive).map_err(AppError::conflict)?;
+    takeover_check(older, now, alive).map_err(AppError::conflict)?;
+    serve_pulse::clear_stop_request(&ctx.root);
     if on_disk.as_ref().is_some_and(|p| p.stopped_at.is_none()) {
         eprintln!(
             "klobuk serve: the previous loop left no stop reason (killed, crashed or restarted); taking over"
@@ -871,13 +1128,26 @@ fn serve_loop(
     let mut was_paused = false;
     // what the last printed notice said the loop waits for; empty while it does not wait
     let mut announced: Vec<(IssueId, WaitKind)> = Vec::new();
+    let root = ctx.root.clone();
+    let halted = || stop_asked(&root).is_some();
     loop {
+        if let Some(reason) = stop_asked(&root) {
+            return stop_gracefully(ctx, gate, hb, ticks, reason);
+        }
         ticks += 1;
         if let Some(warning) = watch.refresh(ctx) {
             eprintln!("klobuk serve: {warning}");
         }
         hb.set_limits(&ctx.config, a);
-        let tick_ok = match tick(ctx, a.dispatch, reminders, Some(&mut *gate), &mut || hb.touch()) {
+        let ticked = tick(
+            ctx,
+            a.dispatch,
+            reminders,
+            Some(&mut *gate),
+            &mut || hb.touch(),
+            &halted,
+        );
+        let tick_ok = match ticked {
             Ok(t) => {
                 hb.set_paused(t.paused.as_deref());
                 let pause_changed = t.paused.is_some() != was_paused;
@@ -940,7 +1210,7 @@ fn serve_loop(
                 announced = keys;
             }
         }
-        std::thread::sleep(Duration::from_secs(hb.pulse.interval_s));
+        sleep_until_stop(&root, Duration::from_secs(hb.pulse.interval_s));
     }
 }
 
@@ -993,6 +1263,8 @@ mod tests {
             until_done: true,
             max_ticks,
             exit_when_waiting: false,
+            stop: false,
+            reason: None,
         };
         assert_eq!(limits(&args(None, None), &cfg), (10, None));
         cfg.serve.interval_s = 3;

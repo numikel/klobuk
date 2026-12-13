@@ -1,3 +1,4 @@
+use klobuk_core::ports::LoopHost;
 use klobuk_core::*;
 use klobuk_runtime::FakeRuntime;
 
@@ -415,4 +416,30 @@ fn script_can_refuse_the_start_because_the_pane_shell_is_not_ready() {
         AgentState::Idle,
         "the next try works"
     );
+}
+
+#[test]
+fn the_fake_logs_what_the_loop_host_is_asked_and_can_be_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = FakeRuntime::new(dir.path().join("fake.json"));
+    let open = OpenWorkspace {
+        cwd: dir.path().to_path_buf(),
+        label: "klobuk loop: demo".into(),
+        env: vec![],
+    };
+    rt.script(serde_json::json!({ "open_workspace": [{"error": "unavailable"}] }))
+        .unwrap();
+    assert!(matches!(rt.open_workspace(&open), Err(RuntimeError::Io(_))));
+    let ws = rt.open_workspace(&open).unwrap();
+    rt.run_in_pane(&ws.pane_id, "klobuk", &["serve", "--dispatch"])
+        .unwrap();
+    rt.focus_workspace(&ws.workspace_id).unwrap();
+    assert!(matches!(
+        rt.focus_workspace("f:w99"),
+        Err(RuntimeError::NotFound(_))
+    ));
+    let log = rt.log();
+    let run = log.iter().find(|e| e.op == "run_in_pane").unwrap();
+    assert_eq!(run.args["program"], "klobuk");
+    assert_eq!(run.args["args"], serde_json::json!(["serve", "--dispatch"]));
 }

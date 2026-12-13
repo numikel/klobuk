@@ -269,7 +269,8 @@ when it has no scope at all (`no_scope`).
 Open Herdr, then in any pane:
 
 ```bash
-klobuk serve --dispatch --interval 30
+klobuk tui --serve                       # the TUI, and the loop in a Herdr workspace of its own
+klobuk serve --dispatch --interval 30    # or the loop alone, in this pane
 ```
 
 Every tick the orchestrator:
@@ -286,6 +287,37 @@ Without `--dispatch` the loop only watches and merges, and you start workers by 
 klobuk run start mp-3
 klobuk run start mp-3 --approve <inputs_hash>   # refuses if the plan changed since `klobuk run plan`
 ```
+
+#### Starting and stopping the loop from the TUI
+
+`klobuk tui --serve` makes sure a dispatching loop runs for this repository: it attaches to the one
+that runs, or starts `klobuk serve --dispatch` in a new Herdr workspace labelled `klobuk loop: <repo>`.
+The same start is the `S` key. The loop is not part of the TUI: quitting the TUI or closing its window
+stops nothing, and the next `klobuk tui` shows the loop as it is.
+
+| Key | What it does |
+| --- | --- |
+| `S` | Start the loop when none runs (never started, or stopped) |
+| `X` | Stop the loop. It asks why (default `stopped from the TUI`), and first asks `y`/`n` while work is in flight, naming what is left waiting |
+| `L` | Focus the loop's Herdr workspace, where its own output is (also after it stopped) |
+
+From a shell or a script, `klobuk serve --stop [--reason "usage limit: 5-hour window at 85%"]` is the
+same stop. It returns at once and exits 0, also when no loop runs. The loop finishes the step it is in:
+it starts no further worker or gate run, waits for a gate run in flight and records its result, then
+writes the reason and exits. Workers that are running keep running; the next loop verifies and merges
+their work. The header and the `LOOP` line of the Now view show the reason, and where the loop runs
+and in which mode (`dispatch` or `observe`).
+
+The workspace stays after the loop ends, so you can read its output. Each start opens a new one; close
+old ones in Herdr. When Herdr is not available the TUI says so and shows the command for a separate
+terminal; klobuk never starts a hidden background process instead. It does not start Herdr either.
+
+**One loop per repository.** A running loop holds a lock (`.factory/runs/serve.lock`) until its
+process ends, so a second start is refused whoever made the first: the TUI, the flag or a plain
+`klobuk serve`. The operating system drops the lock after a crash or a reboot, so the pulse left
+behind is shown as stopped and the next start takes over at once. A loop started by klobuk 0.2.0 or
+older holds no lock: its pulse counts as live until it is silent for a few minutes or its process is
+gone, and it cannot be stopped with `--stop` (press Ctrl+C in its terminal).
 
 `klobuk serve --once` runs a single tick, which is handy in scripts and tests. For an unattended
 run use `klobuk serve --dispatch --until-done [--max-ticks N] [--exit-when-waiting]`: the loop stops
@@ -331,7 +363,7 @@ alone can use both up. `klobuk serve` therefore keeps a reserve of each:
 
 When a window's use reaches 100 minus its reserve, the loop pauses. By default it goes on by itself
 once that window resets. With `limits.after_reset = "wait"` it stays paused past the reset until you
-stop it (Ctrl+C) and start `klobuk serve` again; a single `klobuk serve --once` does not resume it.
+stop it (`klobuk serve --stop`, or `X` in the TUI) and start `klobuk serve` again; a single `klobuk serve --once` does not resume it.
 During the pause it starts no worker or reviewer, sends no review findings,
 gate failure or conflict back to a worker, and sends no turn again after an API error.
 The merge queue goes on, because rebases, gates and merges use no account usage: an approved branch
@@ -428,7 +460,8 @@ klobuk run abort mp-3      # stop the worker, release the claim, keep the worktr
 TUI keys: `1`–`7` views (Now, Board, Agents, Inbox, Queue, Log, Config), `Tab`/`Shift+Tab` cycle,
 `j`/`k` move, `g`/`G` jump, `Enter` details, `a` answer, `s` start the selected ready issue,
 `m` enqueue for merge (in the Inbox: mark one issue read, `M` all), `f` focus the worker's pane,
-`v` re-verify a failed run, `x` abort, `t` tick, `?` every binding, `q` quit. The Now view is the
+`v` re-verify a failed run, `x` abort, `t` tick, `S`/`X`/`L` start, stop and focus the loop, `?`
+every binding, `q` quit. The Now view is the
 operator's desk: NEEDS YOU lists questions, blocked or stalled runs and failed merges, oldest
 first, each with its age and the one key that acts on it; RUNNING shows workers and reviewers
 with cost and elapsed time. Tick and worker start run in the background with a spinner. The
@@ -709,7 +742,8 @@ reported and never fatal.
 | `klobuk method list` / `validate <dir>` | Methodologies |
 | `klobuk gh sync [--dry-run]` | Mirror issues to GitHub |
 | `klobuk serve [--interval s] [--once] [--dispatch] [--until-done [--max-ticks N] [--exit-when-waiting]]` | The orchestrator loop; `--until-done` stops with `all_done` (exit 0), `max_ticks` (0) or `stuck` (3), and waits for you while something asks for you unless `--exit-when-waiting` |
-| `klobuk tui [--view board\|agents\|inbox\|queue\|log\|config] [--once]` | Terminal UI |
+| `klobuk serve --stop [--reason TEXT]` | Ask the running loop to stop after its current step |
+| `klobuk tui [--view board\|agents\|inbox\|queue\|log\|config] [--once] [--serve]` | Terminal UI; `--serve` first makes sure the loop runs |
 | `klobuk export [--out f] [--strict]` / `klobuk import <f> [--mode upsert\|replace]` | JSONL export and import; the export rewrites home paths to `~`, replaces the words of your private watch list with `[redacted]`, and warns about those words, e-mail addresses and secret-like strings; `--strict` exits 1 on a warning |
 | `klobuk hook pre-tool\|post-tool\|stop\|status` | Claude Code hooks (called by the worker's settings, not by you) |
 

@@ -18,6 +18,7 @@ pub enum Group {
     Inbox,
     Queue,
     Config,
+    Loop,
     /// Keys of an open window (typing, a question, a modal): in the footer while it is open, not on the
     /// help page, which describes the keys of the views.
     Window,
@@ -25,9 +26,10 @@ pub enum Group {
 
 impl Group {
     /// The groups of the help page, in order.
-    pub const PAGE: [Group; 6] = [
+    pub const PAGE: [Group; 7] = [
         Group::Everywhere,
         Group::NeedsYou,
+        Group::Loop,
         Group::Board,
         Group::Inbox,
         Group::Queue,
@@ -42,6 +44,7 @@ impl Group {
             Group::Inbox => "INBOX",
             Group::Queue => "QUEUE",
             Group::Config => "CONFIG",
+            Group::Loop => "THE LOOP",
             Group::Window => "WINDOWS",
         }
     }
@@ -218,6 +221,33 @@ pub const GLOBAL: &[Binding] = &[
         ANY,
         NORMAL,
         Hint,
+    ),
+    b(
+        "S",
+        "start loop",
+        "start it in its own Herdr workspace",
+        Group::Loop,
+        ANY,
+        NORMAL,
+        Slot::None,
+    ),
+    b(
+        "X",
+        "stop loop",
+        "stop it after its current step\n(asks why; confirms while work runs)",
+        Group::Loop,
+        ANY,
+        NORMAL,
+        Slot::None,
+    ),
+    b(
+        "L",
+        "loop pane",
+        "focus its Herdr workspace",
+        Group::Loop,
+        ANY,
+        NORMAL,
+        Slot::None,
     ),
     b("?", "help", "this page", Everywhere, ANY, NORMAL, Tail),
     b(

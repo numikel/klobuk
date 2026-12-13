@@ -21,6 +21,22 @@ pub use super::snapshot::unanswered_questions;
 /// How long a status message stays in the footer when no key is pressed.
 pub const STATUS_TTL: Duration = Duration::from_secs(4);
 
+/// The reason the stop key offers, and records when the line is left empty.
+pub const TUI_STOP_REASON: &str = "stopped from the TUI";
+
+/// How long a started loop has to show in the pulse before the TUI says it did not start.
+const START_TTL: Duration = Duration::from_secs(30);
+
+const NO_HERDR: &str = "Herdr is not available: run `klobuk serve --dispatch` in a separate terminal";
+
+/// A loop that was just started and has not written its pulse yet.
+#[derive(Debug, Clone)]
+struct Starting {
+    workspace_id: String,
+    /// When the app first saw the start (stamped in `advance`).
+    since: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum View {
     /// The operator's desk: what needs the human, what runs, what is next. The first view.
@@ -99,6 +115,12 @@ pub enum Action {
     Retry(IssueId),
     /// Load the comments and dependency status of an issue into `Snapshot::detail`.
     LoadDetail(IssueId),
+    /// Start `klobuk serve --dispatch` in a Herdr workspace of its own.
+    StartLoop,
+    /// Ask the loop to stop for this reason.
+    StopLoop(String),
+    /// Bring the Herdr workspace of the loop to the front.
+    FocusLoop(String),
 
     // ---- handled by the app itself ----
     /// Show a message in the footer.
@@ -170,6 +192,8 @@ pub struct App {
     /// The pane preview in the snapshot was carried over a store refresh; [`App::peek_wanted`] asks
     /// for it again. Cleared by [`App::set_pane_preview`].
     pane_stale: bool,
+    /// The loop this TUI started that has not shown in the pulse yet; no second start meanwhile.
+    starting: Option<Starting>,
 }
 
 impl App {
@@ -195,7 +219,16 @@ impl App {
             theme: Theme::default(),
             detail_stale: false,
             pane_stale: false,
+            starting: None,
         }
+    }
+
+    /// A loop was started in `workspace_id`; [`App::advance`] waits for its pulse.
+    pub fn loop_started(&mut self, workspace_id: String) {
+        self.starting = Some(Starting {
+            workspace_id,
+            since: None,
+        });
     }
 
     /// The window the keyboard talks to, or [`Mode::Normal`] when none is open.
@@ -207,6 +240,15 @@ impl App {
     /// A message is stamped the first time it is seen here, so setting `status` needs no clock.
     pub fn advance(&mut self, now: Duration) {
         self.clock = now;
+        if self.loop_runs() {
+            self.starting = None;
+        } else if let Some(starting) = &mut self.starting {
+            let since = *starting.since.get_or_insert(now);
+            if now.saturating_sub(since) >= START_TTL {
+                self.starting = None;
+                self.status = Some("the loop has not started; L shows its pane".into());
+            }
+        }
         // A key the answer overlay waits on that the pane never reflects (the dialog moved on without
         // it, or the key did nothing): give up and say so, so the overlay takes keys again.
         if let Some(Mode::Answer { walk, .. }) = self.overlays.last_mut() {
@@ -334,6 +376,71 @@ impl App {
         }
     }
 
+    fn loop_runs(&self) -> bool {
+        self.snap.serve.as_ref().is_some_and(|i| i.state.is_running())
+    }
+
+    /// `S`: start the loop when none runs.
+    fn start_key(&self) -> Action {
+        if self.loop_runs() {
+            return Action::Status("the loop already runs; X stops it, L shows its pane".into());
+        }
+        if let Some(starting) = &self.starting {
+            return Action::Status(format!(
+                "the loop is starting in Herdr workspace {}; L shows it",
+                starting.workspace_id
+            ));
+        }
+        if self.snap.runtime_ok == Some(false) {
+            return Action::Status(NO_HERDR.into());
+        }
+        Action::StartLoop
+    }
+
+    /// `X`: stop the running loop. It asks for the reason, and first whether to stop at all while work is
+    /// in flight.
+    fn stop_key(&self) -> Action {
+        let Some(info) = self.snap.serve.as_ref().filter(|i| i.state.is_running()) else {
+            return Action::Status("the loop is not running; nothing to stop".into());
+        };
+        if let Some(reason) = &info.stopping {
+            return Action::Status(format!("the loop is already stopping: {reason}"));
+        }
+        let ask = Action::OpenInput {
+            prompt: "why stop the loop".into(),
+            buf: TUI_STOP_REASON.into(),
+            target: InputTarget::StopReason,
+        };
+        match self.snap.left_waiting() {
+            Some(left) => Action::Confirm {
+                what: format!("stop the loop? {left}"),
+                then: Box::new(ask),
+            },
+            None => ask,
+        }
+    }
+
+    /// `L`: the workspace of the loop, the one just started first, else the one its pulse names (which
+    /// keeps the output of a loop that stopped).
+    fn focus_key(&self) -> Action {
+        if self.snap.runtime_ok == Some(false) {
+            return Action::Status("Herdr is not available: the loop's pane cannot be focused".into());
+        }
+        let info = self.snap.serve.as_ref();
+        let workspace = self
+            .starting
+            .as_ref()
+            .map(|s| s.workspace_id.clone())
+            .or_else(|| info.and_then(|i| i.workspace_id.clone()));
+        match workspace {
+            Some(ws) => Action::FocusLoop(ws),
+            None if self.loop_runs() => {
+                Action::Status("the loop runs in a terminal outside Herdr; there is no pane to focus".into())
+            }
+            None => Action::Status("the loop has no pane; S starts it in one".into()),
+        }
+    }
+
     /// Next (`step == 1`) or previous (`step == -1`) view, wrapping around.
     fn cycle_view(&mut self, step: isize) {
         let n = View::ALL.len() as isize;
@@ -433,6 +540,9 @@ impl App {
             }
             KeyCode::Char('R') => Action::Refresh,
             KeyCode::Char('t') => self.dispatch(Action::Tick),
+            KeyCode::Char('S') => self.dispatch(self.start_key()),
+            KeyCode::Char('X') => self.dispatch(self.stop_key()),
+            KeyCode::Char('L') => self.dispatch(self.focus_key()),
             KeyCode::Char(c @ '1'..='7') => {
                 self.view = View::ALL[(c as u8 - b'1') as usize];
                 Action::None

@@ -19,6 +19,9 @@
 //! While such a change is pending, `wait` really waits for it (up to its timeout), like Herdr's
 //! `agent wait`; without one it answers at once, as before.
 //!
+//! A scripted `open_workspace` entry `{"error":"…"}` is a runtime that cannot be reached: no workspace
+//! is made.
+//!
 //! A scripted `start_agent` entry `{"error":"pane_busy"}` is Herdr's `agent_pane_busy` refusal: the
 //! shell of a freshly created pane is not ready yet. It registers no agent.
 
@@ -26,6 +29,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use klobuk_core::ports::LoopHost;
 use klobuk_core::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,6 +61,8 @@ struct Agent {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Script {
+    #[serde(default)]
+    open_workspace: VecDeque<Value>,
     #[serde(default)]
     start_agent: VecDeque<Value>,
     #[serde(default)]
@@ -129,6 +135,9 @@ impl FakeRuntime {
     pub fn script(&self, v: Value) -> Result<(), RuntimeError> {
         let mut st = self.load()?;
         let s: Script = serde_json::from_value(v).map_err(io)?;
+        if !s.open_workspace.is_empty() {
+            st.script.open_workspace = s.open_workspace;
+        }
         if !s.start_agent.is_empty() {
             st.script.start_agent = s.start_agent;
         }
@@ -196,6 +205,11 @@ impl AgentRuntime for FakeRuntime {
     fn open_workspace(&self, r: &OpenWorkspace) -> Result<WorkspaceRef, RuntimeError> {
         let args = json!({ "cwd": r.cwd.to_string_lossy(), "label": r.label, "env": r.env });
         self.with("open_workspace", args, |st| {
+            if let Some(v) = st.script.open_workspace.pop_front() {
+                if let Some(why) = v.get("error").and_then(Value::as_str) {
+                    return Err(RuntimeError::Io(format!("{why} (fake)")));
+                }
+            }
             st.next_ws += 1;
             let ws = format!("f:w{}", st.next_ws);
             let pane = format!("f:p{}", st.next_ws);
@@ -435,5 +449,24 @@ impl AgentRuntime for FakeRuntime {
             json!({ "title": title, "body": body, "sound": sound }),
             |_| Ok(()),
         )
+    }
+}
+
+impl LoopHost for FakeRuntime {
+    fn run_in_pane(&self, pane_id: &str, program: &str, args: &[&str]) -> Result<(), RuntimeError> {
+        let logged = json!({ "pane_id": pane_id, "program": program, "args": args });
+        self.with("run_in_pane", logged, |_| Ok(()))
+    }
+
+    fn focus_workspace(&self, workspace_id: &str) -> Result<(), RuntimeError> {
+        self.with("focus_workspace", json!({ "workspace_id": workspace_id }), |st| {
+            if st.workspaces.contains_key(workspace_id) {
+                Ok(())
+            } else {
+                Err(RuntimeError::NotFound(format!(
+                    "workspace {workspace_id} not found"
+                )))
+            }
+        })
     }
 }

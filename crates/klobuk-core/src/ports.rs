@@ -8,6 +8,7 @@ use crate::error::{ClaimError, StoreError};
 use crate::ids::IssueId;
 use crate::model::*;
 use crate::run::{MergeItem, MergePatch, NewRun, Run, RunPatch};
+use crate::runtime::{AgentRuntime, RuntimeError};
 
 /// How `import_jsonl` treats existing rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,4 +130,14 @@ pub trait IssueStore: Send + Sync {
     /// FIFO by id.
     fn merge_queue(&self) -> Result<Vec<MergeItem>, StoreError>;
     fn update_merge(&self, id: i64, p: &MergePatch) -> Result<MergeItem, StoreError>;
+}
+
+/// A runtime that can also run the loop of `klobuk serve` in a terminal of its own, outside the process
+/// that asks for it (`AgentRuntime::open_workspace` makes the terminal).
+pub trait LoopHost: AgentRuntime {
+    /// Types `program args…` into the shell of the pane and submits it. `args` are typed as they are;
+    /// only `program`, a path, is quoted for the shell.
+    fn run_in_pane(&self, pane_id: &str, program: &str, args: &[&str]) -> Result<(), RuntimeError>;
+    /// Brings the workspace to the front.
+    fn focus_workspace(&self, workspace_id: &str) -> Result<(), RuntimeError>;
 }

@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
+use klobuk_core::ports::LoopHost;
 use klobuk_core::*;
+use klobuk_runtime::herdr::shell_line;
 use klobuk_runtime::{Exec, ExecOutput, HerdrRuntime};
 
 /// Returns canned outputs in order and records every invocation.
@@ -307,4 +309,55 @@ fn read_accepts_json_envelope_too_and_fails_on_error_exit() {
         rt.read(&handle(), 10).unwrap_err(),
         RuntimeError::NotFound(_)
     ));
+}
+
+// `herdr pane run` prints nothing on success (seen live, 0.9.5), so no envelope is asked of it.
+#[test]
+fn run_in_pane_types_the_command_and_takes_silence_for_success() {
+    let rec = Recording::new(vec![
+        (0, "", ""),
+        (
+            1,
+            "",
+            r#"{"error":{"code":"pane_not_found","message":"pane w3D:p9 not found"},"id":"cli:pane:run"}"#,
+        ),
+        (2, "", "usage: herdr pane run <pane_id> <command>"),
+    ]);
+    let rt = HerdrRuntime::with_exec("herdr", &rec);
+    rt.run_in_pane("w3D:p1", "klobuk", &["serve", "--dispatch"])
+        .unwrap();
+    assert_eq!(
+        rec.calls()[0],
+        ["pane", "run", "w3D:p1", "klobuk serve --dispatch"]
+    );
+    let e = rt.run_in_pane("w3D:p9", "klobuk", &[]).unwrap_err();
+    assert!(matches!(e, RuntimeError::NotFound(_)), "{e}");
+    let e = rt.run_in_pane("w3D:p1", "klobuk", &[]).unwrap_err();
+    assert!(e.to_string().contains("exited 2"), "{e}");
+}
+
+#[test]
+fn the_command_line_is_quoted_only_when_the_shell_needs_it() {
+    let args = ["serve", "--dispatch"];
+    // plain path: the same line works in PowerShell and in a POSIX shell
+    assert_eq!(
+        shell_line(r"C:\tools\klobuk.exe", &args, true),
+        "C:/tools/klobuk.exe serve --dispatch"
+    );
+    assert_eq!(
+        shell_line(r"C:\My Tools\o'neil\klobuk.exe", &args, true),
+        "& 'C:/My Tools/o''neil/klobuk.exe' serve --dispatch"
+    );
+    assert_eq!(
+        shell_line("/opt/my tools/o'neil/klobuk", &args, false),
+        r"'/opt/my tools/o'\''neil/klobuk' serve --dispatch"
+    );
+}
+
+#[test]
+fn focus_workspace_asks_herdr_for_that_workspace() {
+    let rec = Recording::new(vec![(0, OK, "")]);
+    let rt = HerdrRuntime::with_exec("herdr", &rec);
+    rt.focus_workspace("w3D").unwrap();
+    assert_eq!(rec.calls()[0], ["workspace", "focus", "w3D"]);
 }

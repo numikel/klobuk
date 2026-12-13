@@ -2837,3 +2837,166 @@ fn a_held_prompt_for_a_pane_that_is_gone_is_handed_to_the_human() {
         .collect();
     assert_eq!(told.len(), 1, "once: {comments:?}");
 }
+
+// ---- stopping the loop and keeping it single (asf-245) ----
+
+const BRAKE_REASON: &str = "usage limit: 5-hour window at 85%";
+
+fn tui_frame(repo: &Repo) -> String {
+    repo.ok(&["tui", "--once"])["frame"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn serve_stop_ends_a_live_loop_and_its_reason_is_shown() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    // ten minutes between ticks: the loop has to notice the request while it sleeps
+    let live = LiveServe::start(&repo, &["serve", "--dispatch", "--interval", "600"]);
+
+    let res = repo.ok(&["serve", "--stop", "--reason", BRAKE_REASON]);
+    assert_eq!(res["stop_requested"], true, "{res}");
+
+    let (lines, stderr) = live.finish();
+    let last = &lines.last().expect("the loop says why it ends")["result"];
+    assert_eq!(last["reason"], BRAKE_REASON, "{lines:?}\n{stderr}");
+    let pulse = pulse_now(&repo);
+    assert_eq!(pulse["stop_reason"], BRAKE_REASON, "{pulse}");
+    assert!(pulse["stopped_at"].is_string(), "{pulse}");
+    let frame = tui_frame(&repo);
+    assert!(frame.lines().next().unwrap().contains("LOOP STOPPED"), "{frame}");
+    assert!(frame.contains(BRAKE_REASON), "{frame}");
+    assert!(!frame.contains("without a reason"), "{frame}");
+}
+
+#[test]
+fn serve_stop_without_a_reason_records_the_default_one() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    let live = LiveServe::start(&repo, &["serve", "--dispatch", "--interval", "1"]);
+    repo.ok(&["serve", "--stop"]);
+    live.finish();
+    assert_eq!(
+        pulse_now(&repo)["stop_reason"],
+        "stopped with `klobuk serve --stop`"
+    );
+}
+
+#[test]
+fn serve_stop_without_a_loop_says_so_and_leaves_nothing_behind() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let res = repo.ok(&["serve", "--stop"]);
+    assert_eq!(res["stop_requested"], false, "{res}");
+    assert!(!repo.path().join(".factory/runs/serve.stop.json").exists());
+    let out = repo.klobuk().args(["serve", "--stop"]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("no loop is running"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn serve_stop_flag_combinations_are_usage_errors() {
+    let repo = Repo::initialised();
+    for args in [
+        &["serve", "--stop", "--dispatch"][..],
+        &["serve", "--stop", "--once"][..],
+        &["serve", "--stop", "--until-done"][..],
+        &["serve", "--reason", "x"][..],
+    ] {
+        let out = repo.klobuk().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn a_second_loop_is_refused_and_the_pulse_of_a_killed_loop_is_taken_over_at_once() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    let live = LiveServe::start(&repo, &["serve", "--dispatch", "--interval", "600"]);
+
+    let (code, error, message) = repo.err(&["serve", "--dispatch"]);
+    assert_eq!((code, error.as_str()), (3, "conflict"), "{message}");
+    assert!(
+        message.contains("another `klobuk serve` loop") && message.contains("klobuk serve --stop"),
+        "{message}"
+    );
+
+    // killed like by a crash: the pulse stays fresh and names no stop
+    live.stop();
+    let pulse = pulse_now(&repo);
+    assert!(pulse["stopped_at"].is_null(), "{pulse}");
+    assert!(
+        tui_frame(&repo).contains("LOOP STOPPED"),
+        "told apart from a live loop"
+    );
+
+    let out = repo
+        .klobuk()
+        .args(["serve", "--until-done", "--max-ticks", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("left no stop reason"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_loop_records_the_herdr_pane_it_runs_in() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let mut in_herdr = repo.klobuk();
+    in_herdr
+        .env("HERDR_ENV", "1")
+        .env("HERDR_WORKSPACE_ID", "w7")
+        .env("HERDR_PANE_ID", "w7:p1");
+    assert!(in_herdr
+        .args(["serve", "--until-done"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let pulse = pulse_now(&repo);
+    assert_eq!(
+        (&pulse["workspace_id"], &pulse["pane_id"]),
+        (&"w7".into(), &"w7:p1".into())
+    );
+
+    let mut outside = repo.klobuk();
+    outside.env_remove("HERDR_ENV").env("HERDR_WORKSPACE_ID", "w7");
+    assert!(outside
+        .args(["serve", "--until-done"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(pulse_now(&repo)["workspace_id"].is_null());
+}
+
+#[test]
+fn a_stop_waits_for_the_gate_run_in_flight_and_records_its_result() {
+    let g = gated(HOLD_GATE, "[\"merge\"]", false);
+    queued_item(&g.repo, "src/**", "src/a.rs");
+    let mut live = LiveServe::start(&g.repo, &LOOP);
+    assert_eq!(live.first["result"]["gate_run"]["gate"], "hold", "{}", live.first);
+
+    g.repo.ok(&["serve", "--stop", "--reason", BRAKE_REASON]);
+    live.wait_until(|_| pulse_now(&g.repo)["stopping"] == BRAKE_REASON);
+    assert!(live.running(), "the gate run is not cut off");
+    assert_eq!(queue_states(&g), [MergeState::Gating]);
+
+    g.release();
+    let (lines, stderr) = live.finish();
+    assert_eq!(
+        lines.last().unwrap()["result"]["reason"],
+        BRAKE_REASON,
+        "{lines:?}\n{stderr}"
+    );
+    assert_eq!(queue_states(&g), [MergeState::Merged], "{stderr}");
+    assert_eq!(g.runs().len(), 1, "the gate ran once and its result counted");
+}

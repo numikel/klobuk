@@ -2,6 +2,7 @@ mod common;
 
 use common::{git, Repo};
 use klobuk_core::{now_rfc3339, IssueStore, MergePatch, MergeState, RunPatch, RunState};
+use klobuk_runtime::FakeRuntime;
 use klobuk_store::SqliteStore;
 
 fn fake_repo() -> Repo {
@@ -596,7 +597,8 @@ fn tui_once_without_a_pulse_says_the_loop_is_not_running_everywhere() {
     );
     let board = tui_once_view(&repo, "board");
     assert!(
-        line_with(&board, 3).contains("the loop is not running — start it: klobuk serve --dispatch"),
+        line_with(&board, 3)
+            .contains("the loop is not running — start it: press S or run klobuk serve --dispatch"),
         "{board}"
     );
 }
@@ -609,7 +611,7 @@ fn tui_once_shows_why_a_stopped_loop_stopped_in_the_header_and_the_banner() {
     assert!(line_with(&board, 0).contains("LOOP STOPPED"), "{board}");
     let banner = line_with(&board, 3);
     assert!(
-        banner.contains("max_ticks (633) — start it again: klobuk serve --dispatch"),
+        banner.contains("max_ticks (633) — start it again: press S or run klobuk serve --dispatch"),
         "{board}"
     );
     // a pulse that just went silent without a stop is "without a reason"
@@ -728,4 +730,78 @@ fn tui_once_now_says_why_a_finishing_run_waits_and_what_a_verifying_run_runs() {
         .find(|l| l.contains("gate beta running"))
         .expect(&text);
     assert!(verifying.contains("✓ alpha 2 s"), "{verifying}");
+}
+
+// ---- `tui --serve` (asf-245) ----
+
+/// What the fake runtime was asked, as `(op, args)`; `[]` when it was never asked anything.
+fn runtime_calls(repo: &Repo) -> Vec<(String, serde_json::Value)> {
+    FakeRuntime::new(repo.path().join(".factory/fake-runtime.json"))
+        .log()
+        .into_iter()
+        .map(|e| (e.op, e.args))
+        .collect()
+}
+
+#[test]
+fn tui_serve_starts_a_dispatching_loop_in_a_workspace_of_its_own() {
+    let repo = fake_repo();
+    let res = repo.ok(&["tui", "--once", "--serve"]);
+    let note = res["loop"].as_str().unwrap();
+    assert!(note.contains("starting the loop in Herdr workspace"), "{note}");
+
+    let calls = runtime_calls(&repo);
+    let open = &calls.iter().find(|(op, _)| op == "open_workspace").unwrap().1;
+    let name = repo.path().file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        open["label"].as_str().unwrap().starts_with("klobuk loop: ")
+            && open["label"].as_str().unwrap().ends_with(&name),
+        "the label names the repository"
+    );
+    let run = &calls.iter().find(|(op, _)| op == "run_in_pane").unwrap().1;
+    assert_eq!(run["args"], serde_json::json!(["serve", "--dispatch"]));
+    assert!(run["program"].as_str().unwrap().contains("klobuk"));
+}
+
+#[test]
+fn tui_serve_attaches_to_the_loop_that_runs() {
+    let repo = fake_repo();
+    // what a running loop holds and writes
+    let _lock = klobuk_store::serve_pulse::acquire_lock(repo.path())
+        .unwrap()
+        .expect("no other loop");
+    live_loop(&repo);
+    let res = repo.ok(&["tui", "--once", "--serve"]);
+    let note = res["loop"].as_str().unwrap();
+    assert!(note.contains("attached to the running loop"), "{note}");
+    assert!(
+        runtime_calls(&repo).iter().all(|(op, _)| op != "open_workspace"),
+        "no second loop"
+    );
+}
+
+#[test]
+fn tui_serve_without_a_reachable_runtime_names_the_command_and_starts_nothing() {
+    let repo = fake_repo();
+    FakeRuntime::new(repo.path().join(".factory/fake-runtime.json"))
+        .script(serde_json::json!({ "open_workspace": [{"error": "no server"}] }))
+        .unwrap();
+    let res = repo.ok(&["tui", "--once", "--serve"]);
+    let note = res["loop"].as_str().unwrap();
+    assert!(
+        note.contains("Herdr is not available")
+            && note.contains("klobuk serve --dispatch")
+            && note.contains("separate terminal"),
+        "{note}"
+    );
+    assert!(runtime_calls(&repo).iter().all(|(op, _)| op != "run_in_pane"));
+    assert!(!repo.path().join(".factory/runs/serve.json").exists());
+}
+
+#[test]
+fn tui_without_the_flag_starts_nothing() {
+    let repo = fake_repo();
+    let res = repo.ok(&["tui", "--once"]);
+    assert!(res.get("loop").is_none(), "{res}");
+    assert!(runtime_calls(&repo).iter().all(|(op, _)| op != "open_workspace"));
 }

@@ -85,6 +85,7 @@ mod frame;
 mod help;
 mod inbox;
 mod log;
+mod loop_keys;
 mod loop_state;
 // `now` is the imported view, so the module that tests the one-row-per-issue rule has another name
 #[path = "now.rs"]

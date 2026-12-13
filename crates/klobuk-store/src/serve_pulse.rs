@@ -4,10 +4,16 @@
 //! The file lives in `.factory/runs/` (already ignored by git, so it never dirties main). A clean stop
 //! writes `stopped_at` and the reason; a loop that was killed or crashed leaves a pulse that simply goes
 //! stale, which [`judge`] reports as "stopped without a reason".
+//!
+//! A running loop also holds [`LoopLock`], an exclusive SQLite lock on `serve.lock`. The system drops it
+//! when the process ends, however it ends, so a lock nobody holds tells a crash or a reboot apart from a
+//! loop that is merely slow ([`liveness`]). `klobuk serve --stop` leaves a [`StopRequest`] that the loop
+//! reads between its steps.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -15,6 +21,14 @@ use time::OffsetDateTime;
 /// Directory (under `.factory/`) and file name of the pulse.
 const RUNS_DIR: &str = "runs";
 pub const PULSE_FILE: &str = "serve.json";
+/// The empty database whose exclusive lock a running loop holds.
+const LOCK_FILE: &str = "serve.lock";
+/// The stop that was asked for and not yet carried out.
+const STOP_FILE: &str = "serve.stop.json";
+/// How long taking the lock waits for someone who is only looking at it ([`lock_held`]).
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest stop reason that is kept, in characters.
+pub const MAX_REASON: usize = 160;
 
 /// A pulse older than this many intervals is stale ...
 pub const STALE_AFTER_INTERVALS: u64 = 3;
@@ -78,6 +92,17 @@ pub struct Pulse {
     /// The line that says the loop is paused for the usage limits; `None` while it is not.
     #[serde(default)]
     pub paused: Option<String>,
+    /// The loop holds [`LoopLock`]; `false` in the pulse of a klobuk that did not take it yet.
+    #[serde(default)]
+    pub lock: bool,
+    /// The reason of a stop the loop has accepted and is finishing its step for.
+    #[serde(default)]
+    pub stopping: Option<String>,
+    /// The Herdr workspace and pane the loop runs in; `None` in a terminal outside Herdr.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub pane_id: Option<String>,
     /// Set by a clean stop only.
     pub stopped_at: Option<String>,
     /// `all_done`, `max_ticks`, `stuck`, `interrupted` or `error: <message>`.
@@ -97,6 +122,10 @@ impl Pulse {
             ticks: 0,
             waiting: Vec::new(),
             paused: None,
+            lock: false,
+            stopping: None,
+            workspace_id: None,
+            pane_id: None,
             stopped_at: None,
             stop_reason: None,
         }
@@ -126,6 +155,7 @@ impl Pulse {
         self.stop_reason = Some(reason.into());
         self.waiting.clear();
         self.paused = None;
+        self.stopping = None;
     }
 }
 
@@ -263,19 +293,20 @@ impl LoopState {
     /// One line with the reason and the fix; `None` while the loop runs. `waiting` names what a `stuck`
     /// loop waits for (`asf-7 waits for your answer`), when the caller knows it.
     pub fn banner(&self, mode_hint: ServeMode, waiting: Option<&str>) -> Option<String> {
+        self.banner_with(restart_command(mode_hint), waiting)
+    }
+
+    /// [`LoopState::banner`] with another way to start the loop than the command (`press S`).
+    pub fn banner_with(&self, fix: &str, waiting: Option<&str>) -> Option<String> {
         match self {
             LoopState::Running { .. } => None,
-            LoopState::NeverStarted => Some(format!(
-                "the loop is not running — start it: {}",
-                restart_command(mode_hint)
-            )),
+            LoopState::NeverStarted => Some(format!("the loop is not running — start it: {fix}")),
             LoopState::Stopped {
                 reason,
                 age_s,
                 max_ticks,
                 ticks,
             } => {
-                let fix = restart_command(mode_hint);
                 let ago = fmt_age(*age_s);
                 Some(match reason.as_deref() {
                     None => format!(
@@ -303,8 +334,12 @@ impl LoopState {
     /// The long form of [`LoopState::banner`] for a window: what the state means and what to do.
     /// `None` while the loop runs.
     pub fn explain(&self, mode_hint: ServeMode, waiting: Option<&str>) -> Option<String> {
-        let headline = self.banner(mode_hint, waiting)?;
-        let fix = restart_command(mode_hint);
+        self.explain_with(restart_command(mode_hint), waiting)
+    }
+
+    /// [`LoopState::explain`] with another way to start the loop than the command.
+    pub fn explain_with(&self, fix: &str, waiting: Option<&str>) -> Option<String> {
+        let headline = self.banner_with(fix, waiting)?;
         let meaning = match self {
             LoopState::Running { .. } => return None,
             LoopState::NeverStarted => {
@@ -327,6 +362,114 @@ impl LoopState {
     }
 }
 
+/// Held by the running loop for its whole life; see [`acquire_lock`].
+pub struct LoopLock {
+    /// Its open transaction is the lock: closing the connection (or the process ending) releases it.
+    _conn: Connection,
+}
+
+fn runs_file(root: &Path, name: &str) -> PathBuf {
+    root.join(".factory").join(RUNS_DIR).join(name)
+}
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
+/// Takes the lock of the one loop of this repository; `Ok(None)` when a running loop holds it.
+pub fn acquire_lock(root: &Path) -> Result<Option<LoopLock>, String> {
+    let path = runs_file(root, LOCK_FILE);
+    let fail = |e: rusqlite::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let conn = Connection::open(&path).map_err(fail)?;
+    conn.busy_timeout(LOCK_WAIT).map_err(fail)?;
+    match conn.execute_batch("BEGIN EXCLUSIVE") {
+        Ok(()) => Ok(Some(LoopLock { _conn: conn })),
+        Err(e) if is_busy(&e) => Ok(None),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+/// Whether a running loop holds the lock; `None` when it cannot be told. Looking only reads, so any
+/// number of lookers can look at once, and it costs no child process (unlike [`pid_alive`]).
+pub fn lock_held(root: &Path) -> Option<bool> {
+    let path = runs_file(root, LOCK_FILE);
+    if !path.exists() {
+        return Some(false);
+    }
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
+    conn.busy_timeout(std::time::Duration::ZERO).ok()?;
+    match conn.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master; ROLLBACK") {
+        Ok(()) => Some(false),
+        Err(e) if is_busy(&e) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// The state of the loop of the repository at `root`: [`judge`], except that for a loop that holds the
+/// lock the lock decides, at any age. `pid_alive` only counts for a pulse without it.
+pub fn liveness(
+    root: &Path,
+    pulse: Option<&Pulse>,
+    now: OffsetDateTime,
+    pid_alive: Option<bool>,
+) -> LoopState {
+    let Some(p) = pulse.filter(|p| p.lock && p.stopped_at.is_none()) else {
+        return judge(pulse, now, pid_alive);
+    };
+    match lock_held(root) {
+        Some(true) => LoopState::Running {
+            mode: p.mode,
+            age_s: seconds_between(now, &p.last_tick_at).unwrap_or(0),
+            waiting: p.waiting.clone(),
+            paused: p.paused.clone(),
+        },
+        Some(false) => LoopState::Stopped {
+            reason: None,
+            age_s: seconds_between(now, &p.last_tick_at).unwrap_or(0),
+            ticks: p.ticks,
+            max_ticks: p.max_ticks,
+        },
+        None => judge(pulse, now, pid_alive),
+    }
+}
+
+/// `klobuk serve --stop`: asks the loop with process id `pid` to stop for `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopRequest {
+    pub pid: u32,
+    pub reason: String,
+}
+
+pub fn request_stop(root: &Path, request: &StopRequest) -> std::io::Result<()> {
+    write_json(&runs_file(root, STOP_FILE), request)
+}
+
+/// The pending stop request; `None` when there is none or it cannot be read yet.
+pub fn read_stop_request(root: &Path) -> Option<StopRequest> {
+    let raw = std::fs::read_to_string(runs_file(root, STOP_FILE)).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+pub fn clear_stop_request(root: &Path) {
+    let _ = std::fs::remove_file(runs_file(root, STOP_FILE));
+}
+
+/// A typed stop reason as it is stored and shown: one line of at most [`MAX_REASON`] characters without
+/// control characters; `default` when nothing is left.
+pub fn clean_reason(raw: &str, default: &str) -> String {
+    let words: Vec<&str> = raw
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.join(" ") {
+        line if line.is_empty() => default.to_string(),
+        line => line.chars().take(MAX_REASON).collect(),
+    }
+}
+
 /// `.factory/runs/serve.json` of the repository at `root`.
 pub fn pulse_path(root: &Path) -> PathBuf {
     root.join(".factory").join(RUNS_DIR).join(PULSE_FILE)
@@ -346,15 +489,18 @@ pub fn read(root: &Path) -> Result<Option<Pulse>, String> {
 
 /// Writes the pulse atomically (temp file, then rename), UTF-8 without BOM, LF.
 pub fn write(root: &Path, pulse: &Pulse) -> std::io::Result<()> {
-    let path = pulse_path(root);
+    write_json(&pulse_path(root), pulse)
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    let mut text = serde_json::to_string_pretty(pulse).map_err(std::io::Error::other)?;
+    let mut text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
     text.push('\n');
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    std::fs::rename(&tmp, path)
 }
 
 /// Whether process `pid` exists. `None` when it cannot be told.
@@ -677,5 +823,98 @@ mod tests {
     #[test]
     fn this_process_is_alive() {
         assert_eq!(pid_alive(std::process::id()), Some(true));
+    }
+
+    #[test]
+    fn a_held_lock_refuses_a_second_loop_and_a_dropped_one_frees_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(lock_held(dir.path()), Some(false), "no loop ever ran");
+        let lock = acquire_lock(dir.path()).unwrap().expect("free");
+        assert_eq!(lock_held(dir.path()), Some(true));
+        assert_eq!(lock_held(dir.path()), Some(true), "looking takes nothing away");
+        assert!(acquire_lock(dir.path()).unwrap().is_none(), "second loop");
+        drop(lock);
+        assert_eq!(lock_held(dir.path()), Some(false));
+        assert!(acquire_lock(dir.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_loop_that_holds_the_lock_is_judged_by_the_lock_not_by_the_age_of_its_pulse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pulse(10);
+        p.lock = true;
+        // a fresh pulse and nobody holds the lock: a crash or a reboot, stopped at once
+        assert_eq!(
+            liveness(dir.path(), Some(&p), at(1), Some(true)),
+            LoopState::Stopped {
+                reason: None,
+                age_s: 1,
+                ticks: 0,
+                max_ticks: Some(600)
+            }
+        );
+        let lock = acquire_lock(dir.path()).unwrap().expect("free");
+        // silent far beyond the limit, but its process still holds the lock: alive
+        assert!(liveness(dir.path(), Some(&p), at(100_000), None).is_running());
+        // a recorded stop wins over a lock that is still held (the loop is on its way out)
+        p.stop("max_ticks", &ts(1));
+        assert!(!liveness(dir.path(), Some(&p), at(2), None).is_running());
+        drop(lock);
+    }
+
+    #[test]
+    fn a_pulse_of_an_older_klobuk_is_still_judged_by_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = pulse(10);
+        assert!(!p.lock);
+        assert!(liveness(dir.path(), Some(&p), at(5), None).is_running());
+        assert!(!liveness(dir.path(), Some(&p), at(100_000), None).is_running());
+        assert_eq!(liveness(dir.path(), None, at(0), None), LoopState::NeverStarted);
+    }
+
+    #[test]
+    fn a_stop_request_round_trips_and_is_gone_after_clearing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_stop_request(dir.path()), None);
+        let request = StopRequest {
+            pid: 41,
+            reason: "usage limit".into(),
+        };
+        request_stop(dir.path(), &request).unwrap();
+        assert_eq!(read_stop_request(dir.path()), Some(request));
+        clear_stop_request(dir.path());
+        assert_eq!(read_stop_request(dir.path()), None);
+    }
+
+    #[test]
+    fn a_stop_reason_is_one_bounded_line_and_never_empty() {
+        assert_eq!(
+            clean_reason("  usage limit \n at 85%\t", "d"),
+            "usage limit at 85%"
+        );
+        assert_eq!(clean_reason("a\u{1b}[31mb", "d"), "a [31mb");
+        assert_eq!(
+            clean_reason("   ", "stopped from the TUI"),
+            "stopped from the TUI"
+        );
+        assert_eq!(clean_reason(&"x".repeat(500), "d").chars().count(), MAX_REASON);
+    }
+
+    #[test]
+    fn the_banner_and_the_explanation_take_the_way_to_start_again() {
+        let stopped = LoopState::Stopped {
+            reason: Some("usage limit: 5-hour window at 85%".into()),
+            age_s: 38 * 60,
+            ticks: 4,
+            max_ticks: None,
+        };
+        assert_eq!(
+            stopped.banner_with("press S", None).unwrap(),
+            "the loop stopped 38 min ago: usage limit: 5-hour window at 85% — start it again: press S"
+        );
+        assert!(stopped
+            .explain_with("press S", None)
+            .unwrap()
+            .ends_with("Start it again: press S"));
     }
 }

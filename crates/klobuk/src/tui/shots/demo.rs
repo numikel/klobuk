@@ -280,13 +280,18 @@ pub fn snapshot() -> Snapshot {
             updated_at: NOW.into(),
         }),
         serve: Some(LoopInfo {
-            state: LoopState::Running {
-                mode: ServeMode::Dispatch,
-                age_s: 4,
-                waiting: Vec::new(),
-                paused: None,
-            },
-            mode: ServeMode::Dispatch,
+            pid: Some(4120),
+            workspace_id: Some("w4".into()),
+            pane_id: Some("w4:p1".into()),
+            ..LoopInfo::new(
+                LoopState::Running {
+                    mode: ServeMode::Dispatch,
+                    age_s: 4,
+                    waiting: Vec::new(),
+                    paused: None,
+                },
+                ServeMode::Dispatch,
+            )
         }),
         limits: Some(LimitsLine {
             shorter: Vec::new(),

@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use klobuk_store::serve_pulse::{LoopState, ServeMode};
+
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -18,7 +20,7 @@ use ratatui::{Frame, Terminal};
 use super::app::{App, View};
 use super::bindings::{footer_hints, Binding};
 use super::overlays::{self, Mode, Screen};
-use super::snapshot::{trunc, Need, NeedSource, Snapshot};
+use super::snapshot::{trunc, LoopInfo, Need, NeedSource, Snapshot};
 use super::theme::{Mark, Theme};
 
 /// Smallest terminal the views are laid out for; below it one centred line says so.
@@ -37,9 +39,46 @@ pub fn rule(width: u16, theme: &Theme) -> Paragraph<'static> {
     Paragraph::new(Line::styled("─".repeat(width as usize), theme.dim()))
 }
 
+/// What the header adds to the loop segment: where the loop runs and in which mode, or why it stopped,
+/// cut to `room` columns. Empty when there is no pulse to say it, or no room.
+fn loop_detail(info: &LoopInfo, room: usize) -> String {
+    if info.pid.is_none() {
+        return String::new();
+    }
+    let text = match &info.state {
+        LoopState::Stopped {
+            reason: Some(reason), ..
+        } => {
+            // shorter than this, a cut reason says nothing
+            if room < 12 {
+                return String::new();
+            }
+            return trunc(&format!(": {reason}"), room);
+        }
+        LoopState::Running { mode, .. } => {
+            let place = if info.workspace_id.is_some() {
+                "herdr"
+            } else {
+                "terminal"
+            };
+            match mode {
+                // the segment says `loop observe` already
+                ServeMode::Observe if info.state.header() == "loop observe" => format!(" ({place})"),
+                _ => format!(" ({}, {place})", mode.as_str()),
+            }
+        }
+        _ => return String::new(),
+    };
+    if super::snapshot::text_width(&text) > room {
+        String::new()
+    } else {
+        text
+    }
+}
+
 /// The header: repo, branch, runtime health, workers, queue, how many things need the human and the
-/// background action that runs (with a spinner).
-fn header_line(app: &App) -> Line<'static> {
+/// background action that runs (with a spinner). `width` is what the loop's detail may fill.
+fn header_line(app: &App, width: usize) -> Line<'static> {
     let (s, t) = (&app.snap, &app.theme);
     let counts = s.run_counts();
     let runtime = match s.runtime_ok {
@@ -54,16 +93,24 @@ fn header_line(app: &App) -> Line<'static> {
         runtime,
     ];
     // right after the runtime so a narrow terminal never cuts it off
+    let mut loop_span = None;
     if let Some(info) = &s.serve {
         spans.push(Span::raw(" · "));
+        let stopping = info.stopping.is_some() && info.state.is_running();
         // alive but idle on the owner or paused for the usage limits is warn too: nothing moves
-        let held = info.state.is_waiting() || info.state.pause_line().is_some();
+        let held = stopping || info.state.is_waiting() || info.state.pause_line().is_some();
         let style = if info.state.is_running() && !held {
             t.dim()
         } else {
             t.warn()
         };
-        spans.push(Span::styled(info.state.header(), style));
+        let segment = if stopping {
+            "loop stopping".to_string()
+        } else {
+            info.state.header()
+        };
+        loop_span = Some((spans.len(), info));
+        spans.push(Span::styled(segment, style));
     }
     spans.push(Span::raw(format!(
         " · workers {}/{}",
@@ -86,6 +133,12 @@ fn header_line(app: &App) -> Line<'static> {
     if let Some(label) = &app.busy {
         spans.push(Span::raw(" · "));
         spans.push(Span::styled(format!("{} {label}…", spinner(app.clock)), t.busy()));
+    }
+    // last, so that it only takes the columns nothing else needs
+    if let Some((at, info)) = loop_span {
+        let used: usize = spans.iter().map(Span::width).sum();
+        let detail = loop_detail(info, width.saturating_sub(used));
+        spans[at].content.to_mut().push_str(&detail);
     }
     Line::from(spans)
 }
@@ -289,7 +342,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     // one column of it is the leading blank
     let second = limits_row(&app.snap, &app.theme, usize::from(area.width) - 1);
     let rows = split(area, second.is_some(), has_banner(&app.snap, app.view));
-    frame.render_widget(Paragraph::new(header_line(app)), rows.header);
+    frame.render_widget(
+        Paragraph::new(header_line(app, usize::from(area.width))),
+        rows.header,
+    );
     if let (Some((line, style)), Some(r)) = (second, rows.limits) {
         let line = trunc(&format!(" {line}"), area.width as usize);
         frame.render_widget(Paragraph::new(Line::styled(line, style)), r);
