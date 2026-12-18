@@ -2249,7 +2249,8 @@ fn the_loop_runs_a_verification_again_once_when_a_gate_was_stopped_by_the_infras
     let g = gated(STOPPED_ONCE_GATE, "[\"verify\"]", false);
     let cfg = g.repo.path().join(".factory/config.toml");
     let mut s = std::fs::read_to_string(&cfg).unwrap();
-    s.push_str("timeout_s = 1\n");
+    // the rerun has to pass: room to start Python on a loaded machine
+    s.push_str("timeout_s = 10\n");
     std::fs::write(&cfg, s).unwrap();
     let a = finished_worker(&g.repo, "src/**", "src/a.rs");
     // a few ticks at most: the rerun is the same verification, picked up by the next call

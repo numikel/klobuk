@@ -2640,8 +2640,9 @@ fn an_outage_the_agent_got_over_starts_the_count_again() {
 
 // ---- a gate stopped by the infrastructure is not a code failure (asf-158) ----
 
-/// A gate that is stopped by its 1 s timeout for as many runs as the log has lines below `stops`, then passes.
-fn stopped_gate(f: &F, stops: usize) -> PathBuf {
+/// A gate that is stopped by its timeout for as many runs as the log has lines below `stops`, then
+/// passes. A run that has to pass needs a `timeout_s` with room to start Python on a loaded machine.
+fn stopped_gate(f: &F, stops: usize, timeout_s: u64) -> PathBuf {
     let dir = f.repo.path().join(".factory");
     let script = dir.join("stopped_gate.py");
     std::fs::write(
@@ -2657,7 +2658,7 @@ fn stopped_gate(f: &F, stops: usize) -> PathBuf {
     let cfg = f.repo.path().join(".factory/config.toml");
     let mut s = std::fs::read_to_string(&cfg).unwrap();
     s.push_str(&format!(
-        "\n[[gate]]\nname = \"flaky\"\ncmd = ['python', '{}', '{}']\ntimeout_s = 1\n",
+        "\n[[gate]]\nname = \"flaky\"\ncmd = ['python', '{}', '{}']\ntimeout_s = {timeout_s}\n",
         fwd(&script),
         fwd(&log)
     ));
@@ -2681,7 +2682,7 @@ fn rerun_events(f: &F) -> usize {
 #[test]
 fn a_gate_stopped_by_the_infrastructure_is_run_again_once_and_a_pass_succeeds() {
     let f = setup();
-    let log = stopped_gate(&f, 1);
+    let log = stopped_gate(&f, 1, 10);
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
     let res = watch_once(&f);
@@ -2696,7 +2697,7 @@ fn a_gate_stopped_by_the_infrastructure_is_run_again_once_and_a_pass_succeeds() 
 #[test]
 fn a_second_infrastructure_stop_blocks_the_issue_and_says_so() {
     let f = setup();
-    let log = stopped_gate(&f, 99);
+    let log = stopped_gate(&f, 99, 1);
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
     let res = watch_once(&f);
