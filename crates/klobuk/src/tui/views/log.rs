@@ -22,7 +22,7 @@ use crate::tui::snapshot::{move_selection, offset_of, parse_time, text_width, tr
 use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
-use crate::worker::RUN_VERIFIED;
+use crate::worker::{PROMPT_RESUBMITTED, PROMPT_UNSENT, RUN_VERIFIED};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -251,6 +251,15 @@ fn find_merge(snap: &Snapshot, merge_id: i64) -> Option<&MergeItem> {
         .iter()
         .chain(&snap.merged_today)
         .find(|m| m.id == merge_id)
+}
+
+/// Which prompt a `run.prompt_*` event is about.
+fn prompt_name(e: &Event) -> &'static str {
+    if text(e, "what") == Some("start") {
+        "start prompt"
+    } else {
+        "prompt"
+    }
 }
 
 /// `worker started · <model> · <session name>`.
@@ -536,6 +545,19 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             Sym::Working,
             "worker started",
             &[some("second attempt after a start timeout")],
+        ),
+        PROMPT_RESUBMITTED => said(
+            Sym::Working,
+            format!("{} was still in the input; pressed Enter again", prompt_name(e)),
+            &[],
+        ),
+        PROMPT_UNSENT => said(
+            Sym::Failed,
+            format!(
+                "{} stayed in the input after a second Enter; it was not submitted",
+                prompt_name(e)
+            ),
+            &[],
         ),
         "run.state" => run_state(snap, idx, e),
         "run.stop" | "claim.taken" | "claim.released" => None,

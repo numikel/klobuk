@@ -197,6 +197,36 @@ fn a_failed_verification_shows_the_first_line_of_the_reason() {
 }
 
 #[test]
+fn a_prompt_left_in_the_input_is_told_in_plain_words() {
+    let at = |seq, kind: &str, what: &str| {
+        ev(
+            seq,
+            NOW,
+            kind,
+            Some("asf-24"),
+            serde_json::json!({ "what": what }),
+        )
+    };
+    let s = log_desk(vec![
+        at(4, "run.prompt_unsent", "prompt"),
+        at(3, "run.prompt_resubmitted", "prompt"),
+        at(2, "run.prompt_unsent", "start"),
+        at(1, "run.prompt_resubmitted", "start"),
+    ]);
+    let lines = lines(&s);
+    let said = [
+        "prompt stayed in the input after a second Enter; it was not submitted",
+        "prompt was still in the input; pressed Enter again",
+        "start prompt stayed in the input after a second Enter; it was not submitted",
+        "start prompt was still in the input; pressed Enter again",
+    ];
+    for (line, want) in lines.iter().zip(said) {
+        assert!(line.ends_with(want), "{lines:?}");
+    }
+    assert_eq!(lines.len(), 4, "{lines:?}");
+}
+
+#[test]
 fn a_start_retry_replaces_the_first_started_line() {
     let s = log_desk(vec![
         ev(

@@ -129,7 +129,15 @@ fn start_happy_path_creates_worktree_files_workspace_and_agent() {
     let ops: Vec<&str> = log.iter().map(|e| e.op.as_str()).collect();
     assert_eq!(
         ops,
-        ["health", "open_workspace", "report", "start_agent", "prompt"],
+        // the last read confirms from the pane that the prompt left the input box
+        [
+            "health",
+            "open_workspace",
+            "report",
+            "start_agent",
+            "prompt",
+            "read"
+        ],
         "{ops:?}"
     );
     let env = &log[1].args["env"];
@@ -871,6 +879,117 @@ fn a_grant_that_cannot_be_applied_sends_no_keys() {
     assert_eq!(active_run(&f).state, RunState::Blocked);
 }
 
+/// The payloads of the events of `kind`, oldest first.
+fn event_payloads(f: &F, kind: &str) -> Vec<serde_json::Value> {
+    store(f)
+        .events_since(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .map(|e| e.payload)
+        .collect()
+}
+
+#[test]
+fn start_leaves_a_prompt_that_left_the_input_alone() {
+    // the prompt is in the history, the input box under it is empty
+    let f = setup();
+    let rule = "─".repeat(40);
+    fake(&f)
+        .script(serde_json::json!({ "screen": format!("● Reading the brief.\n{rule}\n❯ \n{rule}\n  ? for shortcuts") }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 0);
+    assert!(event_payloads(&f, "run.prompt_resubmitted").is_empty());
+}
+
+#[test]
+fn start_presses_enter_again_for_a_prompt_left_in_the_input_while_the_agent_reads_working() {
+    let f = setup();
+    start_window(&f, 1_000);
+    fake(&f)
+        .script(serde_json::json!({ "prompt": [{"unsent": true}] }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 1);
+    assert_eq!(count_op(&f, "prompt"), 1, "the prompt is never typed twice");
+    assert_eq!(
+        event_payloads(&f, "run.prompt_resubmitted"),
+        [serde_json::json!({ "what": "start" })]
+    );
+    assert!(event_payloads(&f, "run.prompt_unsent").is_empty());
+    assert!(no_blocker(&f));
+}
+
+#[test]
+fn start_presses_no_key_for_an_input_box_that_clears_within_the_state_lag() {
+    let f = setup();
+    start_window(&f, 5_000);
+    fake(&f)
+        .script(serde_json::json!({ "prompt": [{"unsent": true, "lag_ms": 1200}] }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 0);
+    assert!(event_payloads(&f, "run.prompt_resubmitted").is_empty());
+}
+
+#[test]
+fn start_fails_when_the_prompt_never_leaves_the_input() {
+    let f = setup();
+    start_window(&f, 1_000);
+    fake(&f)
+        .script(serde_json::json!({ "prompt": [{"unsent": true, "swallow_enter": 99}] }))
+        .unwrap();
+    let (code, ecode, msg) = f.repo.err(&["run", "start", &f.issue]);
+    assert_eq!((code, ecode.as_str()), (1, "blocked"), "{msg}");
+    assert!(msg.contains("still in the input"), "{msg}");
+    assert_eq!(enters(&f), 1, "one more Enter, not a burst");
+    assert_eq!(event_payloads(&f, "run.prompt_resubmitted").len(), 1);
+    assert_eq!(
+        event_payloads(&f, "run.prompt_unsent"),
+        [serde_json::json!({ "what": "start" })]
+    );
+    assert_eq!(active_run(&f).state, RunState::Blocked);
+    assert!(!no_blocker(&f));
+}
+
+#[test]
+fn a_reply_left_in_the_input_gets_a_second_enter() {
+    let f = setup();
+    start_window(&f, 1_000);
+    f.repo.ok(&["run", "start", &f.issue]);
+    fake(&f)
+        .script(serde_json::json!({ "prompt": [{"unsent": true}] }))
+        .unwrap();
+    f.repo.ok(&["run", "reply", &f.issue, "keep the old name"]);
+    assert_eq!(enters(&f), 1);
+    assert_eq!(
+        event_payloads(&f, "run.prompt_resubmitted"),
+        [serde_json::json!({ "what": "prompt" })]
+    );
+}
+
+#[test]
+fn a_reply_that_never_leaves_the_input_is_reported() {
+    let f = setup();
+    start_window(&f, 1_000);
+    f.repo.ok(&["run", "start", &f.issue]);
+    fake(&f)
+        .script(serde_json::json!({ "prompt": [{"unsent": true, "swallow_enter": 99}] }))
+        .unwrap();
+    let (code, ecode, msg) = f.repo.err(&["run", "reply", &f.issue, "keep the old name"]);
+    assert_eq!((code, ecode.as_str()), (1, "blocked"), "{msg}");
+    assert!(msg.contains("still in the input"), "{msg}");
+    assert_eq!(
+        event_payloads(&f, "run.prompt_unsent"),
+        [serde_json::json!({ "what": "prompt" })]
+    );
+    assert_eq!(active_run(&f).state, RunState::Working);
+}
+
 #[test]
 fn start_recovers_from_stalled_kickoff_by_pressing_enter() {
     let f = setup();
@@ -1115,7 +1234,7 @@ fn start_presses_the_submit_key_when_the_input_box_wrapped_the_kickoff_line() {
         "─".repeat(70),
     );
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "stalled"}], "screen": box_screen }))
+        .script(serde_json::json!({ "prompt": [{"error": "stalled", "box": box_screen}] }))
         .unwrap();
     let res = f.repo.ok(&["run", "start", &f.issue]);
     assert_eq!(res["run"]["state"], "working", "{res}");

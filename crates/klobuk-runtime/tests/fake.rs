@@ -241,6 +241,47 @@ fn script_can_swallow_the_first_enters_after_a_failed_prompt() {
 }
 
 #[test]
+fn script_can_report_a_prompt_as_taken_while_the_text_stays_in_the_input_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = FakeRuntime::new(dir.path().join("fake.json"));
+    rt.script(serde_json::json!({ "prompt": [{"unsent": true, "swallow_enter": 1}] }))
+        .unwrap();
+    let h = started(&rt, dir.path());
+    let info = rt.prompt(&h, "go", &[AgentState::Working], 1).unwrap();
+    assert_eq!(info.state, AgentState::Working, "the state says it was taken");
+    let rule = "─".repeat(40);
+    let boxed = format!("{rule}\n❯ go\n{rule}");
+    assert_eq!(
+        rt.read(&h, 10).unwrap(),
+        boxed,
+        "only the input box holds the text"
+    );
+    rt.send_keys(&h, &["enter"]).unwrap();
+    assert_eq!(rt.read(&h, 10).unwrap(), boxed, "the first Enter is swallowed");
+    rt.send_keys(&h, &["enter"]).unwrap();
+    let screen = rt.read(&h, 10).unwrap();
+    assert!(!screen.contains("❯ go"), "{screen}");
+    assert!(
+        screen.contains("> go"),
+        "the text is in the history now: {screen}"
+    );
+}
+
+#[test]
+fn script_can_let_the_input_box_clear_by_itself_a_little_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = FakeRuntime::new(dir.path().join("fake.json"));
+    rt.script(serde_json::json!({ "prompt": [{"unsent": true, "lag_ms": 150}] }))
+        .unwrap();
+    let h = started(&rt, dir.path());
+    rt.prompt(&h, "go", &[AgentState::Working], 1).unwrap();
+    assert!(rt.read(&h, 10).unwrap().contains("❯ go"));
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let screen = rt.read(&h, 10).unwrap();
+    assert!(!screen.contains("❯ go") && screen.contains("> go"), "{screen}");
+}
+
+#[test]
 fn script_start_timeout_registers_the_agent_anyway() {
     let dir = tempfile::tempdir().unwrap();
     let rt = FakeRuntime::new(dir.path().join("fake.json"));

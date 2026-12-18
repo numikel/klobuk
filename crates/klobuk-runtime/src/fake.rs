@@ -12,6 +12,14 @@
 //! A scripted `prompt` entry `{"error":"stalled"|"timeout"}` types the text but does not submit it;
 //! `"swallow_enter": N` makes the input box ignore the first N Enters that follow.
 //!
+//! A scripted `prompt` entry `{"unsent": true}` is the opposite: the call succeeds and reports the
+//! agent as taken (`working`), yet the text never left the input box. `read` then ends on that box
+//! (two rules around `❯ <text>`) until an Enter submits it (`swallow_enter` applies here too), or,
+//! with `"lag_ms": N`, until the box clears by itself N ms later.
+//!
+//! `"box": "…"` in an `unsent` or error entry is how the pane draws that input box (wrapped lines,
+//! borders). Unlike `screen`, it is gone once the text is submitted.
+//!
 //! Herdr reports a state change late (up to ~90 s observed live), so the fake can lag too: a `prompt`
 //! entry with `"lag_ms": N` means the submission inside the prompt call did take effect, but the agent
 //! reports `working` only N ms later (nothing is left in the input box, no Enter is needed);
@@ -54,6 +62,15 @@ struct Agent {
     /// Epoch ms at which a submission that already took effect becomes visible as `working`.
     #[serde(default)]
     working_at_ms: Option<u64>,
+    /// The input box as the bottom of the pane draws it, while the text has not left it.
+    #[serde(default)]
+    input_box: Option<String>,
+    /// Text that joins the history when it leaves the box (the error path has echoed it already).
+    #[serde(default)]
+    unsent_text: Option<String>,
+    /// Epoch ms at which that box clears by itself.
+    #[serde(default)]
+    input_left_at_ms: Option<u64>,
     pane_id: String,
     workspace_id: String,
     screen: String,
@@ -181,8 +198,20 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// The input box empties and the text moves into the history: the prompt was submitted.
+fn submit_input(a: &mut Agent) {
+    a.input_box = None;
+    a.input_left_at_ms = None;
+    if let Some(text) = a.unsent_text.take() {
+        a.screen.push_str(&format!("\n> {text}\n"));
+    }
+}
+
 /// Makes a lagging state change visible once its time has come.
 fn settle(a: &mut Agent) {
+    if a.input_left_at_ms.is_some_and(|t| now_ms() >= t) {
+        submit_input(a);
+    }
     if a.working_at_ms.is_some_and(|t| now_ms() >= t) {
         a.working_at_ms = None;
         a.info.state = AgentState::Working;
@@ -252,6 +281,9 @@ impl AgentRuntime for FakeRuntime {
                 swallow_enter: 0,
                 enter_lag_ms: 0,
                 working_at_ms: None,
+                input_box: None,
+                unsent_text: None,
+                input_left_at_ms: None,
                 pane_id: r.pane_id.clone(),
                 workspace_id,
                 screen,
@@ -302,7 +334,20 @@ impl AgentRuntime for FakeRuntime {
         self.with("prompt", args, |st| {
             let scripted = st.script.prompt.pop_front();
             let a = agent_mut(st, &h.name)?;
-            a.screen.push_str(&format!("\n> {text}\n"));
+            let drawn = scripted
+                .as_ref()
+                .and_then(|v| v["box"].as_str())
+                .map(str::to_string);
+            if let Some(v) = scripted.as_ref().filter(|v| v["unsent"].as_bool() == Some(true)) {
+                let rule = "─".repeat(40);
+                a.input_box = Some(drawn.unwrap_or_else(|| format!("{rule}\n❯ {text}\n{rule}")));
+                a.unsent_text = Some(text.to_string());
+                a.swallow_enter = v["swallow_enter"].as_u64().map_or(0, |n| n as u32);
+                a.input_left_at_ms = v["lag_ms"].as_u64().map(|lag| now_ms() + lag);
+            } else {
+                a.screen.push_str(&format!("\n> {text}\n"));
+                a.input_box = drawn;
+            }
             if let Some(v) = scripted.as_ref().filter(|v| v.get("error").is_some()) {
                 // text landed in the input box but Enter was not accepted; `swallow_enter` makes the
                 // box ignore that many further Enters too
@@ -386,10 +431,18 @@ impl AgentRuntime for FakeRuntime {
             // the scripted `screen` acts as the live display, appended to what the agent accumulated
             let live = st.script.screen.clone();
             let a = agent_mut(st, &h.name)?;
+            settle(a);
             let mut screen = a.screen.clone();
             if !live.is_empty() && !screen.ends_with(&live) {
                 screen.push('\n');
                 screen.push_str(&live);
+            }
+            // the input box is the lowest thing on a pane
+            if let Some(drawn) = &a.input_box {
+                if !screen.is_empty() {
+                    screen.push('\n');
+                }
+                screen.push_str(drawn);
             }
             let all: Vec<&str> = screen.lines().collect();
             let start = all.len().saturating_sub(lines as usize);
@@ -400,10 +453,13 @@ impl AgentRuntime for FakeRuntime {
     fn send_keys(&self, h: &AgentHandle, keys: &[&str]) -> Result<(), RuntimeError> {
         self.with("send_keys", json!({ "name": h.name, "keys": keys }), |st| {
             let a = agent_mut(st, &h.name)?;
-            if a.pending_enter && keys.contains(&"enter") {
+            if keys.contains(&"enter") && (a.pending_enter || a.input_box.is_some()) {
                 if a.swallow_enter > 0 {
                     a.swallow_enter -= 1;
-                } else {
+                    return Ok(());
+                }
+                submit_input(a);
+                if a.pending_enter {
                     a.pending_enter = false;
                     if a.enter_lag_ms > 0 {
                         a.working_at_ms = Some(now_ms() + a.enter_lag_ms);

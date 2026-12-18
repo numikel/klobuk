@@ -43,6 +43,18 @@ const KICKOFF_PROBE_CHARS: usize = 40;
 /// `start_timeout_ms`), and how often.
 const PANE_BUSY_WAIT_MS: u64 = 15_000;
 const PANE_BUSY_POLL_MS: u64 = 500;
+/// How long a typed prompt that is nowhere on the pane may take to be drawn (capped by
+/// `start_timeout_ms`), and how often the pane is read while a prompt is being confirmed.
+const PROMPT_DRAW_MS: u64 = 2_000;
+const PROMPT_POLL_MS: u64 = 500;
+
+/// Event for a typed prompt that still stood in the input box after the state lag: Enter was pressed
+/// again. Its payload has `what`: `start` (the start prompt) or `prompt` (typed into a running session).
+pub const PROMPT_RESUBMITTED: &str = "run.prompt_resubmitted";
+
+/// Event for a prompt that is still in the input box after that second Enter: it was not submitted.
+/// Same payload as [`PROMPT_RESUBMITTED`].
+pub const PROMPT_UNSENT: &str = "run.prompt_unsent";
 
 pub struct Worker<'a> {
     pub ctx: &'a Ctx,
@@ -931,6 +943,59 @@ fn dense(t: &str) -> String {
         .collect()
 }
 
+// ---- is a typed prompt still in the input box -----------------------------------------------------
+
+/// Where a typed prompt is, as far as the pane text tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    /// In the input box: not submitted.
+    Held,
+    /// On the pane, outside the input box.
+    Left,
+    /// Nowhere on the pane: not drawn yet, scrolled away or covered.
+    Unseen,
+}
+
+/// An edge of the input box. The top one may carry the session name.
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with(['─', '╭', '╰']) && line.contains("───")
+}
+
+/// What stands in Claude Code's input box: the lines between the two lowest rules, when the first of
+/// them starts with the prompt mark. `None`: the pane shows no input box.
+fn input_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let bottom = lines.iter().rposition(|l| is_rule(l))?;
+    let top = lines[..bottom].iter().rposition(|l| is_rule(l))?;
+    let mut inside = lines[top + 1..bottom].iter().map(|l| unframed(l));
+    let first = inside.next()?.strip_prefix(['>', '❯'])?;
+    Some(std::iter::once(first).chain(inside).collect())
+}
+
+/// Where `text`, typed into the pane, is now. The box holds it when it shows the text (wrapped lines
+/// compare equal) or the placeholder Claude Code puts there for a long paste. A short text counts only
+/// when it is all that stands there, so that it is not found inside other text.
+fn input_state(screen: &str, text: &str) -> Input {
+    let typed = dense(text);
+    let probe: String = typed.chars().take(KICKOFF_PROBE_CHARS).collect();
+    if let Some(boxed) = input_box(screen).map(|b| dense(&b)) {
+        let held = if typed.chars().count() < KICKOFF_PROBE_CHARS {
+            boxed == typed
+        } else {
+            boxed.contains(&probe)
+        };
+        if held || boxed.starts_with("[Pastedtext#") {
+            return Input::Held;
+        }
+    }
+    if dense(screen).contains(&probe) {
+        Input::Left
+    } else {
+        Input::Unseen
+    }
+}
+
 /// The first three digits of `rest` say a 5xx status (`529 {"type":"overloaded_error"...}`).
 fn is_server_error(rest: &str) -> bool {
     let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -1699,6 +1764,10 @@ impl<'a> Worker<'a> {
         };
         let agent = self
             .send_kickoff(&handle, &l.kick)
+            .and_then(|a| {
+                self.confirm_submitted(&run, &handle, &l.kick, "start")
+                    .map(|()| a)
+            })
             .map_err(|e| give_up(&run, &handle, e))?;
         let run = store.update_run(
             &run.id,
@@ -1923,6 +1992,69 @@ impl<'a> Worker<'a> {
         let screen = dense(&screen);
         let probe: String = dense(text).chars().take(KICKOFF_PROBE_CHARS).collect();
         screen.is_empty() || screen.contains(&probe)
+    }
+
+    /// Confirms from the pane text that a typed prompt was submitted. The agent state does not prove
+    /// it: it has read `working` while the start prompt still stood in the input box. A prompt that
+    /// stays there gets Enter once more; one that stays even then is a `Timeout`. `what` is the payload
+    /// of the events (see [`PROMPT_RESUBMITTED`]).
+    fn confirm_submitted(
+        &self,
+        run: &Run,
+        h: &AgentHandle,
+        text: &str,
+        what: &str,
+    ) -> Result<(), RuntimeError> {
+        if self.input_clears(h, text) {
+            return Ok(());
+        }
+        self.rt.send_keys(h, &["enter"])?;
+        self.prompt_event(PROMPT_RESUBMITTED, run, what);
+        if self.input_clears(h, text) {
+            return Ok(());
+        }
+        self.prompt_event(PROMPT_UNSENT, run, what);
+        let name = if what == "start" { "start prompt" } else { "prompt" };
+        Err(RuntimeError::Timeout(format!(
+            "the {name} is still in the input after a second Enter; it was not submitted"
+        )))
+    }
+
+    /// Reads the pane until `text` is out of the input box; `false` when it still stands there after
+    /// the state lag the start flow waits out (`KICKOFF_FIRST_WINDOW_MS`, capped by
+    /// `start_timeout_ms`). A pane that cannot be read proves nothing, so it gets no key either.
+    fn input_clears(&self, h: &AgentHandle, text: &str) -> bool {
+        let budget = self.ctx.config.worker.start_timeout_ms;
+        let held_for = Duration::from_millis(budget.min(KICKOFF_FIRST_WINDOW_MS));
+        let drawn_in = Duration::from_millis(budget.min(PROMPT_DRAW_MS));
+        let began = Instant::now();
+        loop {
+            let Ok(screen) = self.rt.read(h, 60) else {
+                return true;
+            };
+            let state = input_state(&screen, text);
+            let limit = match state {
+                Input::Left => return true,
+                Input::Unseen => drawn_in,
+                Input::Held => held_for,
+            };
+            let left = limit.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return state != Input::Held;
+            }
+            thread::sleep(left.min(Duration::from_millis(PROMPT_POLL_MS)));
+        }
+    }
+
+    /// A line for the Log. A store that cannot take it must not fail a prompt that was typed.
+    fn prompt_event(&self, kind: &str, run: &Run, what: &str) {
+        let _ = self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({ "what": what }),
+        });
     }
 
     /// `start_agent` timed out: Herdr's startup detection gave up, but the agent may still be coming
@@ -2257,9 +2389,10 @@ impl<'a> Worker<'a> {
             .rt
             .prompt(&h, text, &[], self.ctx.config.worker.prompt_timeout_ms)
         {
-            Ok(_) | Err(RuntimeError::Timeout(_)) | Err(RuntimeError::Stalled(_)) => Ok(()),
-            Err(e) => Err(rt_err(e)),
+            Ok(_) | Err(RuntimeError::Timeout(_)) | Err(RuntimeError::Stalled(_)) => {}
+            Err(e) => return Err(rt_err(e)),
         }
+        self.confirm_submitted(run, &h, text, "prompt").map_err(rt_err)
     }
 
     /// The newest QUESTION to the human on `issue` that nobody has answered: the one whose dialog is on
@@ -2316,7 +2449,7 @@ impl<'a> Worker<'a> {
     /// would answer that dialog instead of reaching Claude.
     pub fn send_back(&self, id: &IssueId, text: &str, why: &str) -> Result<Run, AppError> {
         let (run, h) = self.reachable(id)?;
-        self.deliver(&h, text)?;
+        self.deliver(&run, &h, text)?;
         self.reopen(&run, why)
     }
 
@@ -2340,7 +2473,7 @@ impl<'a> Worker<'a> {
         Ok((run, h))
     }
 
-    fn deliver(&self, h: &AgentHandle, text: &str) -> Result<(), AppError> {
+    fn deliver(&self, run: &Run, h: &AgentHandle, text: &str) -> Result<(), AppError> {
         match self.rt.prompt(
             h,
             text,
@@ -2352,7 +2485,7 @@ impl<'a> Worker<'a> {
             Err(RuntimeError::Stalled(_)) => self.rt.send_keys(h, &["enter"]).map_err(rt_err)?,
             Err(e) => return Err(rt_err(e)),
         }
-        Ok(())
+        self.confirm_submitted(run, h, text, "prompt").map_err(rt_err)
     }
 
     fn reopen(&self, run: &Run, why: &str) -> Result<Run, AppError> {
@@ -2407,7 +2540,7 @@ impl<'a> Worker<'a> {
         let held = self.ctx.pause().is_some();
         let sent = self.reachable(id).and_then(|(run, h)| {
             if !held {
-                self.deliver(&h, &prompt)?;
+                self.deliver(&run, &h, &prompt)?;
             }
             self.reopen(&run, &why)
         });
@@ -2476,7 +2609,7 @@ impl<'a> Worker<'a> {
             actor: Some(LANE_ORCHESTRATOR.into()),
             payload: json!({}),
         })?;
-        let result = match self.deliver(h, prompt) {
+        let result = match self.deliver(run, h, prompt) {
             Ok(()) => String::new(),
             Err(e) => {
                 self.blocker(
@@ -3064,7 +3197,9 @@ impl<'a> Worker<'a> {
         // written before the send: a crash in it must not turn into a resend on every tick
         self.api_event(API_RESEND, run, &end.error, n, what, false)?;
         let sent = if end.input.is_empty() {
-            self.send_kickoff(h, &text).map(|_| ())
+            let kind = if what == "kickoff" { "start" } else { "prompt" };
+            self.send_kickoff(h, &text)
+                .and_then(|_| self.confirm_submitted(run, h, &text, kind))
         } else {
             self.rt.send_keys(h, &["enter"])
         };
@@ -3155,7 +3290,8 @@ impl<'a> Worker<'a> {
             json!({ "message": end.line, "tool_calls": run.tool_calls }),
         )?;
         let sent = if end.input.is_empty() {
-            self.send_kickoff(h, LIMIT_CONTINUE).map(|_| ())
+            self.send_kickoff(h, LIMIT_CONTINUE)
+                .and_then(|_| self.confirm_submitted(run, h, LIMIT_CONTINUE, "prompt"))
         } else {
             self.rt.send_keys(h, &["enter"])
         };
@@ -4183,6 +4319,78 @@ mod tests {
             rt: Box::new(FakeRuntime::new(fake_path(fx))),
             vcs: GitCli,
         }
+    }
+
+    // ---- is the typed prompt still in the input box ----
+
+    const PROMPT: &str = "Start asf-1: read .factory/runs/asf-1/brief.md and follow it.";
+
+    /// A pane that ends on Claude Code's input box holding `lines`, under `history`.
+    fn pane(history: &str, lines: &str) -> String {
+        let rule = "─".repeat(72);
+        format!("{history}\n{rule}\n{lines}\n{rule}\n  ? for shortcuts")
+    }
+
+    #[test]
+    fn a_prompt_in_the_input_box_is_held() {
+        for screen in [
+            pane("● Ready.", &format!("❯ {PROMPT}")),
+            // the top rule can carry the session name
+            format!("──────────── asf-1-add-greeting ──\n❯\u{a0}{PROMPT}\n{}", "─".repeat(40)),
+            // wrapped mid-word inside a drawn box
+            "╭──────────────╮\n│ > Start asf-1: read .factory/runs/asf-1/bri │\n│   ef.md and follow it.  │\n╰──────────────╯".to_string(),
+        ] {
+            assert_eq!(input_state(&screen, PROMPT), Input::Held, "{screen}");
+        }
+        // Claude Code folds a long paste into a placeholder
+        let folded = pane("", "❯ [Pasted text #1 +3 lines]");
+        assert_eq!(input_state(&folded, "fix these:\n- a\n- b\n- c"), Input::Held);
+        assert_eq!(input_state(&pane("", "❯ yes"), "yes"), Input::Held);
+    }
+
+    #[test]
+    fn a_prompt_seen_only_outside_the_input_box_has_left() {
+        for screen in [
+            pane(&format!("❯ {PROMPT}\n\n● Reading the brief."), "❯ "),
+            pane(&format!("> {PROMPT}"), "❯ Try \"fix the lint errors\""),
+            // no input box at all: a dialog took its place, or the pane is a bare transcript
+            format!("> {PROMPT}\nDo you want to proceed?\n ❯ 1. Yes\n   2. No"),
+        ] {
+            assert_eq!(input_state(&screen, PROMPT), Input::Left, "{screen}");
+        }
+        // a short reply is not found inside whatever else stands in the box
+        let typing = pane("> ok", "❯ look at this first");
+        assert_eq!(input_state(&typing, "ok"), Input::Left);
+    }
+
+    #[test]
+    fn a_prompt_that_is_nowhere_on_the_pane_is_unseen() {
+        for screen in [String::new(), pane("● Ready.", "❯ ")] {
+            assert_eq!(input_state(&screen, PROMPT), Input::Unseen, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_reviewer_whose_prompt_never_leaves_the_input_counts_as_not_started() {
+        let mut fx = fixture();
+        fx.ctx.config.worker.start_timeout_ms = 200;
+        FakeRuntime::new(fake_path(&fx))
+            .script(json!({ "prompt": [{"unsent": true, "swallow_enter": 99}] }))
+            .unwrap();
+
+        let err = worker(&fx)
+            .start_review(&fx.issue, &fx.run)
+            .err()
+            .expect("no start");
+
+        assert!(err.message.contains("still in the input"), "{}", err.message);
+        let review = &reviews(&fx)[0];
+        assert_eq!(review.status, Status::Cancelled);
+        let runs = fx.ctx.store.runs(Some(&review.id), false).unwrap();
+        assert_eq!(runs.last().unwrap().state, RunState::Failed);
+        let log = FakeRuntime::new(fake_path(&fx)).log();
+        assert_eq!(log.iter().filter(|e| e.op == "send_keys").count(), 1);
+        assert!(log.iter().any(|e| e.op == "close_workspace"));
     }
 
     fn reviews(fx: &Fx) -> Vec<Issue> {
