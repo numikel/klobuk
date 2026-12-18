@@ -120,10 +120,12 @@ fn paths_in(s: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut after = after.trim();
-    // a bold label (`**Files:** a`) closes right after the colon, or after the last path
+    // a bold label (`**Files:** a`) closes right after the colon, or after the last path;
+    // a `**` followed by `/` is a glob (`**Files: **/*.rs**`), not the closing marker
     if label.matches("**").count() % 2 == 1 {
         after = after
             .strip_prefix("**")
+            .filter(|rest| !rest.starts_with('/'))
             .or_else(|| after.strip_suffix("**"))
             .unwrap_or(after);
     }
@@ -165,6 +167,30 @@ fn numbers_in(s: &str) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Label for checkboxes that have no heading above them.
+const NO_HEADING: &str = "(no heading)";
+
+/// Opens a section in `ignored`: the checkboxes that follow are counted under `heading`.
+fn open_section(ignored: &mut Vec<IgnoredCheckboxes>, heading: &str) {
+    ignored.push(IgnoredCheckboxes {
+        heading: heading.trim().to_string(),
+        count: 0,
+    });
+}
+
+/// Counts `line` under the last section of `ignored` when it is a checkbox.
+fn count_ignored(ignored: &mut Vec<IgnoredCheckboxes>, line: &str) {
+    if !is_checkbox(line.trim()) {
+        return;
+    }
+    if ignored.is_empty() {
+        open_section(ignored, NO_HEADING);
+    }
+    if let Some(section) = ignored.last_mut() {
+        section.count += 1;
+    }
 }
 
 fn is_checkbox(trimmed: &str) -> bool {
@@ -256,19 +282,18 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
         // code comments (`# ...`) inside a fence are not headings
         if open_fence.is_none() && heading_level(line).is_some_and(|level| outside || level <= task_level) {
             outside = true;
-            ignored.push(IgnoredCheckboxes {
-                heading: line.trim().to_string(),
-                count: 0,
-            });
+            open_section(&mut ignored, line);
         }
         if outside {
-            if let Some(section) = ignored.last_mut() {
-                section.count += usize::from(is_checkbox(line.trim()));
-            }
+            count_ignored(&mut ignored, line);
             continue;
         }
         let Some(task) = tasks.last_mut() else {
-            // preamble
+            // preamble: no task yet, so its checkboxes belong to none either
+            if open_fence.is_none() && heading_level(line).is_some() {
+                open_section(&mut ignored, line);
+            }
+            count_ignored(&mut ignored, line);
             if title.is_none() {
                 if let Some(h) = line.trim_start().strip_prefix("# ") {
                     title = Some(h.trim().to_string());
@@ -745,6 +770,15 @@ Some prose about the task.
     }
 
     #[test]
+    fn a_glob_after_a_bold_label_that_covers_the_whole_line_keeps_its_stars() {
+        assert_eq!(scope_of_line("**Files: **/*.rs**"), ["**/*.rs"]);
+        assert_eq!(
+            scope_of_line("**Files: **/docs/**, src/a.rs**"),
+            ["**/docs/**", "src/a.rs"]
+        );
+    }
+
+    #[test]
     fn a_path_of_only_stars_is_not_a_path() {
         assert_eq!(
             scope_of(&["*", "**", "****", "`**`", "Create: **", "src/a.rs"]),
@@ -879,6 +913,37 @@ Ship it on a quiet day.
     fn checkboxes_outside_any_task_are_counted_by_heading() {
         let p = parse_md_tasks(SECTIONS).unwrap();
         assert_eq!(p.ignored, [ignored("## Rollout", 2), ignored("# Appendix", 1)]);
+    }
+
+    #[test]
+    fn checkboxes_before_the_first_task_are_counted_too() {
+        let md = "# Plan
+
+**Goal:** Ship it.
+
+## Prerequisites
+- [ ] install the toolchain
+- [x] clone the repo
+
+### Task 1: A
+- [ ] a
+";
+        let p = parse_md_tasks(md).unwrap();
+        assert_eq!(p.title, "Plan");
+        assert_eq!(p.goal.as_deref(), Some("Ship it."));
+        assert_eq!(p.tasks[0].acceptance, ["a"]);
+        assert_eq!(p.ignored, [ignored("## Prerequisites", 2)]);
+
+        // under the title, and with no heading at all above them
+        let p = parse_md_tasks("# Plan\n- [ ] x\n### Task 1: A\n").unwrap();
+        assert_eq!(p.ignored, [ignored("# Plan", 1)]);
+        let p = parse_md_tasks("- [ ] x\n- [ ] y\n### Task 1: A\n").unwrap();
+        assert_eq!(p.ignored, [ignored("(no heading)", 2)]);
+        // none: nothing to report
+        assert!(parse_md_tasks("# Plan\n\n## Notes\ntext\n### Task 1: A\n")
+            .unwrap()
+            .ignored
+            .is_empty());
     }
 
     #[test]
