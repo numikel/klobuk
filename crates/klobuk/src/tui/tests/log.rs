@@ -208,6 +208,7 @@ fn a_prompt_left_in_the_input_is_told_in_plain_words() {
         )
     };
     let s = log_desk(vec![
+        at(5, "run.prompt_unconfirmed", "start"),
         at(4, "run.prompt_unsent", "prompt"),
         at(3, "run.prompt_resubmitted", "prompt"),
         at(2, "run.prompt_unsent", "start"),
@@ -215,6 +216,7 @@ fn a_prompt_left_in_the_input_is_told_in_plain_words() {
     ]);
     let lines = lines(&s);
     let said = [
+        "could not read the pane to confirm the start prompt was submitted",
         "prompt stayed in the input after a second Enter; it was not submitted",
         "prompt was still in the input; pressed Enter again",
         "start prompt stayed in the input after a second Enter; it was not submitted",
@@ -223,7 +225,7 @@ fn a_prompt_left_in_the_input_is_told_in_plain_words() {
     for (line, want) in lines.iter().zip(said) {
         assert!(line.ends_with(want), "{lines:?}");
     }
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
 }
 
 #[test]

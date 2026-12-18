@@ -311,6 +311,16 @@ fn read_accepts_json_envelope_too_and_fails_on_error_exit() {
     ));
 }
 
+// The one read that Herdr answers while the agent works (seen live, 0.9.5): no `--lines`, because a
+// history read longer than the pane is refused with `agent_not_idle`.
+#[test]
+fn read_visible_asks_for_the_screen_as_it_is_now() {
+    let rec = Recording::new(vec![(0, PANE_READ, "")]);
+    let rt = HerdrRuntime::with_exec("herdr", &rec);
+    assert!(rt.read_visible(&handle()).unwrap().contains("trust this folder"));
+    assert_eq!(rec.calls(), [["agent", "read", "spike1", "--source", "visible"]]);
+}
+
 // `herdr pane run` prints nothing on success (seen live, 0.9.5), so no envelope is asked of it.
 #[test]
 fn run_in_pane_types_the_command_and_takes_silence_for_success() {

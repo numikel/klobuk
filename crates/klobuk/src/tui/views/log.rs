@@ -22,7 +22,7 @@ use crate::tui::snapshot::{move_selection, offset_of, parse_time, text_width, tr
 use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
-use crate::worker::{PROMPT_RESUBMITTED, PROMPT_UNSENT, RUN_VERIFIED};
+use crate::worker::{PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -558,6 +558,14 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
                 prompt_name(e)
             ),
             &[],
+        ),
+        PROMPT_UNCONFIRMED => said(
+            Sym::Needs,
+            format!(
+                "could not read the pane to confirm the {} was submitted",
+                prompt_name(e)
+            ),
+            &[text(e, "error").and_then(first_line)],
         ),
         "run.state" => run_state(snap, idx, e),
         "run.stop" | "claim.taken" | "claim.released" => None,

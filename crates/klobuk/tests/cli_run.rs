@@ -136,7 +136,7 @@ fn start_happy_path_creates_worktree_files_workspace_and_agent() {
             "report",
             "start_agent",
             "prompt",
-            "read"
+            "read_visible"
         ],
         "{ops:?}"
     );
@@ -941,11 +941,18 @@ fn start_fails_when_the_prompt_never_leaves_the_input() {
     let f = setup();
     start_window(&f, 1_000);
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"unsent": true, "swallow_enter": 99}] }))
+        .script(serde_json::json!({ "prompt": [{"unsent": true, "swallow_enter": 99}], "rows": 24 }))
         .unwrap();
     let (code, ecode, msg) = f.repo.err(&["run", "start", &f.issue]);
     assert_eq!((code, ecode.as_str()), (1, "blocked"), "{msg}");
     assert!(msg.contains("still in the input"), "{msg}");
+    let comments = store(&f).comments(&f.issue.parse().unwrap()).unwrap();
+    let blocker = comments.iter().find(|c| c.kind == CommentType::Blocker).unwrap();
+    assert!(
+        blocker.body.contains("❯ Start asf-1"),
+        "the screen of the working agent is in the BLOCKER: {}",
+        blocker.body
+    );
     assert_eq!(enters(&f), 1, "one more Enter, not a burst");
     assert_eq!(event_payloads(&f, "run.prompt_resubmitted").len(), 1);
     assert_eq!(
@@ -954,6 +961,44 @@ fn start_fails_when_the_prompt_never_leaves_the_input() {
     );
     assert_eq!(active_run(&f).state, RunState::Blocked);
     assert!(!no_blocker(&f));
+}
+
+#[test]
+fn a_screen_that_cannot_be_read_is_not_taken_for_a_confirmed_submit() {
+    let f = setup();
+    start_window(&f, 1_000);
+    fake(&f)
+        .script(serde_json::json!({
+            "prompt": [{"unsent": true}],
+            "read_visible": vec![serde_json::json!({"error": "no screen"}); 50]
+        }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 0, "nothing shows what an Enter would answer");
+    let said = event_payloads(&f, "run.prompt_unconfirmed");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["what"], "start");
+    assert!(
+        said[0]["error"].as_str().unwrap().contains("no screen"),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn a_screen_that_becomes_readable_within_the_state_lag_is_still_checked() {
+    let f = setup();
+    start_window(&f, 3_000);
+    fake(&f)
+        .script(serde_json::json!({
+            "prompt": [{"unsent": true}],
+            "read_visible": [{"error": "no screen"}, {"error": "no screen"}]
+        }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 1);
+    assert!(event_payloads(&f, "run.prompt_unconfirmed").is_empty());
 }
 
 #[test]
@@ -1005,6 +1050,11 @@ fn start_recovers_from_stalled_kickoff_by_pressing_enter() {
         .position(|e| e.op == "send_keys" && e.args["keys"] == serde_json::json!(["enter"]))
         .unwrap();
     assert!(i_enter > i_prompt, "Enter is sent after the stalled prompt");
+    assert_eq!(
+        event_payloads(&f, "run.prompt_resubmitted"),
+        [serde_json::json!({ "what": "start" })]
+    );
+    assert!(event_payloads(&f, "run.prompt_unsent").is_empty());
     assert_eq!(
         log.iter().filter(|e| e.op == "prompt").count(),
         1,
@@ -1162,6 +1212,13 @@ fn start_blocks_when_the_kickoff_stays_unsent_after_the_extra_submit_key() {
         "a short first window, the key, then what is left of the 90 s start budget"
     );
     assert_eq!(count_op(&f, "prompt"), 1);
+    for kind in ["run.prompt_resubmitted", "run.prompt_unsent"] {
+        assert_eq!(
+            event_payloads(&f, kind),
+            [serde_json::json!({ "what": "start" })],
+            "{kind}"
+        );
+    }
     assert_eq!(active_run(&f).state, RunState::Blocked);
     let cs = store(&f).comments(&f.issue.parse().unwrap()).unwrap();
     assert_eq!(

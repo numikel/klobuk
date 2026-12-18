@@ -56,6 +56,10 @@ pub const PROMPT_RESUBMITTED: &str = "run.prompt_resubmitted";
 /// Same payload as [`PROMPT_RESUBMITTED`].
 pub const PROMPT_UNSENT: &str = "run.prompt_unsent";
 
+/// Event for a typed prompt whose submit could not be confirmed because the screen could not be read.
+/// No key is pressed then. Its payload has `what` and the `error` of the read.
+pub const PROMPT_UNCONFIRMED: &str = "run.prompt_unconfirmed";
+
 pub struct Worker<'a> {
     pub ctx: &'a Ctx,
     pub rt: Box<dyn AgentRuntime>,
@@ -1763,11 +1767,7 @@ impl<'a> Worker<'a> {
             Err(e) => return Err(give_up(&run, &handle, e)),
         };
         let agent = self
-            .send_kickoff(&handle, &l.kick)
-            .and_then(|a| {
-                self.confirm_submitted(&run, &handle, &l.kick, "start")
-                    .map(|()| a)
-            })
+            .send_kickoff(&run, &handle, &l.kick, "start")
             .map_err(|e| give_up(&run, &handle, e))?;
         let run = store.update_run(
             &run.id,
@@ -1900,18 +1900,29 @@ impl<'a> Worker<'a> {
     /// end without seeing the agent work: `agent_prompt_stalled` (no `working`/`blocked` within 5 s of
     /// the submission) and `timeout` (its own clock ran out). In both the text may sit in Claude's input
     /// box with the Enter swallowed, so neither counts as delivered: `ensure_submitted` looks at the
-    /// agent and presses the submit key. The prompt itself is never typed twice.
-    fn send_kickoff(&self, handle: &AgentHandle, text: &str) -> Result<AgentInfo, RuntimeError> {
-        match self.rt.prompt(
+    /// agent and presses the submit key. The prompt itself is never typed twice. A `working` answer is
+    /// not taken at its word either: `confirm_submitted` looks at the input box every time.
+    fn send_kickoff(
+        &self,
+        run: &Run,
+        handle: &AgentHandle,
+        text: &str,
+        what: &str,
+    ) -> Result<AgentInfo, RuntimeError> {
+        let agent = match self.rt.prompt(
             handle,
             text,
             &[AgentState::Working],
             self.ctx.config.worker.prompt_timeout_ms,
         ) {
-            Ok(a) => Ok(a),
-            Err(RuntimeError::Timeout(_) | RuntimeError::Stalled(_)) => self.ensure_submitted(handle, text),
-            Err(e) => Err(e),
-        }
+            Ok(a) => a,
+            Err(RuntimeError::Timeout(_) | RuntimeError::Stalled(_)) => {
+                self.ensure_submitted(run, handle, text, what)?
+            }
+            Err(e) => return Err(e),
+        };
+        self.confirm_submitted(run, handle, text, what)?;
+        Ok(agent)
     }
 
     /// After a kick-off that Herdr could not see start. The runtime reports a state change late, so the
@@ -1924,7 +1935,13 @@ impl<'a> Worker<'a> {
     /// late still gets its key. `unknown` never gets one: Enter on a dialog Herdr cannot classify could
     /// answer it with its default. Whatever is left ends in a `Timeout` naming the last state seen, the
     /// key presses and the check that withheld the key; it becomes the BLOCKER text.
-    fn ensure_submitted(&self, handle: &AgentHandle, text: &str) -> Result<AgentInfo, RuntimeError> {
+    fn ensure_submitted(
+        &self,
+        run: &Run,
+        handle: &AgentHandle,
+        text: &str,
+        what: &str,
+    ) -> Result<AgentInfo, RuntimeError> {
         let budget = self.ctx.config.worker.start_timeout_ms;
         let first = budget.min(KICKOFF_FIRST_WINDOW_MS);
         let (mut window, mut left) = (first, budget - first);
@@ -1942,17 +1959,20 @@ impl<'a> Worker<'a> {
             }
             match self.submit_withheld(handle, text, &info, pressed) {
                 None => {
-                    self.rt.send_keys(handle, &["enter"])?;
+                    self.press_enter_again(run, handle, what)?;
                     pressed += 1;
                     // the key needs time to show: what is left of the budget, at least one first window
                     (window, left) = (left.max(first), 0);
                 }
                 Some(_) if pressed == 0 && left > 0 => (window, left) = (left, 0),
                 Some(why) => {
+                    if pressed > 0 {
+                        self.prompt_event(PROMPT_UNSENT, run, json!({ "what": what }));
+                    }
                     return Err(RuntimeError::Timeout(format!(
                         "kick-off prompt not submitted: agent still {} after {pressed} submit key press(es) ({why})",
                         info.state
-                    )))
+                    )));
                 }
             }
         }
@@ -1994,10 +2014,11 @@ impl<'a> Worker<'a> {
         screen.is_empty() || screen.contains(&probe)
     }
 
-    /// Confirms from the pane text that a typed prompt was submitted. The agent state does not prove
-    /// it: it has read `working` while the start prompt still stood in the input box. A prompt that
-    /// stays there gets Enter once more; one that stays even then is a `Timeout`. `what` is the payload
-    /// of the events (see [`PROMPT_RESUBMITTED`]).
+    /// Confirms from the screen that a typed prompt was submitted. The agent state does not prove it:
+    /// it has read `working` while the start prompt still stood in the input box. A prompt that stays
+    /// there gets Enter once more; one that stays even then is a `Timeout`. A screen that cannot be
+    /// read gets no key and no verdict, only its event. `what` is `start` or `prompt` (see
+    /// [`PROMPT_RESUBMITTED`]).
     fn confirm_submitted(
         &self,
         run: &Run,
@@ -2005,55 +2026,67 @@ impl<'a> Worker<'a> {
         text: &str,
         what: &str,
     ) -> Result<(), RuntimeError> {
-        if self.input_clears(h, text) {
-            return Ok(());
+        let mut pressed = false;
+        loop {
+            match self.input_clears(h, text) {
+                Ok(true) => return Ok(()),
+                // Enter on a pane nobody can see might answer a dialog
+                Err(e) => {
+                    let payload = json!({ "what": what, "error": e.to_string() });
+                    self.prompt_event(PROMPT_UNCONFIRMED, run, payload);
+                    return Ok(());
+                }
+                Ok(false) if !pressed => {
+                    self.press_enter_again(run, h, what)?;
+                    pressed = true;
+                }
+                Ok(false) => break,
+            }
         }
-        self.rt.send_keys(h, &["enter"])?;
-        self.prompt_event(PROMPT_RESUBMITTED, run, what);
-        if self.input_clears(h, text) {
-            return Ok(());
-        }
-        self.prompt_event(PROMPT_UNSENT, run, what);
+        self.prompt_event(PROMPT_UNSENT, run, json!({ "what": what }));
         let name = if what == "start" { "start prompt" } else { "prompt" };
         Err(RuntimeError::Timeout(format!(
             "the {name} is still in the input after a second Enter; it was not submitted"
         )))
     }
 
-    /// Reads the pane until `text` is out of the input box; `false` when it still stands there after
+    /// Reads the screen until `text` is out of the input box: `false` when it still stands there after
     /// the state lag the start flow waits out (`KICKOFF_FIRST_WINDOW_MS`, capped by
-    /// `start_timeout_ms`). A pane that cannot be read proves nothing, so it gets no key either.
-    fn input_clears(&self, h: &AgentHandle, text: &str) -> bool {
+    /// `start_timeout_ms`), an error when the screen could not be read at the end of that time.
+    fn input_clears(&self, h: &AgentHandle, text: &str) -> Result<bool, RuntimeError> {
         let budget = self.ctx.config.worker.start_timeout_ms;
         let held_for = Duration::from_millis(budget.min(KICKOFF_FIRST_WINDOW_MS));
         let drawn_in = Duration::from_millis(budget.min(PROMPT_DRAW_MS));
         let began = Instant::now();
         loop {
-            let Ok(screen) = self.rt.read(h, 60) else {
-                return true;
-            };
-            let state = input_state(&screen, text);
-            let limit = match state {
-                Input::Left => return true,
-                Input::Unseen => drawn_in,
-                Input::Held => held_for,
+            let seen = self.rt.read_visible(h).map(|screen| input_state(&screen, text));
+            let limit = match seen {
+                Ok(Input::Left) => return Ok(true),
+                Ok(Input::Unseen) => drawn_in,
+                Ok(Input::Held) | Err(_) => held_for,
             };
             let left = limit.saturating_sub(began.elapsed());
             if left.is_zero() {
-                return state != Input::Held;
+                return seen.map(|state| state != Input::Held);
             }
             thread::sleep(left.min(Duration::from_millis(PROMPT_POLL_MS)));
         }
     }
 
+    fn press_enter_again(&self, run: &Run, h: &AgentHandle, what: &str) -> Result<(), RuntimeError> {
+        self.rt.send_keys(h, &["enter"])?;
+        self.prompt_event(PROMPT_RESUBMITTED, run, json!({ "what": what }));
+        Ok(())
+    }
+
     /// A line for the Log. A store that cannot take it must not fail a prompt that was typed.
-    fn prompt_event(&self, kind: &str, run: &Run, what: &str) {
+    fn prompt_event(&self, kind: &str, run: &Run, payload: serde_json::Value) {
         let _ = self.ctx.store.append_event(&NewEvent {
             kind: kind.into(),
             issue_id: Some(run.issue_id.clone()),
             run_id: Some(run.id.clone()),
             actor: Some(LANE_ORCHESTRATOR.into()),
-            payload: json!({ "what": what }),
+            payload,
         });
     }
 
@@ -2328,7 +2361,12 @@ impl<'a> Worker<'a> {
 
     /// Startup could not reach a working agent: keep the claim and workspace for inspection, tell the human.
     fn block_start(&self, run: &Run, handle: &AgentHandle, e: RuntimeError) -> AppError {
-        let screen = self.rt.read(handle, 40).unwrap_or_default();
+        // the history of a `working` agent may be refused: its screen is still to be had
+        let screen = self
+            .rt
+            .read(handle, 40)
+            .or_else(|_| self.rt.read_visible(handle))
+            .unwrap_or_default();
         let _ = self.set_state(run, RunState::Blocked, Some(e.to_string()));
         let _ = self.blocker(
             run,
@@ -2482,7 +2520,7 @@ impl<'a> Worker<'a> {
         ) {
             Ok(_) | Err(RuntimeError::Timeout(_)) => {}
             // The text can sit in Claude's input box with Enter swallowed (see `launch`): press it once.
-            Err(RuntimeError::Stalled(_)) => self.rt.send_keys(h, &["enter"]).map_err(rt_err)?,
+            Err(RuntimeError::Stalled(_)) => self.press_enter_again(run, h, "prompt").map_err(rt_err)?,
             Err(e) => return Err(rt_err(e)),
         }
         self.confirm_submitted(run, h, text, "prompt").map_err(rt_err)
@@ -3198,8 +3236,7 @@ impl<'a> Worker<'a> {
         self.api_event(API_RESEND, run, &end.error, n, what, false)?;
         let sent = if end.input.is_empty() {
             let kind = if what == "kickoff" { "start" } else { "prompt" };
-            self.send_kickoff(h, &text)
-                .and_then(|_| self.confirm_submitted(run, h, &text, kind))
+            self.send_kickoff(run, h, &text, kind).map(|_| ())
         } else {
             self.rt.send_keys(h, &["enter"])
         };
@@ -3290,8 +3327,7 @@ impl<'a> Worker<'a> {
             json!({ "message": end.line, "tool_calls": run.tool_calls }),
         )?;
         let sent = if end.input.is_empty() {
-            self.send_kickoff(h, LIMIT_CONTINUE)
-                .and_then(|_| self.confirm_submitted(run, h, LIMIT_CONTINUE, "prompt"))
+            self.send_kickoff(run, h, LIMIT_CONTINUE, "prompt").map(|_| ())
         } else {
             self.rt.send_keys(h, &["enter"])
         };
@@ -4391,6 +4427,91 @@ mod tests {
         let log = FakeRuntime::new(fake_path(&fx)).log();
         assert_eq!(log.iter().filter(|e| e.op == "send_keys").count(), 1);
         assert!(log.iter().any(|e| e.op == "close_workspace"));
+    }
+
+    /// The fixture's run as a send-back finds it: verified, its agent idle in a pane.
+    fn reachable_run(fx: &Fx) {
+        let rt = FakeRuntime::new(fake_path(fx));
+        let ws = rt
+            .open_workspace(&OpenWorkspace {
+                cwd: fx.dir.path().to_path_buf(),
+                label: "asf-1".into(),
+                env: vec![],
+            })
+            .unwrap();
+        rt.start_agent(&StartAgent {
+            name: "asf-1".into(),
+            pane_id: ws.pane_id.clone(),
+            args: vec![],
+            timeout_ms: 1,
+        })
+        .unwrap();
+        fx.ctx
+            .store
+            .update_run(
+                &fx.run.id,
+                &RunPatch {
+                    state: Some(RunState::Succeeded),
+                    workspace_id: Some(ws.workspace_id),
+                    pane_id: Some(ws.pane_id),
+                    agent_name: Some("asf-1".into()),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+    }
+
+    /// The kinds of the `run.prompt_*` events, oldest first.
+    fn prompt_events(fx: &Fx) -> Vec<String> {
+        fx.ctx
+            .store
+            .events_since(0, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .filter(|k| k.starts_with("run.prompt_"))
+            .collect()
+    }
+
+    /// `agent_prompt_stalled` with the text in the input box, which takes `swallow` Enters to clear.
+    fn stall_the_next_prompt(fx: &Fx, swallow: u32) {
+        let boxed = "────────\n❯ fix the findings\n────────";
+        FakeRuntime::new(fake_path(fx))
+            .script(json!({ "prompt": [{"error": "stalled", "box": boxed, "swallow_enter": swallow}] }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_send_back_the_runtime_saw_stall_tells_of_the_second_enter() {
+        let mut fx = fixture();
+        fx.ctx.config.worker.start_timeout_ms = 200;
+        reachable_run(&fx);
+        stall_the_next_prompt(&fx, 0);
+
+        worker(&fx)
+            .send_back(&fx.issue.id, "fix the findings", "sent back")
+            .unwrap();
+
+        assert_eq!(prompt_events(&fx), [PROMPT_RESUBMITTED]);
+    }
+
+    #[test]
+    fn a_stalled_send_back_that_stays_in_the_input_is_told_and_fails() {
+        let mut fx = fixture();
+        fx.ctx.config.worker.start_timeout_ms = 200;
+        reachable_run(&fx);
+        stall_the_next_prompt(&fx, 99);
+
+        let err = worker(&fx)
+            .send_back(&fx.issue.id, "fix the findings", "sent back")
+            .unwrap_err();
+
+        assert!(err.message.contains("still in the input"), "{}", err.message);
+        // the key for the stall, the one after the state lag, and the verdict
+        assert_eq!(
+            prompt_events(&fx),
+            [PROMPT_RESUBMITTED, PROMPT_RESUBMITTED, PROMPT_UNSENT]
+        );
     }
 
     fn reviews(fx: &Fx) -> Vec<Issue> {

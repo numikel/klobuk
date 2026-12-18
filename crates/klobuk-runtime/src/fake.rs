@@ -17,6 +17,10 @@
 //! (two rules around `❯ <text>`) until an Enter submits it (`swallow_enter` applies here too), or,
 //! with `"lag_ms": N`, until the box clears by itself N ms later.
 //!
+//! Like Herdr, `read` of a working agent is refused (`agent_not_idle`) when it asks for more lines
+//! than the pane has rows (`"rows"`, default 40); `read_visible` gives the last `rows` lines and works
+//! in every state. A scripted `read_visible` entry `{"error":"…"}` makes that call fail.
+//!
 //! `"box": "…"` in an `unsent` or error entry is how the pane draws that input box (wrapped lines,
 //! borders). Unlike `screen`, it is gone once the text is submitted.
 //!
@@ -88,6 +92,10 @@ struct Script {
     prompt: VecDeque<Value>,
     #[serde(default)]
     screen: String,
+    #[serde(default)]
+    read_visible: VecDeque<Value>,
+    #[serde(default)]
+    rows: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -167,6 +175,12 @@ impl FakeRuntime {
         if !s.screen.is_empty() {
             st.script.screen = s.screen;
         }
+        if !s.read_visible.is_empty() {
+            st.script.read_visible = s.read_visible;
+        }
+        if s.rows.is_some() {
+            st.script.rows = s.rows;
+        }
         self.save(&st)
     }
 
@@ -218,6 +232,37 @@ fn settle(a: &mut Agent) {
         a.info.revision += 1;
         a.info.state_change_seq = Some(a.info.revision);
     }
+}
+
+/// The rows of the fake pane, as seen on a real one unless the script says otherwise.
+fn pane_rows(st: &State) -> u32 {
+    st.script.rows.unwrap_or(40)
+}
+
+/// Everything the pane of `name` has shown, oldest line first.
+fn full_screen(st: &mut State, name: &str) -> Result<String, RuntimeError> {
+    // the scripted `screen` acts as the live display, appended to what the agent accumulated
+    let live = st.script.screen.clone();
+    let a = agent_mut(st, name)?;
+    settle(a);
+    let mut screen = a.screen.clone();
+    if !live.is_empty() && !screen.ends_with(&live) {
+        screen.push('\n');
+        screen.push_str(&live);
+    }
+    // the input box is the lowest thing on a pane
+    if let Some(drawn) = &a.input_box {
+        if !screen.is_empty() {
+            screen.push('\n');
+        }
+        screen.push_str(drawn);
+    }
+    Ok(screen)
+}
+
+fn last_lines(screen: &str, n: u32) -> String {
+    let all: Vec<&str> = screen.lines().collect();
+    all[all.len().saturating_sub(n as usize)..].join("\n")
 }
 
 impl AgentRuntime for FakeRuntime {
@@ -428,25 +473,31 @@ impl AgentRuntime for FakeRuntime {
 
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError> {
         self.with("read", json!({ "name": h.name, "lines": lines }), |st| {
-            // the scripted `screen` acts as the live display, appended to what the agent accumulated
-            let live = st.script.screen.clone();
-            let a = agent_mut(st, &h.name)?;
-            settle(a);
-            let mut screen = a.screen.clone();
-            if !live.is_empty() && !screen.ends_with(&live) {
-                screen.push('\n');
-                screen.push_str(&live);
+            let rows = pane_rows(st);
+            let screen = full_screen(st, &h.name)?;
+            if lines > rows && agent_mut(st, &h.name)?.info.state == AgentState::Working {
+                return Err(RuntimeError::Protocol(format!(
+                    "cannot read {lines} lines while {} is working (agent_not_idle)",
+                    h.name
+                )));
             }
-            // the input box is the lowest thing on a pane
-            if let Some(drawn) = &a.input_box {
-                if !screen.is_empty() {
-                    screen.push('\n');
-                }
-                screen.push_str(drawn);
+            Ok(last_lines(&screen, lines))
+        })
+    }
+
+    fn read_visible(&self, h: &AgentHandle) -> Result<String, RuntimeError> {
+        self.with("read_visible", json!({ "name": h.name }), |st| {
+            if let Some(why) = st
+                .script
+                .read_visible
+                .pop_front()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+            {
+                return Err(RuntimeError::Protocol(format!("{why} (fake)")));
             }
-            let all: Vec<&str> = screen.lines().collect();
-            let start = all.len().saturating_sub(lines as usize);
-            Ok(all[start..].join("\n"))
+            let rows = pane_rows(st);
+            let screen = full_screen(st, &h.name)?;
+            Ok(last_lines(&screen, rows))
         })
     }
 

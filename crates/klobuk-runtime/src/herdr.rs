@@ -88,6 +88,39 @@ impl<E: Exec> HerdrRuntime<E> {
         }
     }
 
+    /// `herdr agent read` prints the screen as plain text (verified live); a JSON envelope with
+    /// `result.read.text` is accepted too in case a future version switches.
+    fn pane_text(&self, args: &[String]) -> Result<String, RuntimeError> {
+        let out = self.exec.run(&self.bin, args)?;
+        if out.status == 0 {
+            if let Ok(v) = serde_json::from_str::<Value>(out.stdout.trim()) {
+                if let Some(t) = v.pointer("/result/read/text").and_then(Value::as_str) {
+                    return Ok(t.to_string());
+                }
+                if v.get("error").is_none() {
+                    return Ok(out.stdout);
+                }
+            } else {
+                return Ok(out.stdout);
+            }
+        }
+        // non-zero exit or an error envelope: map the error code from what we already have
+        for text in [&out.stdout, &out.stderr] {
+            if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
+                if let Some(err) = v.get("error") {
+                    let code = err.get("code").and_then(Value::as_str).unwrap_or("unknown");
+                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+                    return Err(map_error(code, msg));
+                }
+            }
+        }
+        Err(RuntimeError::Protocol(format!(
+            "herdr agent read exited {}: {}",
+            out.status,
+            out.stderr.trim()
+        )))
+    }
+
     /// Runs a CLI command and returns the `result` object.
     fn call(&self, args: &[String]) -> Result<Value, RuntimeError> {
         let out = self.exec.run(&self.bin, args)?;
@@ -289,10 +322,8 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
         self.agent_result(&[s("agent"), s("get"), h.name.clone()])
     }
 
-    /// `herdr agent read` prints the screen as plain text (verified live); a JSON envelope with
-    /// `result.read.text` is accepted too in case a future version switches.
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError> {
-        let args = vec![
+        self.pane_text(&[
             s("agent"),
             s("read"),
             h.name.clone(),
@@ -300,35 +331,13 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
             s("recent-unwrapped"),
             s("--lines"),
             lines.to_string(),
-        ];
-        let out = self.exec.run(&self.bin, &args)?;
-        if out.status == 0 {
-            if let Ok(v) = serde_json::from_str::<Value>(out.stdout.trim()) {
-                if let Some(t) = v.pointer("/result/read/text").and_then(Value::as_str) {
-                    return Ok(t.to_string());
-                }
-                if v.get("error").is_none() {
-                    return Ok(out.stdout);
-                }
-            } else {
-                return Ok(out.stdout);
-            }
-        }
-        // non-zero exit or an error envelope: map the error code from what we already have
-        for text in [&out.stdout, &out.stderr] {
-            if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
-                if let Some(err) = v.get("error") {
-                    let code = err.get("code").and_then(Value::as_str).unwrap_or("unknown");
-                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
-                    return Err(map_error(code, msg));
-                }
-            }
-        }
-        Err(RuntimeError::Protocol(format!(
-            "herdr agent read exited {}: {}",
-            out.status,
-            out.stderr.trim()
-        )))
+        ])
+    }
+
+    /// `--source visible` with no `--lines`: Herdr 0.9.5 answers it for a working agent too, while a
+    /// history read longer than the pane is refused then (`agent_not_idle`, seen live).
+    fn read_visible(&self, h: &AgentHandle) -> Result<String, RuntimeError> {
+        self.pane_text(&[s("agent"), s("read"), h.name.clone(), s("--source"), s("visible")])
     }
 
     fn send_keys(&self, h: &AgentHandle, keys: &[&str]) -> Result<(), RuntimeError> {

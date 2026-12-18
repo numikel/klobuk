@@ -282,6 +282,41 @@ fn script_can_let_the_input_box_clear_by_itself_a_little_later() {
 }
 
 #[test]
+fn a_working_agents_history_cannot_be_read_past_the_pane_but_its_screen_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = FakeRuntime::new(dir.path().join("fake.json"));
+    let screen: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    rt.script(serde_json::json!({ "screen": screen, "rows": 24 }))
+        .unwrap();
+    let h = started(&rt, dir.path());
+    assert_eq!(
+        rt.read(&h, 60).unwrap().lines().count(),
+        30,
+        "idle: history scrolls"
+    );
+
+    rt.prompt(&h, "go", &[AgentState::Working], 1).unwrap();
+
+    let refused = rt.read(&h, 25).unwrap_err().to_string();
+    assert!(refused.contains("agent_not_idle"), "{refused}");
+    assert!(rt.read(&h, 24).is_ok(), "no more lines than the pane has rows");
+    let seen = rt.read_visible(&h).unwrap();
+    assert_eq!(seen.lines().count(), 24, "{seen}");
+    assert!(seen.ends_with("line 30"), "{seen}");
+}
+
+#[test]
+fn script_can_make_the_screen_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = FakeRuntime::new(dir.path().join("fake.json"));
+    rt.script(serde_json::json!({ "read_visible": [{"error": "no screen"}] }))
+        .unwrap();
+    let h = started(&rt, dir.path());
+    assert!(rt.read_visible(&h).unwrap_err().to_string().contains("no screen"));
+    assert!(rt.read_visible(&h).is_ok(), "the queue is used up");
+}
+
+#[test]
 fn script_start_timeout_registers_the_agent_anyway() {
     let dir = tempfile::tempdir().unwrap();
     let rt = FakeRuntime::new(dir.path().join("fake.json"));

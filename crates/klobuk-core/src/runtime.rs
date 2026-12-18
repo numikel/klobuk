@@ -129,8 +129,13 @@ pub trait AgentRuntime {
     fn wait(&self, h: &AgentHandle, until: &[AgentState], timeout_ms: u64)
         -> Result<AgentInfo, RuntimeError>;
     fn info(&self, h: &AgentHandle) -> Result<AgentInfo, RuntimeError>;
-    /// Recent unwrapped screen text.
+    /// Recent unwrapped screen text. A runtime may refuse it while the agent works.
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError>;
+    /// The screen as it stands now, which can be had while the agent works too: what a look at the
+    /// input box uses.
+    fn read_visible(&self, h: &AgentHandle) -> Result<String, RuntimeError> {
+        self.read(h, 40)
+    }
     fn send_keys(&self, h: &AgentHandle, keys: &[&str]) -> Result<(), RuntimeError>;
     fn focus(&self, h: &AgentHandle) -> Result<(), RuntimeError>;
     /// Sidebar metadata: title and `name=value` tokens (display only).
