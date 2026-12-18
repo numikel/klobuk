@@ -138,19 +138,58 @@ fn after_label(s: &str) -> Option<(&str, &str)> {
         .filter(|(_, rest)| !rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+const LABEL_KEYWORDS: [&str; 6] = ["create", "modify", "test", "delete", "edit", "add"];
+
 /// `Create: a.rs` or `**Test**: a.rs` in a Files block; `tests/**` is a path, not a label.
 fn is_labelled_item(item: &str) -> bool {
     after_label(item).is_some_and(|(label, _)| {
         let label = label.trim_start_matches('*').to_ascii_lowercase();
-        ["create", "modify", "test", "delete", "edit", "add"]
-            .iter()
-            .any(|k| label.starts_with(k))
+        LABEL_KEYWORDS.iter().any(|k| label.starts_with(k))
     })
 }
 
-/// `**Files:**`, or a bare `**Files**` heading; `files/list.txt` is a path.
+/// A keyword and a space without a colon (``Create `a.rs` ``, `**Modify** a.rs`): the paths after
+/// it, none when prose follows. `None` when the item does not start with a keyword.
+fn paths_after_keyword(item: &str) -> Option<Vec<String>> {
+    let body = item.trim_start_matches('*');
+    let opened = body.len() < item.len();
+    let (word, rest) = body.split_once(char::is_whitespace)?;
+    let bare = word.trim_end_matches('*');
+    if !LABEL_KEYWORDS.contains(&bare.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    let mut rest = rest.trim();
+    // `**Test a.rs**`: the closing marker belongs to the bold label, not to the path
+    if opened && bare.len() == word.len() {
+        rest = rest.strip_suffix("**").unwrap_or(rest);
+    }
+    Some(
+        rest.split(',')
+            .map(str::trim)
+            .filter(|p| !p.contains(char::is_whitespace))
+            .filter_map(clean_path)
+            .collect(),
+    )
+}
+
+/// The paths of one list item in a Files block.
+fn item_paths(item: &str) -> Vec<String> {
+    if is_labelled_item(item) {
+        paths_in(item)
+    } else if let Some(paths) = paths_after_keyword(item) {
+        paths
+    } else {
+        clean_path(item).into_iter().collect()
+    }
+}
+
+/// `**Files:**`, or a bare `**Files**` / `Files to touch` heading; `files/list.txt` and
+/// `files.toml` are paths: a heading has a colon, a space or the end of the line after "files".
 fn is_files_line(bare: &str) -> bool {
-    bare.starts_with("files") && (after_label(bare).is_some() || !bare.contains([':', '/', '.']))
+    // the stars are the closing marker of a bold `**Files**: a.rs`
+    bare.strip_prefix("files")
+        .map(|rest| rest.trim_start_matches('*'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', ' ', '\t']))
 }
 
 fn numbers_in(s: &str) -> Vec<u32> {
@@ -342,12 +381,7 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
         }
         if files_mode && trimmed.starts_with("- ") {
             let item = trimmed.trim_start_matches("- ");
-            let paths = if is_labelled_item(item) {
-                paths_in(item)
-            } else {
-                clean_path(item).into_iter().collect()
-            };
-            task.file_scope.extend(paths);
+            task.file_scope.extend(item_paths(item));
             continue;
         }
         files_mode = false;
@@ -816,12 +850,48 @@ Some prose about the task.
             ]),
             ["src/a.rs", "tests/a.rs", "src/b.rs", "tests/b.rs"]
         );
-        // a Files heading may come without a colon
-        for heading in ["**Files**", "Files to touch"] {
+        // a Files heading may come without a colon, also with a slash or a dot further on
+        for heading in [
+            "**Files**",
+            "Files to touch",
+            "**Files to create/modify**",
+            "Files (new and changed.)",
+        ] {
             let md = format!("## Task 1: A\n{heading}\n- src/a.rs\n");
             let p = parse_md_tasks(&md).unwrap();
             assert_eq!(p.tasks[0].file_scope, ["src/a.rs"], "{heading}");
         }
+    }
+
+    #[test]
+    fn a_keyword_followed_by_a_space_is_a_label_too() {
+        assert_eq!(
+            scope_of(&[
+                "Create `src/a.rs`",
+                "**Modify** src/b.rs",
+                "**Test `tests/c.rs`**",
+                "Add src/d.rs, src/e.rs",
+            ]),
+            ["src/a.rs", "src/b.rs", "tests/c.rs", "src/d.rs", "src/e.rs"]
+        );
+        // prose after the keyword gives no path, as before this branch
+        assert_eq!(
+            scope_of(&[
+                "Create a new helper in src/a.rs",
+                "Modify (small) src/b.rs",
+                "src/c.rs",
+            ]),
+            ["src/c.rs"]
+        );
+    }
+
+    #[test]
+    fn a_name_that_starts_with_files_is_not_a_files_heading() {
+        // `filesystem.rs` would swallow the list below as a Files block
+        let md = "## Task 1: A\n- filesystem.rs\n- src/a.rs\n- [ ] done\n";
+        let p = parse_md_tasks(md).unwrap();
+        assert!(p.tasks[0].file_scope.is_empty(), "{:?}", p.tasks[0].file_scope);
+        assert!(p.tasks[0].body.contains("src/a.rs"), "{}", p.tasks[0].body);
     }
 
     /// Tasks at `###`, with a deeper heading inside one and higher ones after them.
