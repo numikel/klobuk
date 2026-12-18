@@ -18,9 +18,10 @@ fn is_sep(c: char) -> bool {
     c == '/' || c == '\\'
 }
 
-/// Characters of an account name: `anna`, `john.doe`, `RUNNER~1` (the 8.3 short form), `Zoë`.
+/// Characters of an account name: `anna`, `john.doe`, `RUNNER~1` (the 8.3 short form), `Zoë`, also
+/// decomposed (the combining mark is part of the name).
 fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~')
+    c.is_alphanumeric() || is_combining_mark(c) || matches!(c, '.' | '_' | '-' | '~')
 }
 
 /// Whether the byte at `i` continues a name (a lone `.` before a non-name byte ends a sentence).
@@ -577,6 +578,14 @@ mod tests {
     fn git_bash_and_wsl_forms() {
         assert_eq!(redact("cd /c/Users/anna/proj"), "cd ~/proj");
         assert_eq!(redact("cd /mnt/d/Users/anna/proj"), "cd ~/proj");
+    }
+
+    /// macOS spells a file name with combining marks: the account name must go whole.
+    #[test]
+    fn a_decomposed_account_name_goes_whole() {
+        assert_eq!(redact("cat /Users/Mu\u{308}ller/x"), "cat ~/x");
+        assert_eq!(redact("in /home/Zoe\u{308}, ok"), "in ~, ok");
+        assert_eq!(redact("C:\\Users\\Max Mu\u{308}ller\\x"), r"~\x");
     }
 
     #[test]
