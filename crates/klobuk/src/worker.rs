@@ -1000,6 +1000,24 @@ fn input_state(screen: &str, text: &str) -> Input {
     }
 }
 
+/// Why a kick-off that Herdr did not see start gets no submit key now: `None` when it should get one.
+/// The agent must be `idle` (a dialog Herdr cannot classify is not ours to answer), the key limit must
+/// not be used up and the line must stand in the input box. `seen` is `None` for an unreadable screen.
+fn submit_withheld(info: &AgentInfo, seen: Option<Input>, pressed: usize) -> Option<&'static str> {
+    if pressed >= KICKOFF_ENTERS {
+        return Some("no further key: the submit key limit is used up");
+    }
+    if info.state != AgentState::Idle {
+        return Some("no key: state not idle");
+    }
+    match seen {
+        Some(Input::Held) => None,
+        Some(Input::Left) => Some("no key: the kick-off line left the input box"),
+        Some(Input::Unseen) => Some("no key: kick-off line not found on the pane"),
+        None => Some("no key: the screen could not be read"),
+    }
+}
+
 /// The first three digits of `rest` say a 5xx status (`529 {"type":"overloaded_error"...}`).
 fn is_server_error(rest: &str) -> bool {
     let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -1928,13 +1946,14 @@ impl<'a> Worker<'a> {
     /// After a kick-off that Herdr could not see start. The runtime reports a state change late, so the
     /// first thing to do is wait for the agent to turn `working`, `blocked` (a dialog took over, the
     /// watch loop answers it) or `done`, but only for `KICKOFF_FIRST_WINDOW_MS` (capped by the start
-    /// budget `start_timeout_ms`). An agent that is `idle` then, with the kick-off line still on the
-    /// pane, gets the submit key, once (`KICKOFF_ENTERS`), followed by a wait for what is left of the
-    /// budget. A check that withholds the key (`submit_withheld`) while budget is left only extends the
-    /// wait: the pane is looked at again at the end of the budget, so a pane that becomes interactive
-    /// late still gets its key. `unknown` never gets one: Enter on a dialog Herdr cannot classify could
-    /// answer it with its default. Whatever is left ends in a `Timeout` naming the last state seen, the
-    /// key presses and the check that withheld the key; it becomes the BLOCKER text.
+    /// budget `start_timeout_ms`). An agent that is `idle` then, with the kick-off line still in the
+    /// input box, gets the submit key, once (`KICKOFF_ENTERS`), followed by a wait for what is left of
+    /// the budget. A check that withholds the key (`submit_withheld`) while budget is left only extends
+    /// the wait: the screen is looked at again at the end of the budget, so a pane that becomes
+    /// interactive late still gets its key. `unknown` never gets one: Enter on a dialog Herdr cannot
+    /// classify could answer it with its default. A line that has left the box was submitted: when the
+    /// state never follows, the agent is taken as it is. Whatever is left ends in a `Timeout` naming the
+    /// last state seen, the key presses and the check that withheld the key; it becomes the BLOCKER text.
     fn ensure_submitted(
         &self,
         run: &Run,
@@ -1957,7 +1976,12 @@ impl<'a> Worker<'a> {
             if taken.contains(&info.state) {
                 return Ok(info);
             }
-            match self.submit_withheld(handle, text, &info, pressed) {
+            let seen = self
+                .rt
+                .read_visible(handle)
+                .ok()
+                .map(|screen| input_state(&screen, text));
+            match submit_withheld(&info, seen, pressed) {
                 None => {
                     self.press_enter_again(run, handle, what)?;
                     pressed += 1;
@@ -1965,8 +1989,10 @@ impl<'a> Worker<'a> {
                     (window, left) = (left.max(first), 0);
                 }
                 Some(_) if pressed == 0 && left > 0 => (window, left) = (left, 0),
+                // submitted, and only the state is late: such a run is left alone
+                Some(_) if seen == Some(Input::Left) => return Ok(info),
                 Some(why) => {
-                    if pressed > 0 {
+                    if pressed > 0 && seen == Some(Input::Held) {
                         self.prompt_event(PROMPT_UNSENT, run, json!({ "what": what }));
                     }
                     return Err(RuntimeError::Timeout(format!(
@@ -1976,42 +2002,6 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-    }
-
-    /// Why the submit key is not pressed now: `None` when it should be. The agent must be `idle` (a
-    /// dialog Herdr cannot classify is not ours to answer), the key limit must not be used up and the
-    /// kick-off line must still be on the pane.
-    fn submit_withheld(
-        &self,
-        handle: &AgentHandle,
-        text: &str,
-        info: &AgentInfo,
-        pressed: usize,
-    ) -> Option<&'static str> {
-        if pressed >= KICKOFF_ENTERS {
-            Some("no further key: the submit key limit is used up")
-        } else if info.state != AgentState::Idle {
-            Some("no key: state not idle")
-        } else if !self.kickoff_in_input_box(handle, text) {
-            Some("no key: kick-off line not found on the pane")
-        } else {
-            None
-        }
-    }
-
-    /// Second signal next to the agent state: is the kick-off line still on the pane? A line that is
-    /// gone was submitted or cleared, so another Enter has nothing to submit. The pane text keeps the
-    /// line after a submission too (it moves into the history), so this can only withhold the key,
-    /// never prove a success. An unreadable or blank pane counts as "still there": the key is pressed.
-    /// Whitespace and box-drawing characters are ignored on both sides, so a line that the input box
-    /// wrapped (borders and line breaks inside the text) is still found.
-    fn kickoff_in_input_box(&self, handle: &AgentHandle, text: &str) -> bool {
-        let Ok(screen) = self.rt.read(handle, 60) else {
-            return true;
-        };
-        let screen = dense(&screen);
-        let probe: String = dense(text).chars().take(KICKOFF_PROBE_CHARS).collect();
-        screen.is_empty() || screen.contains(&probe)
     }
 
     /// Confirms from the screen that a typed prompt was submitted. The agent state does not prove it:
@@ -2518,9 +2508,8 @@ impl<'a> Worker<'a> {
             &[AgentState::Working],
             self.ctx.config.worker.prompt_timeout_ms,
         ) {
-            Ok(_) | Err(RuntimeError::Timeout(_)) => {}
-            // The text can sit in Claude's input box with Enter swallowed (see `launch`): press it once.
-            Err(RuntimeError::Stalled(_)) => self.press_enter_again(run, h, "prompt").map_err(rt_err)?,
+            // neither says where the text is: `confirm_submitted` looks into the input box
+            Ok(_) | Err(RuntimeError::Timeout(_) | RuntimeError::Stalled(_)) => {}
             Err(e) => return Err(rt_err(e)),
         }
         self.confirm_submitted(run, h, text, "prompt").map_err(rt_err)
@@ -4507,11 +4496,36 @@ mod tests {
             .unwrap_err();
 
         assert!(err.message.contains("still in the input"), "{}", err.message);
-        // the key for the stall, the one after the state lag, and the verdict
         assert_eq!(
-            prompt_events(&fx),
-            [PROMPT_RESUBMITTED, PROMPT_RESUBMITTED, PROMPT_UNSENT]
+            enters_sent(&fx),
+            1,
+            "one more Enter, not a second one for the stall"
         );
+        assert_eq!(prompt_events(&fx), [PROMPT_RESUBMITTED, PROMPT_UNSENT]);
+    }
+
+    fn enters_sent(fx: &Fx) -> usize {
+        let log = FakeRuntime::new(fake_path(fx)).log();
+        log.iter().filter(|e| e.op == "send_keys").count()
+    }
+
+    #[test]
+    fn a_stalled_send_back_whose_prompt_left_the_input_gets_no_key() {
+        // Herdr saw no `working` in time, but the prompt is in the history above an empty box
+        let mut fx = fixture();
+        fx.ctx.config.worker.start_timeout_ms = 200;
+        reachable_run(&fx);
+        let boxed = "────────\n❯ \n────────";
+        FakeRuntime::new(fake_path(&fx))
+            .script(json!({ "prompt": [{"error": "stalled", "box": boxed}] }))
+            .unwrap();
+
+        worker(&fx)
+            .send_back(&fx.issue.id, "fix the findings", "sent back")
+            .unwrap();
+
+        assert_eq!(enters_sent(&fx), 0);
+        assert!(prompt_events(&fx).is_empty(), "{:?}", prompt_events(&fx));
     }
 
     fn reviews(fx: &Fx) -> Vec<Issue> {

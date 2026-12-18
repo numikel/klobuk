@@ -1039,7 +1039,7 @@ fn a_reply_that_never_leaves_the_input_is_reported() {
 fn start_recovers_from_stalled_kickoff_by_pressing_enter() {
     let f = setup();
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "stalled"}] }))
+        .script(serde_json::json!({ "prompt": [{"error": "stalled", "box": kickoff_box(&f)}] }))
         .unwrap();
     let res = f.repo.ok(&["run", "start", &f.issue]);
     assert_eq!(res["run"]["state"], "working", "{res}");
@@ -1106,13 +1106,78 @@ fn no_blocker(f: &F) -> bool {
         .all(|c| c.kind != CommentType::Blocker)
 }
 
+/// The input box still holding the start prompt of `f`'s issue, as the pane draws it.
+fn kickoff_box(f: &F) -> String {
+    let (id, rule) = (&f.issue, "─".repeat(72));
+    format!("{rule}\n❯ Start {id}: read .factory/runs/{id}/brief.md and follow it.\n{rule}")
+}
+
+/// An input box with nothing in it: under the history it says the prompt was submitted.
+fn empty_box() -> String {
+    let rule = "─".repeat(72);
+    format!("{rule}\n❯ \n{rule}")
+}
+
+#[test]
+fn a_stalled_start_whose_prompt_left_the_input_waits_for_the_late_state_without_a_key() {
+    // the submission worked and Herdr says `working` later than the first window: the start line
+    // stands in the history, above an empty input box
+    let f = setup();
+    fake(&f)
+        .script(serde_json::json!({
+            "prompt": [{"error": "stalled", "lag_ms": 16_000}],
+            "screen": empty_box()
+        }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 0);
+    assert_eq!(wait_timeouts(&f), [15_000, 75_000]);
+    for kind in ["run.prompt_resubmitted", "run.prompt_unsent"] {
+        assert!(event_payloads(&f, kind).is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn a_stalled_start_whose_prompt_left_the_input_is_left_alone_when_the_state_never_follows() {
+    let f = setup();
+    start_window(&f, 1_000);
+    fake(&f)
+        .script(serde_json::json!({ "prompt": [{"error": "stalled"}], "screen": empty_box() }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(res["run"]["state"], "working", "{res}");
+    assert_eq!(enters(&f), 0);
+    for kind in ["run.prompt_resubmitted", "run.prompt_unsent"] {
+        assert!(event_payloads(&f, kind).is_empty(), "{kind}");
+    }
+    assert!(no_blocker(&f));
+}
+
+#[test]
+fn a_stalled_start_on_a_screen_that_cannot_be_read_gets_no_key() {
+    let f = setup();
+    start_window(&f, 1_000);
+    fake(&f)
+        .script(serde_json::json!({
+            "prompt": [{"error": "stalled"}],
+            "read_visible": vec![serde_json::json!({"error": "no screen"}); 50]
+        }))
+        .unwrap();
+    let (code, ecode, msg) = f.repo.err(&["run", "start", &f.issue]);
+    assert_eq!((code, ecode.as_str()), (1, "blocked"), "{msg}");
+    assert!(msg.contains("the screen could not be read"), "{msg}");
+    assert_eq!(enters(&f), 0);
+    assert!(event_payloads(&f, "run.prompt_unsent").is_empty());
+}
+
 #[test]
 fn start_presses_one_extra_enter_after_waiting_the_whole_start_window() {
     // the prompt stalled and its Enter was lost: the box still holds the text
     let f = setup();
     start_window(&f, 4_321);
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "stalled"}] }))
+        .script(serde_json::json!({ "prompt": [{"error": "stalled", "box": kickoff_box(&f)}] }))
         .unwrap();
     let res = f.repo.ok(&["run", "start", &f.issue]);
     assert_eq!(res["run"]["state"], "working", "{res}");
@@ -1165,7 +1230,9 @@ fn start_succeeds_when_the_extra_enter_is_reported_late_too() {
     let f = setup();
     start_window(&f, 5_000);
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "stalled", "enter_lag_ms": 1500}] }))
+        .script(serde_json::json!({
+            "prompt": [{"error": "stalled", "enter_lag_ms": 1500, "box": kickoff_box(&f)}]
+        }))
         .unwrap();
     let res = f.repo.ok(&["run", "start", &f.issue]);
     assert_eq!(res["run"]["state"], "working", "{res}");
@@ -1179,7 +1246,7 @@ fn start_does_not_trust_a_prompt_call_that_timed_out() {
     // `prompt` ended in `timeout` and the agent is still idle: the text was never submitted
     let f = setup();
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "timeout"}] }))
+        .script(serde_json::json!({ "prompt": [{"error": "timeout", "box": kickoff_box(&f)}] }))
         .unwrap();
     let res = f.repo.ok(&["run", "start", &f.issue]);
     assert_eq!(res["run"]["state"], "working", "{res}");
@@ -1195,7 +1262,9 @@ fn start_does_not_trust_a_prompt_call_that_timed_out() {
 fn start_blocks_when_the_kickoff_stays_unsent_after_the_extra_submit_key() {
     let f = setup();
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "stalled", "swallow_enter": 99}] }))
+        .script(serde_json::json!({
+            "prompt": [{"error": "stalled", "swallow_enter": 99, "box": kickoff_box(&f)}]
+        }))
         .unwrap();
     let (code, ecode, msg) = f.repo.err(&["run", "start", &f.issue]);
     assert_eq!((code, ecode.as_str()), (1, "blocked"), "{msg}");
@@ -1233,7 +1302,7 @@ fn start_presses_the_submit_key_after_a_short_first_window_not_the_whole_budget(
     // asf-164: the prompt was typed, the Enter lost, and the key came after the full 90 s or never
     let f = setup();
     fake(&f)
-        .script(serde_json::json!({ "prompt": [{"error": "timeout"}] }))
+        .script(serde_json::json!({ "prompt": [{"error": "timeout", "box": kickoff_box(&f)}] }))
         .unwrap();
     let res = f.repo.ok(&["run", "start", &f.issue]);
     assert_eq!(res["run"]["state"], "working", "{res}");
@@ -1304,7 +1373,7 @@ fn start_reports_an_agent_that_is_not_idle_as_the_reason_for_no_key() {
     let f = setup();
     fake(&f)
         .script(serde_json::json!({
-            "prompt": [{"error": "stalled", "swallow_enter": 99}],
+            "prompt": [{"error": "stalled", "swallow_enter": 99, "box": kickoff_box(&f)}],
             "info": vec![serde_json::json!({"state": "unknown"}); 20]
         }))
         .unwrap();
