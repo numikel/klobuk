@@ -148,8 +148,10 @@ allow_emails = ["me@corp.example", "team.example"]
 - A missing file is not an error and changes nothing. A file that exists but cannot be read or
   parsed (also an unknown key, so a typo does not switch a list off silently) stops `klobuk export`
   and the automatic export; the error names the file and the line, never an entry.
-- A watched word is matched as a whole word, case-insensitively, with Unicode letters: `zedwick`
-  hides `Zedwick,` and `ZEDWICK`, but not `zedwicks`, `zedwick2` or the domain `zedwickfarm.example`.
+- A watched word is matched as a whole word, with Unicode letters: `zedwick` hides `Zedwick,` and
+  `ZEDWICK`, but not `zedwicks`, `zedwick2` or the domain `zedwickfarm.example`. Matching ignores
+  case and Unicode form (precomposed or decomposed letters), here and in `allow_emails`; a spelling
+  without the diacritic is a different word and needs its own entry.
   A letter, digit or combining mark next to the word makes it another word; `_`, `-` and `.` do not.
   An entry may hold several words (`anna maria`); blank entries are ignored.
 - The account name of the current user (the environment variables `USERNAME`, `USER` and `LOGNAME`)

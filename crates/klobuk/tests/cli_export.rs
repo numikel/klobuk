@@ -625,6 +625,36 @@ fn two_exports_with_a_private_file_are_byte_identical() {
     assert!(!text.to_lowercase().contains("zedwick"), "{text}");
 }
 
+/// The list spells the word precomposed, the store holds it decomposed (as text from macOS does).
+#[test]
+fn a_decomposed_word_is_masked_and_warned_about_and_other_text_keeps_its_bytes() {
+    let r = Repo::initialised();
+    let (_dir, file) =
+        private_file("watch = [\"z\u{119}dwi\u{144}\"]\nallow_emails = [\"j\u{f3}zef@corp.example\"]\n");
+    let untouched = "zo\u{301}\u{142}w, Ze\u{328}dwin\u{301}ski, mail Jo\u{301}zef@corp.example";
+    let (v, code) = json_private(
+        &r,
+        &file,
+        &[
+            "issue",
+            "create",
+            "--title",
+            "Ask Ze\u{328}dwin\u{301} about it",
+            "--body",
+            untouched,
+            "--ready",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+
+    let (v, code) = json_private(&r, &file, &["export"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(kinds_of(&v), [("title".to_string(), "watched-word".to_string())]);
+    let text = std::fs::read_to_string(r.path().join(".factory/issues.jsonl")).unwrap();
+    assert!(text.contains(r#""title":"Ask [redacted] about it""#), "{text}");
+    assert!(text.contains(untouched), "{text}");
+}
+
 #[test]
 fn strict_fails_on_a_watched_word_and_the_message_never_holds_it() {
     let r = Repo::initialised();

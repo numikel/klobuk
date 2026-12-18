@@ -9,6 +9,9 @@
 
 use std::borrow::Cow;
 
+use caseless::Caseless;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
 // ---- home paths ----
 
 fn is_sep(c: char) -> bool {
@@ -209,20 +212,91 @@ pub const WATCH_MARKER: &str = "[redacted]";
 /// A letter, a digit or a combining mark: what a watched word may not be glued to. `_`, `-` and `.`
 /// separate words, so `anna_k` and `anna-maria` hold the word `anna` while `annals` and `anna2` do not.
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c)
+    c.is_alphanumeric() || is_combining_mark(c)
 }
 
-/// The entries as lowercase characters (so a match needs no byte arithmetic on a lowercased copy of
-/// the text, whose length can differ), longest first so `anna maria` wins over `anna`.
+/// A variation selector only picks the glyph of the character before it.
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Appends the canonical caseless form of `s` (Unicode 3.13, D145: NFD, full case folding, NFD),
+/// without variation selectors. Two strings that differ only in case or Unicode form give the same.
+fn fold_into(s: &str, out: &mut Vec<char>) {
+    out.extend(
+        s.chars()
+            .filter(|c| !is_variation_selector(*c))
+            .nfd()
+            .default_case_fold()
+            .nfd(),
+    );
+}
+
+fn fold(s: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    fold_into(s, &mut out);
+    out
+}
+
+/// A text in canonical caseless form that still knows where each piece of it came from. A piece is a
+/// cluster: one character and the combining marks glued to it. Normalization never moves anything
+/// across a cluster, so the clusters fold one by one, and a match that starts and ends between two
+/// clusters is an exact span of the original.
+struct Folded {
+    chars: Vec<char>,
+    /// (byte offset in the original, index in `chars`) of every cluster, then the end of both.
+    clusters: Vec<(usize, usize)>,
+}
+
+impl Folded {
+    fn new(text: &str) -> Folded {
+        let mut chars = Vec::with_capacity(text.len());
+        let mut clusters = Vec::new();
+        let mut starts = text
+            .char_indices()
+            .filter(|&(i, c)| i == 0 || !is_combining_mark(c))
+            .map(|(i, _)| i)
+            .peekable();
+        while let Some(at) = starts.next() {
+            let end = starts.peek().copied().unwrap_or(text.len());
+            clusters.push((at, chars.len()));
+            fold_into(&text[at..end], &mut chars);
+        }
+        clusters.push((text.len(), chars.len()));
+        Folded { chars, clusters }
+    }
+
+    /// Whether cluster `n` belongs to a word; `false` past the last one.
+    fn is_word(&self, n: usize) -> bool {
+        self.clusters
+            .get(n..n + 2)
+            .is_some_and(|w| self.chars[w[0].1..w[1].1].iter().copied().any(is_word_char))
+    }
+
+    /// The cluster after the watched word that starts at cluster `n` as a whole word, or `None`.
+    /// An entry that begins (or ends) with a non-letter has no word boundary to check on that side.
+    fn watched_at(&self, n: usize, pats: &[Vec<char>]) -> Option<usize> {
+        let from = self.clusters[n].1;
+        let before_ok = n == 0 || !self.is_word(n - 1);
+        pats.iter().find_map(|pat| {
+            if !self.chars[from..].starts_with(pat) {
+                return None;
+            }
+            let to = from + pat.len();
+            let end = self.clusters.partition_point(|&(_, k)| k < to);
+            let whole = self.clusters[end].1 == to; // not inside a cluster
+            let start_ok = before_ok || !is_word_char(pat[0]);
+            let end_ok = !is_word_char(*pat.last()?) || !self.is_word(end);
+            (whole && start_ok && end_ok).then_some(end)
+        })
+    }
+}
+
+/// The entries in the form the text is compared in, longest first so `anna maria` wins over `anna`.
 fn watch_patterns(words: &[&str]) -> Vec<Vec<char>> {
     let mut pats: Vec<Vec<char>> = words
         .iter()
-        .map(|w| {
-            w.trim()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .collect::<Vec<char>>()
-        })
+        .map(|w| fold(w.trim()))
         .filter(|p| !p.is_empty())
         .collect();
     pats.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -230,59 +304,31 @@ fn watch_patterns(words: &[&str]) -> Vec<Vec<char>> {
     pats
 }
 
-/// Byte length of the start of `text` that equals `pat` when both are lowercased, or `None`.
-fn folded_prefix_len(text: &str, pat: &[char]) -> Option<usize> {
-    let (mut k, mut end) = (0, 0);
-    for (off, c) in text.char_indices() {
-        if k == pat.len() {
-            break;
-        }
-        for lc in c.to_lowercase() {
-            if pat.get(k) != Some(&lc) {
-                return None;
-            }
-            k += 1;
-        }
-        end = off + c.len_utf8();
-    }
-    (k == pat.len()).then_some(end)
-}
-
-/// Byte length of the watched word that starts at byte `i` of `text` as a whole word, or `None`.
-/// An entry that begins (or ends) with a non-letter has no word boundary to check on that side.
-fn watched_at(text: &str, i: usize, pats: &[Vec<char>]) -> Option<usize> {
-    let before_ok = text[..i].chars().next_back().is_none_or(|c| !is_word_char(c));
-    pats.iter().find_map(|pat| {
-        let len = folded_prefix_len(&text[i..], pat)?;
-        let start_ok = before_ok || !is_word_char(pat[0]);
-        let end_ok =
-            !is_word_char(*pat.last()?) || text[i + len..].chars().next().is_none_or(|c| !is_word_char(c));
-        (start_ok && end_ok).then_some(len)
-    })
-}
-
 /// Replaces every watched word in `text` with [`WATCH_MARKER`].
 ///
 /// `words` are the entries of the owner's private list (and the account name); the function reads
-/// no file and no environment. A word matches as a whole word, case-insensitively, with Unicode
-/// letters: `anna` matches `Anna,` and `ANNA`, but not `annals`, `anna2` or the domain `annalsk.example`.
-/// An entry may hold several words (`anna maria`); blank entries are ignored. Text without a watched
-/// word comes back borrowed and unchanged.
+/// no file and no environment. A word matches as a whole word, ignoring case (full Unicode case
+/// folding) and the Unicode form of the entry and of the text: `anna` matches `Anna,` and `ANNA`,
+/// but not `annals`, `anna2` or the domain `annalsk.example`, and a letter with a diacritic matches
+/// precomposed or decomposed, but never the letter without it. The replaced span is the word as the
+/// text spells it, its combining marks included. An entry may hold several words (`anna maria`);
+/// blank entries are ignored. Text without a watched word comes back borrowed and unchanged.
 pub fn redact_watched_words<'a>(text: &'a str, words: &[&str]) -> Cow<'a, str> {
     let pats = watch_patterns(words);
     if pats.is_empty() {
         return Cow::Borrowed(text);
     }
+    let folded = Folded::new(text);
     let mut out = String::new();
-    let (mut last, mut i) = (0, 0);
-    while let Some(c) = text[i..].chars().next() {
-        if let Some(len) = watched_at(text, i, &pats) {
-            out.push_str(&text[last..i]);
+    let (mut last, mut n) = (0, 0);
+    while n + 1 < folded.clusters.len() {
+        if let Some(end) = folded.watched_at(n, &pats) {
+            out.push_str(&text[last..folded.clusters[n].0]);
             out.push_str(WATCH_MARKER);
-            i += len;
-            last = i;
+            last = folded.clusters[end].0;
+            n = end;
         } else {
-            i += c.len_utf8();
+            n += 1;
         }
     }
     if last == 0 {
@@ -378,33 +424,36 @@ fn is_exempt_domain(domain: &str) -> bool {
 
 /// Whether `local@domain` is on the owner's allow list: an entry with a local part is one exact
 /// address, an entry without one (`corp.example` or `@corp.example`) is that whole domain only, not
-/// its subdomains. Case does not matter.
+/// its subdomains. Case and Unicode form do not matter, as for the watched words.
 fn is_allowed(local: &str, domain: &str, allowed: &[&str]) -> bool {
+    let (local, domain) = (fold(local), fold(domain));
     allowed.iter().map(|a| a.trim()).any(|a| match a.rfind('@') {
-        Some(p) if p > 0 => {
-            a[..p].eq_ignore_ascii_case(local)
-                && a[p + 1..].trim_end_matches('.').eq_ignore_ascii_case(domain)
-        }
-        _ => a
-            .trim_start_matches('@')
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(domain),
+        Some(p) if p > 0 => fold(&a[..p]) == local && fold(a[p + 1..].trim_end_matches('.')) == domain,
+        _ => fold(a.trim_start_matches('@').trim_end_matches('.')) == domain,
     })
+}
+
+/// A letter of any script or an ASCII digit, with the marks of a decomposed letter: what a mailbox or
+/// a domain label is spelled with.
+fn is_address_char(c: char) -> bool {
+    c.is_alphabetic() || c.is_ascii_digit() || is_combining_mark(c)
 }
 
 fn has_email(text: &str, allowed: &[&str]) -> bool {
     text.match_indices('@').any(|(at, _)| {
-        let local = text[..at]
+        // bytes, not characters: the local part is cut out of `text` below
+        let local: usize = text[..at]
             .chars()
             .rev()
-            .take_while(|c| c.is_ascii_alphanumeric() || "._%+-".contains(*c))
-            .count();
+            .take_while(|c| is_address_char(*c) || "._%+-".contains(*c))
+            .map(char::len_utf8)
+            .sum();
         if local == 0 {
             return false;
         }
         let rest = &text[at + 1..];
         let dlen = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+            .find(|c: char| !(is_address_char(c) || c == '.' || c == '-'))
             .unwrap_or(rest.len());
         let domain = rest[..dlen].trim_end_matches('.');
         // `git@github.com:owner/repo` is a remote URL, not a mailbox
@@ -415,8 +464,8 @@ fn has_email(text: &str, allowed: &[&str]) -> bool {
         let tld = domain.rsplit('.').next().unwrap_or("");
         !scp && domain.contains('.')
             && domain.split('.').all(|l| !l.is_empty())
-            && tld.len() >= 2
-            && tld.chars().all(|c| c.is_ascii_alphabetic())
+            && tld.chars().filter(|c| c.is_alphabetic()).count() >= 2
+            && tld.chars().all(|c| c.is_alphabetic() || is_combining_mark(c))
             && !is_exempt_domain(domain)
             && !is_allowed(&text[at - local..at], domain, allowed)
     })
@@ -495,6 +544,7 @@ pub fn scan_findings(text: &str, lists: &PrivateLists) -> Vec<FindingKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn redact(text: &str) -> String {
         redact_home_paths(text, &[]).into_owned()
@@ -895,7 +945,177 @@ mod tests {
         );
     }
 
+    // ---- Unicode forms of a watched word ----
+
+    /// One invented name (Zędwiń) precomposed, decomposed, mixed both ways, and in capitals.
+    const FORMS: &[&str] = &[
+        "Z\u{119}dwi\u{144}",
+        "Ze\u{328}dwin\u{301}",
+        "Z\u{119}dwin\u{301}",
+        "Ze\u{328}dwi\u{144}",
+        "Z\u{118}DWI\u{143}",
+        "ZE\u{328}DWIN\u{301}",
+    ];
+
+    #[test]
+    fn a_watched_word_is_found_in_every_unicode_form_of_entry_and_text() {
+        for entry in FORMS {
+            for word in FORMS {
+                let text = format!("Ask {word}, now");
+                assert_eq!(
+                    watch(&text, &[entry]),
+                    "Ask [redacted], now",
+                    "entry {entry:?} against text {word:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_order_of_two_marks_on_one_letter_does_not_matter() {
+        // a with an acute above and a dot below, spelled four ways
+        let forms = [
+            "\u{1ea1}\u{301}",
+            "\u{e1}\u{323}",
+            "a\u{301}\u{323}",
+            "a\u{323}\u{301}",
+        ];
+        for entry in forms {
+            for word in forms {
+                let entry = format!("q{entry}rbel");
+                let text = format!("by q{word}rbel.");
+                assert_eq!(watch(&text, &[&entry]), "by [redacted].", "{entry:?} {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn full_case_folding_covers_pairs_that_lowercasing_misses() {
+        // sharp s folds to "ss"; the long s and the fi ligature fold to plain letters
+        for (entry, word) in [
+            ("gro\u{df}mut", "GROSSMUT"),
+            ("grossmut", "Gro\u{df}mut"),
+            ("GROSSMUT", "GRO\u{1e9e}MUT"),
+            ("wasp", "wa\u{17f}p"),
+            ("finwick", "\u{fb01}nwick"),
+        ] {
+            let text = format!("({word})");
+            assert_eq!(watch(&text, &[entry]), "([redacted])", "{entry:?} {word:?}");
+        }
+        // half of a folded letter is not a match
+        assert_eq!(watch("gro\u{df}", &["gros"]), "gro\u{df}");
+    }
+
+    #[test]
+    fn the_replaced_span_is_the_word_with_its_marks_and_nothing_else() {
+        let text = "e\u{301}: (Ze\u{328}dwin\u{301}) \u{17c}e\u{301} Ze\u{328}dwin\u{301}";
+        assert_eq!(
+            watch(text, &["z\u{119}dwi\u{144}"]),
+            "e\u{301}: ([redacted]) \u{17c}e\u{301} [redacted]"
+        );
+    }
+
+    #[test]
+    fn decomposed_text_without_a_hit_is_borrowed_and_byte_identical() {
+        for t in [
+            "Ze\u{328}dwin\u{301}ski",
+            "a\u{301}\u{323} and \u{212b}ngstrom",
+            "\u{301}leading mark, \u{ac00} hangul",
+        ] {
+            let out = redact_watched_words(t, &["z\u{119}dwi\u{144}", "\u{c5}ng"]);
+            assert!(matches!(out, Cow::Borrowed(_)), "{t:?}");
+            assert_eq!(out.as_bytes(), t.as_bytes());
+        }
+    }
+
+    #[test]
+    fn the_whole_word_rule_holds_in_both_forms() {
+        // the unmarked entry is another word than the same letters with a mark, in either form
+        for t in ["zedwin\u{301}", "zedwi\u{144}", "ze\u{328}dwin", "z\u{119}dwin"] {
+            assert_eq!(watch(t, &["zedwin"]), t, "{t:?}");
+        }
+        // inside a longer word, also next to a decomposed letter
+        for t in [
+            "Ze\u{328}dwin\u{301}ski",
+            "oZe\u{328}dwin\u{301}",
+            "e\u{301}Ze\u{328}dwin\u{301}",
+            "Ze\u{328}dwin\u{301}e\u{301}",
+        ] {
+            assert_eq!(watch(t, &["Z\u{119}dwi\u{144}"]), t, "{t:?}");
+        }
+        // a marked entry does not match the unmarked letters
+        assert_eq!(watch("zedwin", &["z\u{119}dwi\u{144}"]), "zedwin");
+    }
+
+    /// A variation selector only picks a glyph: it does not make another word, and it goes with the
+    /// letter it follows.
+    #[test]
+    fn a_variation_selector_does_not_hide_a_word() {
+        assert_eq!(watch("zedwin\u{fe0f}!", &["zedwin"]), "[redacted]!");
+        assert_eq!(watch("zed\u{fe0e}win", &["zedwin"]), "[redacted]");
+        assert_eq!(
+            watch("\u{2602}\u{fe0f}zedwin", &["zedwin"]),
+            "\u{2602}\u{fe0f}[redacted]"
+        );
+    }
+
+    /// Characters whose normalization or folding is not one to one: marks in every order, U+0345
+    /// (a mark that folds to a letter), composed marks, Hangul jamo, a variation selector.
+    const TRICKY: &[char] = &[
+        'a', 'e', ' ', '\u{e9}', '\u{301}', '\u{323}', '\u{345}', '\u{1fc3}', '\u{344}', '\u{f73}',
+        '\u{ac00}', '\u{1161}', '\u{11a8}', '\u{df}', '\u{130}', '\u{212b}', '\u{fe0f}',
+    ];
+
+    proptest! {
+        /// The matcher folds cluster by cluster; that must give what folding the whole text gives.
+        #[test]
+        fn folding_by_cluster_equals_folding_the_whole_text(
+            chars in proptest::collection::vec(proptest::sample::select(TRICKY.to_vec()), 0..16),
+        ) {
+            let text: String = chars.into_iter().collect();
+            prop_assert_eq!(Folded::new(&text).chars, fold(&text));
+        }
+    }
+
+    #[test]
+    fn a_decomposed_hit_gives_both_the_marker_and_the_warning() {
+        let words = ["z\u{119}dwi\u{144}"];
+        let text = "ask Ze\u{328}dwin\u{301}";
+        assert_eq!(watch(text, &words), "ask [redacted]");
+        assert_eq!(kinds_with(text, &words, &[]), ["watched-word"]);
+    }
+
     // ---- the e-mail allow list ----
+
+    #[test]
+    fn the_allow_list_matches_in_every_unicode_form_and_case() {
+        for (entry, text) in [
+            ("j\u{f3}zef@corp.example", "Jo\u{301}zef@corp.example"),
+            ("jo\u{301}zef@corp.example", "J\u{d3}ZEF@corp.example"),
+            ("z\u{f3}\u{142}w.example", "a@zo\u{301}\u{142}w.example"),
+            ("@Zo\u{301}\u{142}w.example", "a@z\u{f3}\u{142}w.example."),
+            ("strasse@corp.example", "stra\u{df}e@corp.example"),
+        ] {
+            assert!(kinds_with(text, &[], &[entry]).is_empty(), "{entry:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_with_other_letters_warns_unless_it_is_the_allowed_one() {
+        // the whole local part is compared, not the ASCII tail after the last accented letter
+        for allowed in ["zef@corp.example", "jozef@corp.example"] {
+            for t in ["j\u{f3}zef@corp.example", "jo\u{301}zef@corp.example"] {
+                assert_eq!(kinds_with(t, &[], &[allowed]), ["email"], "{t:?}");
+            }
+        }
+        // a domain with accented letters is an address too, in either form
+        for t in [
+            "a@biuro.z\u{f3}\u{142}w.example",
+            "a@biuro.zo\u{301}\u{142}w.example",
+        ] {
+            assert_eq!(kinds_with(t, &[], &[]), ["email"], "{t:?}");
+        }
+    }
 
     #[test]
     fn an_allowed_address_or_whole_domain_does_not_warn() {
