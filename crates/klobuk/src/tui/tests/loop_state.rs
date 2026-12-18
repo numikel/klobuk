@@ -305,6 +305,39 @@ fn every_view_but_now_carries_the_banner_with_the_reason_and_the_fix() {
 }
 
 #[test]
+fn a_stopped_observe_loop_does_not_offer_s_as_the_same_thing() {
+    // S always starts the loop with --dispatch, which spends money: an owner who only watched must
+    // be told so, in the banner and in the window Enter opens
+    let s = with_loop(
+        snapshot(),
+        stopped(Some("max_ticks"), 14 * 60),
+        ServeMode::Observe,
+    );
+    let notice = s.loop_notice().unwrap();
+    assert!(
+        notice.contains("press S to start it with --dispatch, or run klobuk serve"),
+        "{notice}"
+    );
+    assert!(
+        !notice.contains("press S or run"),
+        "S is not the same as plain serve: {notice}"
+    );
+    let explanation = s.loop_explanation().unwrap();
+    assert!(
+        explanation.contains("press S to start it with --dispatch, or run klobuk serve"),
+        "{explanation}"
+    );
+    // without the runtime there is no S, only the command it was running with
+    let mut no_herdr = s.clone();
+    no_herdr.runtime_ok = Some(false);
+    let notice = no_herdr.loop_notice().unwrap();
+    assert!(
+        notice.ends_with("run in a separate terminal: klobuk serve"),
+        "{notice}"
+    );
+}
+
+#[test]
 fn a_running_loop_has_no_banner() {
     let s = with_loop(snapshot(), running(ServeMode::Dispatch, 5), ServeMode::Dispatch);
     for view in View::ALL {

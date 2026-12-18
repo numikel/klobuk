@@ -225,13 +225,17 @@ impl Snapshot {
     }
 
     /// How to start the loop from here: the start key when the runtime answers, else the command for a
-    /// terminal of its own.
+    /// terminal of its own. `S` always starts the loop with dispatch (it spends money), so after a loop
+    /// that only observed the advice says what `S` does instead of offering it as the same thing.
     fn start_advice(&self, mode: ServeMode) -> String {
         let command = match mode {
             ServeMode::Dispatch => "klobuk serve --dispatch",
             ServeMode::Observe => "klobuk serve",
         };
         match self.runtime_ok {
+            Some(true) if mode == ServeMode::Observe => {
+                format!("press S to start it with --dispatch, or run {command}")
+            }
             Some(true) => format!("press S or run {command}"),
             Some(false) => format!("Herdr is not available, run in a separate terminal: {command}"),
             None => command.to_string(),

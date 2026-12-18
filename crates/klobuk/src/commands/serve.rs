@@ -900,11 +900,11 @@ pub fn request_loop_stop(root: &Path, reason: &str) -> Result<StopOutcome, AppEr
     let reason = serve_pulse::clean_reason(reason, CLI_STOP_REASON);
     let (pulse, state) = look_at_loop(root);
     let running = pulse.filter(|_| state.is_running());
+    let in_transit =
+        || AppError::conflict("the loop is just starting or already on its way out; try again in a moment");
     let Some(p) = running else {
         if serve_pulse::lock_held(root) == Some(true) {
-            return Err(AppError::conflict(
-                "the loop is just starting or already on its way out; try again in a moment",
-            ));
+            return Err(in_transit());
         }
         return Ok(StopOutcome {
             stop_requested: false,
@@ -912,6 +912,11 @@ pub fn request_loop_stop(root: &Path, reason: &str) -> Result<StopOutcome, AppEr
             reason,
         });
     };
+    // A loop that starts over a crashed one holds the lock before it writes its own pulse: the pulse
+    // is still the dead loop's, and a request addressed to its pid would never be read.
+    if p.lock && serve_pulse::pid_alive(p.pid) == Some(false) {
+        return Err(in_transit());
+    }
     if !p.lock {
         return Err(AppError::conflict(format!(
             "the loop (pid {}) was started by an older klobuk and cannot be asked to stop; press Ctrl+C in its terminal",
@@ -1074,30 +1079,38 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
             "klobuk serve: the previous loop left no stop reason (killed, crashed or restarted); taking over"
         );
     }
-    // starting the loop is how the owner resumes a pause that `limits.after_reset = "wait"` held; here,
-    // so that a refused second loop and a single `--once` tick leave it in place
-    ctx.release_hold();
     let mode = if a.dispatch {
         ServeMode::Dispatch
     } else {
         ServeMode::Observe
     };
+    // Our own pulse goes first: until it is on disk the pulse is the previous loop's, and a stop asked
+    // now would be addressed to a dead pid and never read.
+    let mut hb = Heartbeat::start(&ctx.root, mode, &ctx.config, a);
+    // starting the loop is how the owner resumes a pause that `limits.after_reset = "wait"` held; here,
+    // so that a refused second loop and a single `--once` tick leave it in place
+    ctx.release_hold();
     eprintln!(
         "klobuk serve: every {interval}s{} (Ctrl+C to stop)",
         if a.dispatch { " with dispatch" } else { "" }
     );
     // What a stopped serve left mid-way would never be touched again: no gate run is behind it now.
-    let recovered = merge::recover_orphans(&ctx)?;
-    if !recovered.is_empty() {
-        let ids: Vec<String> = recovered.iter().map(ToString::to_string).collect();
-        eprintln!(
-            "klobuk serve: {} merge item(s) left in rebasing/gating by an earlier run went back to the queue: {}",
-            ids.len(),
-            ids.join(", ")
-        );
+    match merge::recover_orphans(&ctx) {
+        Ok(recovered) if !recovered.is_empty() => {
+            let ids: Vec<String> = recovered.iter().map(ToString::to_string).collect();
+            eprintln!(
+                "klobuk serve: {} merge item(s) left in rebasing/gating by an earlier run went back to the queue: {}",
+                ids.len(),
+                ids.join(", ")
+            );
+        }
+        Ok(_) => {}
+        Err(e) => {
+            hb.stop(format!("error: {}", e.message));
+            return Err(e);
+        }
     }
     let mut gate = GateSlot::reporting_to(&ctx.root);
-    let mut hb = Heartbeat::start(&ctx.root, mode, &ctx.config, a);
     let result = serve_loop(cli, a, &mut ctx, &mut reminders, &mut gate, &mut hb);
     if let Err(e) = &result {
         if hb.pulse.stopped_at.is_none() {
@@ -1315,6 +1328,48 @@ mod tests {
             takeover_check(Some(&stopped), now, Some(true)).is_ok(),
             "a clean stop is free"
         );
+    }
+
+    /// A process id that existed a moment ago and is gone.
+    fn dead_pid() -> u32 {
+        let mut command = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit 0"]);
+            c
+        } else {
+            std::process::Command::new("true")
+        };
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn a_stop_asked_while_a_loop_starts_over_a_crashed_one_is_not_reported_as_accepted() {
+        // The new loop holds the lock, but the pulse on disk is still the crashed loop's: lock true, no
+        // stop, fresh, and a pid nobody answers to. A request addressed to that pid would never be read.
+        let dir = tempfile::tempdir().unwrap();
+        let mut crashed = pulse_at(&now_rfc3339(), 10);
+        crashed.lock = true;
+        crashed.pid = dead_pid();
+        serve_pulse::write(dir.path(), &crashed).unwrap();
+        let _starting = serve_pulse::acquire_lock(dir.path()).unwrap().expect("free");
+
+        let err = request_loop_stop(dir.path(), "too late").unwrap_err();
+        assert!(err.message.contains("just starting"), "{}", err.message);
+        assert!(
+            serve_pulse::read_stop_request(dir.path()).is_none(),
+            "nothing is written for a loop that will not read it"
+        );
+
+        // the same pulse with a live pid is the loop's own: the request goes to it
+        let mut own = crashed.clone();
+        own.pid = std::process::id();
+        serve_pulse::write(dir.path(), &own).unwrap();
+        let outcome = request_loop_stop(dir.path(), "too late").unwrap();
+        assert!(outcome.stop_requested, "{outcome:?}");
+        assert_eq!(outcome.pid, Some(std::process::id()));
     }
 
     #[test]
