@@ -440,11 +440,23 @@ klobuk run show mp-3       # run state, cost, tool calls, live agent state
 klobuk issue inbox         # unread comments addressed to you (`human`) or to all
 ```
 
+A worker that cannot go on without you (a tool is missing, you must grant access) posts a BLOCKER and
+ends its turn. A run whose worker has ended its turn with an open BLOCKER or QUESTION to `human` is
+`blocked` at once, as **waiting for you**: the run list, the TUI (Board, Agents, NEEDS YOU) and the loop
+header show the first line of the comment, and the reply (`a` in the TUI, or
+`klobuk run reply <id> "…"`) answers it and sends the worker on. A worker still inside its turn is not
+shown as waiting. A run whose pane is gone, or whose session stopped reporting (restored after a restart
+without the factory's settings), fails with that reason; its issue is `ready` again and a new start
+goes on from the kept branch.
+
 When a worker asks a question (AskUserQuestion in its pane) or hits a permission prompt, its run
 becomes `blocked`, a BLOCKER comment with the last screen lines lands in your inbox, and every TUI
 view shows a banner `klobuk-N is waiting for your answer`. A non-blocking question is a QUESTION
 comment addressed to `human`; `klobuk issue finish` refuses until it has an ANSWER. Answer from the
-TUI or from the shell. In the TUI, `a` opens the question with its options. `↑`/`↓` move the
+TUI or from the shell. The factory records every `AskUserQuestion` dialog itself: a QUESTION with all
+its options when it opens and an ANSWER with the choice (or the typed text) when it returns, however
+you answered; picking the grant option of a `SCOPE:` request adds the paths to the issue's scope. In
+the TUI, `a` opens the question with its options. `↑`/`↓` move the
 highlight and the window stays open; a digit or `Enter` answers (on a one-question dialog and a
 permission prompt `y`/`n` are sent too); `t` types a reply; `Esc` closes without sending. Where the
 options have previews, only `Enter` on the highlighted option answers, so move with the arrows. From
@@ -571,10 +583,10 @@ klobuk issue comment mp-3 --type STATUS --body "Parser done, tests green."
 
 Types: `QUESTION`, `ANSWER`, `DECISION`, `HANDOFF`, `BLOCKER`, `STATUS`, `FYI`. `--to` is an
 issue id, `all` or `human`. Questions never get lost: a question that changes the deliverable is
-asked with Claude Code's `AskUserQuestion` tool in the pane (the run shows up as `blocked` with the
-question in your inbox; answer with `klobuk run keys <id> 1` or `klobuk run reply`), a question that does
-not block is a QUESTION comment to `human`, and `klobuk issue finish` is refused while such a question
-has no ANSWER. Decisions a worker takes on its own are posted as DECISION comments, not buried in
+asked with Claude Code's `AskUserQuestion` tool in the pane (the run shows up as `blocked`, the factory
+records the question and your answer; answer with `klobuk run keys <id> 1` or `klobuk run reply`), a
+worker that cannot go on posts a BLOCKER and stops, and `klobuk issue finish` is refused while a
+QUESTION to `human` has no ANSWER. Decisions a worker takes on its own are posted as DECISION comments, not buried in
 the report. `klobuk issue inbox` shows the unread ones for the current lane and
 advances a read cursor (`--peek` does not). Hand-offs addressed to an issue are copied into the
 brief of the worker that later picks it up.
