@@ -861,7 +861,7 @@ fn run_start_with_a_scope_that_misses_the_file_warns_without_naming_the_task() {
     for part in [
         "WARNING",
         "README.txt",
-        "will not be merged",
+        "No branch will be merged",
         "git add README.txt",
         "git commit -m \"chore: commit local changes\" -- README.txt",
     ] {
@@ -916,7 +916,7 @@ fn serve_warns_at_start_up_and_in_its_ticks() {
     for part in [
         "WARNING",
         "README.txt",
-        "will not be merged",
+        "No branch will be merged",
         "git add README.txt",
     ] {
         assert!(err.contains(part), "{part:?} missing in {err}");

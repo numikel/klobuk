@@ -87,7 +87,7 @@ fn every_view_but_now_has_a_banner_while_a_file_stays_uncommitted() {
             .find(|l| l.contains("uncommitted: src/lib.rs"))
             .unwrap_or_else(|| panic!("{view:?}: no banner:\n{t}"));
         assert!(
-            banner.contains("will not be merged") && banner.contains("[1] Now"),
+            banner.contains("no branch will be merged") && banner.contains("[1] Now"),
             "{view:?}: {banner:?}"
         );
     }
@@ -234,4 +234,65 @@ fn now_keeps_the_other_sections_on_screen_with_many_uncommitted_files() {
             assert!(t.contains("+2 more tasks"), "{t}");
         }
     }
+}
+
+#[test]
+fn now_and_the_banner_say_how_much_the_file_blocks() {
+    for (file, said, other) in [
+        (CONFIG_PATH, "branch changing it will not", "no branch"),
+        ("src/lib.rs", "no branch will be merged", "branch changing"),
+    ] {
+        let banner = screen(View::Board, dirty(desk(vec![]), file), 120, 30);
+        assert!(
+            banner.contains(said) && !banner.contains(other),
+            "{file}:\n{banner}"
+        );
+    }
+    for (file, said, other) in [
+        (
+            CONFIG_PATH,
+            "a branch that changes it will not be merged",
+            "no branch",
+        ),
+        (
+            "src/lib.rs",
+            "no branch will be merged until it is committed",
+            "a branch that changes",
+        ),
+    ] {
+        let t = screen(View::Now, dirty(desk(vec![]), file), 120, 30);
+        assert!(t.contains(said) && !t.contains(other), "{file}:\n{t}");
+        // the narrow terminal keeps the meaning in the banner
+        let narrow = screen(View::Board, dirty(desk(vec![]), file), MIN_WIDTH, 30);
+        assert!(narrow.contains("will"), "{file}:\n{narrow}");
+    }
+}
+
+/// A command is copied from the screen: a wrapped one would commit something else.
+#[test]
+fn now_never_breaks_a_command_across_two_lines() {
+    let long = |i: usize| format!("src/module_{i}/a_rather_long_name.rs");
+    let add = "git add -u";
+    let commit = "git commit -m \"chore: commit local changes\"";
+    for (files, width) in [
+        (vec![long(1), long(2)], 120),
+        (vec![long(1)], MIN_WIDTH),
+        (vec![long(1), long(2), long(3)], 100),
+    ] {
+        let mut s = busy(Status::InProgress, true);
+        s.uncommitted = Uncommitted::new(files.clone());
+        let t = screen(View::Now, s, width, 30);
+        let commands: Vec<&str> = t
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("git "))
+            .collect();
+        assert_eq!(commands, [add, commit], "{width} columns, {files:?}:\n{t}");
+    }
+    // where the command with the name fits, it names the file
+    let mut s = busy(Status::InProgress, true);
+    s.uncommitted = Uncommitted::new(vec![long(1)]);
+    let t = screen(View::Now, s, 120, 30);
+    let named = format!("{commit} -- {}", long(1));
+    assert!(t.lines().any(|l| l.trim() == named), "{t}");
 }

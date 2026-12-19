@@ -41,8 +41,9 @@ pub fn run(cli: &Cli, cmd: &RepoCmd) -> Result<Rendered, AppError> {
 }
 
 /// Tracked files of the main checkout with uncommitted changes. The merge queue blocks a branch that
-/// changes one of them (`commands/merge.rs`, step 2b), so klobuk says it before a worker has finished.
-/// It only warns: nothing is committed and nothing is refused.
+/// changes one of them (`commands/merge.rs`, step 2b), and with one outside `.factory/` the
+/// fast-forward refuses every branch, so klobuk says it before a worker has finished. It only warns:
+/// nothing is committed and nothing is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uncommitted {
     pub files: Vec<String>,
@@ -71,6 +72,11 @@ impl Uncommitted {
         Uncommitted::build(files, Vec::new())
     }
 
+    /// Whether no branch at all is merged while these files stay uncommitted.
+    pub fn blocks_every_branch(&self) -> bool {
+        outside_factory(&self.files)
+    }
+
     /// The same about those files `keep` accepts.
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Option<Uncommitted> {
         let kept = |list: &[String]| list.iter().filter(|f| keep(f)).cloned().collect();
@@ -96,9 +102,14 @@ impl Uncommitted {
         } else {
             ("one of these files", "they are")
         };
+        let consequence = if outside_factory(&files) {
+            format!("No branch will be merged into the main checkout until {until} committed.")
+        } else {
+            format!("A branch that changes {which} will not be merged until {until} committed.")
+        };
         let message = format!(
-            "uncommitted changes to tracked files in the main checkout: {}\nA branch that changes {which} \
-             will not be merged until {until} committed. Commit in the repository root:\n  {}\n  {}",
+            "uncommitted changes to tracked files in the main checkout: {}\n{consequence} Commit in the \
+             repository root:\n  {}\n  {}",
             listed(&files),
             commands[0],
             commands[1]
@@ -110,6 +121,13 @@ impl Uncommitted {
             gone,
         })
     }
+}
+
+/// The factory's own files do not stop a fast-forward; any other modified tracked file does
+/// (`blocking_dirty` in `klobuk-vcs`).
+fn outside_factory(files: &[String]) -> bool {
+    let factory = format!("{FACTORY_DIR}/");
+    files.iter().any(|f| !f.starts_with(&factory))
 }
 
 /// `path` as an argument that PowerShell and bash read the same way; `None` when no spelling is safe
@@ -494,6 +512,29 @@ mod tests {
         ] {
             let found = Uncommitted::new(vec![path.to_string()]).unwrap();
             assert_eq!(found.commands[0], format!("git add {argument}"));
+        }
+    }
+
+    /// `ff_merge` refuses every branch while a tracked file outside `.factory/` is uncommitted.
+    #[test]
+    fn the_message_says_how_much_an_uncommitted_file_blocks() {
+        let message = |files: &[&str]| {
+            let files = files.iter().map(ToString::to_string).collect();
+            Uncommitted::new(files).unwrap().message
+        };
+        let own = message(&[".factory/config.toml"]);
+        assert!(
+            own.contains("A branch that changes this file will not be merged until it is committed."),
+            "{own}"
+        );
+        assert!(!own.contains("No branch"), "{own}");
+        for (files, until) in [
+            (&["README.txt"][..], "it is"),
+            (&[".factory/config.toml", "README.txt"][..], "they are"),
+        ] {
+            let text = message(files);
+            let said = format!("No branch will be merged into the main checkout until {until} committed.");
+            assert!(text.contains(&said), "{text}");
         }
     }
 

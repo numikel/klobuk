@@ -334,11 +334,20 @@ fn uncommitted_banner(found: &Uncommitted, width: usize, theme: &Theme) -> Line<
     let files = listed_first(&found.files, 1);
     let which = if found.files.len() > 1 { "them" } else { "it" };
     let head = format!("{} uncommitted: {files}", Mark::Needs.glyph());
-    let long = format!("{head} · a branch changing {which} will not be merged · [1] Now");
+    let (long, tail) = if found.blocks_every_branch() {
+        (
+            format!("{head} · no branch will be merged until committed · [1] Now"),
+            " · no branch will be merged · [1] Now",
+        )
+    } else {
+        (
+            format!("{head} · a branch changing {which} will not be merged · [1] Now"),
+            " · will not be merged · [1] Now",
+        )
+    };
     let line = if super::snapshot::text_width(&long) <= width {
         long
     } else {
-        let tail = " · will not be merged · [1] Now";
         let room = width.saturating_sub(super::snapshot::text_width(tail));
         format!("{}{tail}", trunc(&head, room))
     };

@@ -27,8 +27,8 @@ use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
-    age, first_line, fit, money, move_selection, offset_of, parse_time, trunc, wrap_text, LoopInfo, Need,
-    NeedSource, Snapshot,
+    age, first_line, fit, money, move_selection, offset_of, parse_time, text_width, trunc, wrap_text,
+    LoopInfo, Need, NeedSource, Snapshot,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -50,6 +50,9 @@ const RUN_STATE_W: usize = 19;
 
 /// How many uncommitted files, and how many tasks they block, the warning names.
 const SHOWN: usize = 3;
+
+/// The column the commands of that warning start in.
+const COMMAND_X: usize = 7;
 
 /// Selection over the NEEDS YOU rows followed by the RUNNING rows.
 #[derive(Debug, Clone, Default)]
@@ -459,8 +462,9 @@ fn heading_for_a_block(snap: &Snapshot, found: &Uncommitted) -> Vec<BlockedMerge
 }
 
 /// The warning about uncommitted files, the tasks it will block and the commands that commit them. The
-/// block has nothing to select, so the view cannot scroll past it: it names [`SHOWN`] files and tasks,
-/// and with more files than that it gives the commands that take them all.
+/// block has nothing to select, so the view cannot scroll past it: it names [`SHOWN`] files and tasks.
+/// A command is copied from the screen, so it is never wrapped: with more files than that, or a command
+/// wider than its line, the block gives the commands that take every change.
 fn uncommitted_lines(
     found: &Uncommitted,
     blocked: &[BlockedMerge],
@@ -470,16 +474,27 @@ fn uncommitted_lines(
     let which = if found.files.len() == 1 { "it" } else { "them" };
     let count = found.files.len();
     // a long list is one line with the count first, so the cut takes names and never the count
-    let (head, commands) = if count > SHOWN {
+    let head = if count > SHOWN {
         let head = format!("uncommitted: {count} files: {}", listed(&found.files[..SHOWN]));
-        (trunc(&head, width.saturating_sub(6)), all_changes_commands())
+        trunc(&head, width.saturating_sub(6))
     } else {
-        (
-            format!("uncommitted: {}", listed(&found.files)),
-            found.commands.clone(),
-        )
+        format!("uncommitted: {}", listed(&found.files))
     };
-    let why = format!("a branch that changes {which} will not be merged; commit in the repository root:");
+    let fits = found
+        .commands
+        .iter()
+        .all(|c| text_width(c) <= width.saturating_sub(COMMAND_X + 1));
+    let commands = if count <= SHOWN && fits {
+        found.commands.clone()
+    } else {
+        all_changes_commands()
+    };
+    let why = if found.blocks_every_branch() {
+        let until = if count == 1 { "it is" } else { "they are" };
+        format!("no branch will be merged until {until} committed; in the repository root:")
+    } else {
+        format!("a branch that changes {which} will not be merged; commit in the repository root:")
+    };
     let mut lines = Vec::new();
     for (i, part) in wrap_text(&head, width.saturating_sub(6)).into_iter().enumerate() {
         let lead = if i == 0 {
@@ -504,7 +519,7 @@ fn uncommitted_lines(
         push(5, &format!("+{} more tasks", blocked.len() - SHOWN));
     }
     for command in &commands {
-        push(7, command);
+        push(COMMAND_X, command);
     }
     lines
 }
