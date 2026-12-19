@@ -796,11 +796,24 @@ GitHub), `klobuk-runtime` (Herdr adapter, headless planner), `klobuk` (CLI and T
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo nextest run --workspace
+cargo test --workspace --doc
 ```
 
-CI runs the same three commands on Windows and Linux. New behaviour comes with a failing test
+CI runs the same commands on Windows and Linux. New behaviour comes with a failing test
 first; integration tests use a fake runtime and a fake GitHub so they run without Herdr or `gh`.
+
+The tests run with [cargo-nextest](https://nexte.st), which runs the tests of all binaries in one
+parallel pool; on Windows that is many times faster, because these tests start thousands of
+processes and `cargo test` runs one test binary after another. Install it once:
+
+```bash
+cargo install cargo-nextest --locked
+```
+
+(or take a [prebuilt binary](https://nexte.st/docs/installation/pre-built-binaries/)). nextest does
+not run doc tests, hence the second command. Its settings are in `.config/nextest.toml`. Plain
+`cargo test --workspace` still works and needs nothing beyond Cargo.
 
 CI also checks `Cargo.lock` against the [RustSec advisory database](https://rustsec.org/) with
 [cargo-audit](https://github.com/rustsec/rustsec/tree/main/cargo-audit), on every push and pull
@@ -865,7 +878,7 @@ stored token.
 2. Merge to `main` and wait for green CI, the `audit` job included.
 3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. In Windows
    PowerShell 5.1, which has no `&&`: `git tag v0.1.2; if ($LASTEXITCODE -eq 0) { git push origin v0.1.2 }`.
-4. The run checks that the tag equals the workspace version, runs the three gates on Windows and
+4. The run checks that the tag equals the workspace version, runs the gates on Windows and
    Linux and the dependency audit, then waits for a required reviewer of the `release` environment:
    approve it in the Actions tab. A failed audit stops the run before that approval.
 

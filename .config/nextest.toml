@@ -1,0 +1,34 @@
+# cargo-nextest (https://nexte.st/docs/configuration/): the `test` gate of `.factory/config.toml`
+# and CI. nextest runs no doc tests; `cargo test --workspace --doc` does.
+#
+# nextest runs every test in a process of its own, in one pool over all binaries. No two tests share
+# a fixed path, port or global name (each works in its own temporary directory), so no test group
+# serialises any of them.
+
+[profile.default]
+test-threads = "num-cpus"
+# a flaky test must stay visible
+retries = 0
+# every failure of a run, not only the first
+fail-fast = false
+# `SLOW` after 2 minutes, killed and failed after 10: the longest test takes about a minute on the
+# slowest machine this runs on
+slow-timeout = { period = "120s", terminate-after = 5 }
+# the output of a failed test again at the end of the run, where the gate's tail keeps it
+failure-output = "immediate-final"
+
+# These check that something happens within a few hundred milliseconds (or a second or two), which a
+# loaded machine does not keep: each runs alone, after the others.
+[[profile.default.overrides]]
+filter = """
+  (binary_id(klobuk-runtime::fake) and (test(=a_lagging_submission_shows_up_as_working_only_after_the_lag) \
+    or test(=an_enter_can_take_effect_late))) \
+  or (binary_id(klobuk-vcs::gates) and test(=a_watcher_hears_the_output_of_a_gate_that_is_still_running))
+"""
+threads-required = "num-test-threads"
+priority = -100
+
+# The gate on the maintainer's 12-thread Windows laptop (`--profile gate`): the tests mostly wait for
+# processes to start, so twice as many threads as CPUs is about 10 % faster (461 s against 518 s).
+[profile.gate]
+test-threads = 24
