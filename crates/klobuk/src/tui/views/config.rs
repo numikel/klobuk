@@ -17,7 +17,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::commands::repo::Uncommitted;
 use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
@@ -376,8 +375,8 @@ fn listing(snap: &Snapshot, state: &State, width: usize, theme: &Theme) -> Listi
 /// spare: what it blocks and the two commands. Empty while the file is committed (or untracked).
 fn commit_hint(snap: &Snapshot, width: usize) -> Vec<String> {
     let file = format!("{FACTORY_DIR}/{CONFIG_FILE}");
-    let found = snap.uncommitted.as_ref().filter(|u| u.files.contains(&file));
-    let Some(own) = found.and_then(|_| Uncommitted::new(vec![file])) else {
+    let own = snap.uncommitted.as_ref().and_then(|u| u.only(|f| f == file));
+    let Some(own) = own else {
         return Vec::new();
     };
     let head =

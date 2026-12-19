@@ -856,7 +856,8 @@ fn run_start_with_a_scope_that_misses_the_file_warns_without_naming_the_task() {
     let id = r.create_issue("code", &["--ready", "--scope", "src/**"]);
     dirty_readme(&r);
 
-    let (text, _) = human(&r, &["run", "start", &id]);
+    let (out, text) = human(&r, &["run", "start", &id]);
+    assert!(!out.contains("WARNING"), "said once, before the start: {out}");
     for part in [
         "WARNING",
         "README.txt",
@@ -922,4 +923,42 @@ fn serve_warns_at_start_up_and_in_its_ticks() {
     }
     let (out, _) = human(&r, &["serve", "--once"]);
     assert!(out.contains("WARNING") && out.contains("README.txt"), "{out}");
+}
+
+/// Runs a command that must fail and returns what it wrote on stderr.
+fn failing(r: &Repo, args: &[&str]) -> String {
+    let out = r.klobuk().args(args).arg("--json").output().unwrap();
+    assert_ne!(out.status.code(), Some(0), "{args:?} was meant to fail");
+    String::from_utf8_lossy(&out.stderr).replace('\r', "")
+}
+
+#[test]
+fn run_start_warns_before_the_start_even_when_the_start_fails() {
+    let r = committed_fake_repo();
+    let first = r.create_issue("first", &["--ready", "--scope", "src/**"]);
+    let blocked = r.create_issue("second", &["--dep", &first, "--scope", "README.txt"]);
+    dirty_readme(&r);
+
+    let err = failing(&r, &["run", "start", &blocked]);
+    let named = format!("{blocked}: its file scope");
+    for part in ["WARNING", named.as_str(), "git add README.txt"] {
+        assert!(err.contains(part), "{part:?} missing in {err}");
+    }
+}
+
+#[test]
+fn serve_once_warns_before_the_tick_even_when_the_tick_fails() {
+    let r = committed_fake_repo();
+    let cfg = r.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg)
+        .unwrap()
+        // a glob the plan refuses: the config loads, the dispatch of the tick fails
+        .replace("hotspots = []", "hotspots = [\"[\"]");
+    std::fs::write(&cfg, s).unwrap();
+
+    let err = failing(&r, &["serve", "--once", "--dispatch"]);
+    assert!(
+        err.contains("WARNING") && err.contains(".factory/config.toml"),
+        "{err}"
+    );
 }

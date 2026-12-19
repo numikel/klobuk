@@ -188,7 +188,7 @@ fn checkout_check(ctx: &Ctx) -> Check {
         .and_then(|issues| uncommitted(&ctx.root, &ctx.config, &issues));
     let factory = |u: Uncommitted| {
         let prefix = format!("{FACTORY_DIR}/");
-        Uncommitted::new(u.files.into_iter().filter(|f| f.starts_with(&prefix)).collect())
+        u.only(|f| f.starts_with(&prefix))
     };
     let (ok, detail) = match found.map(|u| u.and_then(factory)) {
         Ok(None) => (true, "no uncommitted factory files".to_string()),

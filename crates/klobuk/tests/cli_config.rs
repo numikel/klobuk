@@ -663,3 +663,41 @@ fn the_commands_quote_an_awkward_file_name_for_the_platform_shell() {
     let res = r.ok(&["serve", "--once"]);
     assert_eq!(res["uncommitted"], Value::Null, "{res}");
 }
+
+/// `git rm`, `git mv` and `git rm --cached` leave paths `git add` must not be given.
+#[test]
+fn the_commands_commit_staged_deletions_and_renames() {
+    let r = Repo::initialised();
+    let cfg = config_path(&r);
+    let fake = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("runtime = \"herdr\"", "runtime = \"fake\"");
+    std::fs::write(&cfg, fake).unwrap();
+    for name in ["gone.md", "old.md", "kept.md"] {
+        std::fs::write(r.path().join(name), format!("{name}\n")).unwrap();
+    }
+    commit_all(&r);
+    common::git(r.path(), &["rm", "-q", "gone.md"]);
+    common::git(r.path(), &["mv", "old.md", "new.md"]);
+    common::git(r.path(), &["rm", "-q", "--cached", "kept.md"]);
+
+    let res = r.ok(&["serve", "--once"]);
+    for command in res["uncommitted"]["commands"].as_array().unwrap() {
+        in_shell(r.path(), command.as_str().unwrap());
+    }
+    let res = r.ok(&["serve", "--once"]);
+    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+    let tracked = std::process::Command::new("git")
+        .args(["ls-files"])
+        .current_dir(r.path())
+        .output()
+        .unwrap();
+    let tracked = String::from_utf8_lossy(&tracked.stdout);
+    let has = |name: &str| tracked.lines().any(|l| l == name);
+    assert!(has("new.md"), "{tracked}");
+    assert!(!has("gone.md") && !has("old.md") && !has("kept.md"), "{tracked}");
+    assert!(
+        r.path().join("kept.md").exists(),
+        "`rm --cached` keeps the file on disk"
+    );
+}

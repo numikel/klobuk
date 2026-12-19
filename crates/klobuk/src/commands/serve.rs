@@ -1085,6 +1085,10 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     });
     let mut reminders = RemindState::new();
     if a.once {
+        // before the tick starts anything; the report repeats it and names what it dispatched
+        if let Some(u) = check_uncommitted(&ctx) {
+            eprintln!("klobuk serve: {}", warning_text(&u, &[]));
+        }
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false)?;
         return Rendered::new(&t, text(&t));
     }

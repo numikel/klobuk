@@ -20,7 +20,9 @@ use time::OffsetDateTime;
 use klobuk_store::serve_pulse::{self, LoopState};
 
 use super::steps::run_gate_text;
-use crate::commands::repo::{listed, Uncommitted};
+use crate::commands::repo::{
+    all_changes_commands, blocked_merge, blocked_message, listed, listed_first, BlockedMerge, Uncommitted,
+};
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
@@ -45,6 +47,9 @@ const AGE_W: usize = 10;
 
 /// Width of the state cell of a RUNNING row: room for `fixing after review`.
 const RUN_STATE_W: usize = 19;
+
+/// How many uncommitted files, and how many tasks they block, the warning names.
+const SHOWN: usize = 3;
 
 /// Selection over the NEEDS YOU rows followed by the RUNNING rows.
 #[derive(Debug, Clone, Default)]
@@ -437,11 +442,43 @@ fn loop_line(info: &LoopInfo) -> Option<String> {
     Some(parts.join(" · "))
 }
 
-/// The warning about uncommitted files and the commands that commit them. Wrapped, never cut: the
-/// commands are there to be typed.
-fn uncommitted_lines(found: &Uncommitted, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+/// The tasks that run or wait in the merge queue and whose file scope holds one of the files.
+fn heading_for_a_block(snap: &Snapshot, found: &Uncommitted) -> Vec<BlockedMerge> {
+    let active: BTreeSet<&IssueId> = snap
+        .runs
+        .iter()
+        .map(|r| &r.issue_id)
+        .chain(snap.queue.iter().map(|m| &m.issue_id))
+        .collect();
+    active
+        .into_iter()
+        .filter_map(|id| snap.issue(id))
+        .filter(|i| i.kind != IssueType::Review)
+        .filter_map(|i| blocked_merge(Some(found), i))
+        .collect()
+}
+
+/// The warning about uncommitted files, the tasks it will block and the commands that commit them. The
+/// block has nothing to select, so the view cannot scroll past it: it names [`SHOWN`] files and tasks,
+/// and with more files than that it gives the commands that take them all.
+fn uncommitted_lines(
+    found: &Uncommitted,
+    blocked: &[BlockedMerge],
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let which = if found.files.len() == 1 { "it" } else { "them" };
-    let head = format!("uncommitted: {}", listed(&found.files));
+    let count = found.files.len();
+    // a long list is one line with the count first, so the cut takes names and never the count
+    let (head, commands) = if count > SHOWN {
+        let head = format!("uncommitted: {count} files: {}", listed(&found.files[..SHOWN]));
+        (trunc(&head, width.saturating_sub(6)), all_changes_commands())
+    } else {
+        (
+            format!("uncommitted: {}", listed(&found.files)),
+            found.commands.clone(),
+        )
+    };
     let why = format!("a branch that changes {which} will not be merged; commit in the repository root:");
     let mut lines = Vec::new();
     for (i, part) in wrap_text(&head, width.saturating_sub(6)).into_iter().enumerate() {
@@ -452,10 +489,22 @@ fn uncommitted_lines(found: &Uncommitted, width: usize, theme: &Theme) -> Vec<Li
         };
         lines.push(Line::from(vec![lead, Span::styled(part, theme.warn())]));
     }
-    for (indent, text) in [(5, &why), (7, &found.commands[0]), (7, &found.commands[1])] {
+    let mut push = |indent: usize, text: &str| {
         for part in wrap_text(text, width.saturating_sub(indent + 1)) {
             lines.push(Line::raw(format!("{}{part}", " ".repeat(indent))));
         }
+    };
+    push(5, &why);
+    // one line a task, cut at the edge: the task and its file lead the sentence
+    for b in blocked.iter().take(SHOWN) {
+        let message = blocked_message(&b.issue, &listed_first(&b.files, 1));
+        push(5, &trunc(&message, width.saturating_sub(6)));
+    }
+    if blocked.len() > SHOWN {
+        push(5, &format!("+{} more tasks", blocked.len() - SHOWN));
+    }
+    for command in &commands {
+        push(7, command);
     }
     lines
 }
@@ -507,8 +556,9 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
     let pending = snap.work_pending();
     let uncommitted = snap.uncommitted.as_ref();
     let to_resolve = uncommitted.filter(|_| pending);
+    let warning = |found| uncommitted_lines(found, &heading_for_a_block(snap, found), width, theme);
     if let Some(found) = uncommitted.filter(|_| !pending) {
-        lines.extend(uncommitted_lines(found, width, theme));
+        lines.extend(warning(found));
     }
     let count = lead + needs.len() + usize::from(to_resolve.is_some());
     lines.push(title(format!("NEEDS YOU ({count})"), theme));
@@ -537,7 +587,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         );
     }
     if let Some(found) = to_resolve {
-        lines.extend(uncommitted_lines(found, width, theme));
+        lines.extend(warning(found));
     }
     for (j, n) in needs.iter().enumerate() {
         let i = lead + j;

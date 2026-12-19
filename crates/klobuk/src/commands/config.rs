@@ -100,9 +100,7 @@ fn set(cli: &Cli, key: &str, value: &str) -> Result<Rendered, AppError> {
     std::fs::write(root.join(&file), edited.as_bytes())?;
     // the file is written: a failed check is said, it does not fail the command
     let uncommitted = match uncommitted(&root, &config, &[]) {
-        Ok(found) => found
-            .filter(|u| u.files.contains(&file))
-            .and_then(|_| Uncommitted::new(vec![file.clone()])),
+        Ok(found) => found.and_then(|u| u.only(|f| f == file)),
         Err(e) => {
             eprintln!("klobuk: cannot check whether {file} is committed: {}", e.message);
             None

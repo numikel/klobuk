@@ -47,26 +47,49 @@ pub fn run(cli: &Cli, cmd: &RepoCmd) -> Result<Rendered, AppError> {
 pub struct Uncommitted {
     pub files: Vec<String>,
     /// `git add` and `git commit`, one command each: PowerShell 5.1 has no `&&`. They name the files,
-    /// or take every tracked change when a name cannot be typed safely.
+    /// or take every tracked change when a name cannot be typed safely or `git add` would refuse it.
     pub commands: [String; 2],
     /// What it means, then the commands, one per line.
     pub message: String,
+    /// The `files` `git add` cannot be given ([`git::Change::gone`]).
+    #[serde(skip)]
+    gone: Vec<String>,
+}
+
+/// The commit of the suggested commands, and the two that take every tracked change.
+const COMMIT: &str = "git commit -m \"chore: commit local changes\"";
+
+/// The short form for a screen with no room for the names.
+pub fn all_changes_commands() -> [String; 2] {
+    ["git add -u".to_string(), COMMIT.to_string()]
 }
 
 impl Uncommitted {
-    /// `None` when `files` is empty.
+    /// `None` when `files` is empty. All of them are taken to be addable by name.
+    #[cfg(test)]
     pub fn new(files: Vec<String>) -> Option<Uncommitted> {
+        Uncommitted::build(files, Vec::new())
+    }
+
+    /// The same about those files `keep` accepts.
+    pub fn only(&self, keep: impl Fn(&str) -> bool) -> Option<Uncommitted> {
+        let kept = |list: &[String]| list.iter().filter(|f| keep(f)).cloned().collect();
+        Uncommitted::build(kept(&self.files), kept(&self.gone))
+    }
+
+    fn build(files: Vec<String>, gone: Vec<String>) -> Option<Uncommitted> {
         if files.is_empty() {
             return None;
         }
-        let commit = "git commit -m \"chore: commit local changes\"";
-        // one name that cannot be typed safely, and no name goes into a command
-        let commands = match files.iter().map(|f| quoted(f)).collect::<Option<Vec<_>>>() {
-            Some(paths) => {
+        // one name that cannot be typed, or that `git add` would refuse, and no name goes into a
+        // command: `git add -u` takes a staged removal as it is
+        let named = gone.is_empty().then(|| files.iter().map(|f| quoted(f)).collect());
+        let commands = match named.flatten() {
+            Some::<Vec<String>>(paths) => {
                 let paths = paths.join(" ");
-                [format!("git add {paths}"), format!("{commit} -- {paths}")]
+                [format!("git add {paths}"), format!("{COMMIT} -- {paths}")]
             }
-            None => ["git add -u".to_string(), commit.to_string()],
+            None => all_changes_commands(),
         };
         let (which, until) = if files.len() == 1 {
             ("this file", "it is")
@@ -84,6 +107,7 @@ impl Uncommitted {
             files,
             commands,
             message,
+            gone,
         })
     }
 }
@@ -111,6 +135,15 @@ pub fn listed(files: &[String]) -> String {
     files.join(", ").replace(char::is_control, "?")
 }
 
+/// [`listed`] for a screen with little room: the first `max` names, then how many more there are.
+pub fn listed_first(files: &[String], max: usize) -> String {
+    let mut text = listed(&files[..files.len().min(max)]);
+    if files.len() > max {
+        text.push_str(&format!(" (+{} more)", files.len() - max));
+    }
+    text
+}
+
 /// The files a merge can trip over: every uncommitted tracked file of `root`, but the issue export only
 /// when the scope of an open issue names it (klobuk rewrites it on its own). None with the `github`
 /// target, which never fast-forwards the main checkout.
@@ -119,15 +152,23 @@ pub fn uncommitted(root: &Path, config: &Config, issues: &[Issue]) -> Result<Opt
         return Ok(None);
     }
     let export = format!("{FACTORY_DIR}/{EXPORT_FILE}");
-    let mut files = git::uncommitted_tracked(root)?;
-    files.retain(|f| {
-        *f != export
+    let mut changes = git::uncommitted_tracked(root)?;
+    changes.retain(|c| {
+        c.path != export
             || issues
                 .iter()
                 .filter(|i| !i.status.is_terminal())
-                .any(|i| !scope_matches(std::slice::from_ref(f), &i.file_scope).is_empty())
+                .any(|i| !scope_matches(std::slice::from_ref(&c.path), &i.file_scope).is_empty())
     });
-    Ok(Uncommitted::new(files))
+    let gone = changes
+        .iter()
+        .filter(|c| c.gone)
+        .map(|c| c.path.clone())
+        .collect();
+    Ok(Uncommitted::build(
+        changes.into_iter().map(|c| c.path).collect(),
+        gone,
+    ))
 }
 
 /// Those of `files` the file scope names. An empty scope names none.
@@ -147,17 +188,20 @@ pub struct BlockedMerge {
     pub message: String,
 }
 
+/// The warning that names a task and the uncommitted files its file scope holds.
+pub fn blocked_message(issue: &IssueId, files: &str) -> String {
+    format!(
+        "{issue}: its file scope holds the uncommitted {files}; its merge will be blocked unless you commit first"
+    )
+}
+
 /// What [`uncommitted`] means for the task `issue`; `None` when its scope names none of the files.
 pub fn blocked_merge(found: Option<&Uncommitted>, issue: &Issue) -> Option<BlockedMerge> {
     let files = scope_matches(&found?.files, &issue.file_scope);
     if files.is_empty() {
         return None;
     }
-    let message = format!(
-        "{}: its file scope holds the uncommitted {}; its merge will be blocked unless you commit first",
-        issue.id,
-        listed(&files)
-    );
+    let message = blocked_message(&issue.id, &listed(&files));
     Some(BlockedMerge {
         issue: issue.id.clone(),
         files,

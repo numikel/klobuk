@@ -173,3 +173,65 @@ fn the_loader_reads_the_uncommitted_files_of_the_main_checkout() {
         Uncommitted::new(vec![CONFIG_PATH.to_string()])
     );
 }
+
+#[test]
+fn now_names_the_active_task_whose_scope_holds_an_uncommitted_file() {
+    let running = busy(Status::InProgress, true);
+    let mut queued = desk(live(&["asf-1"]));
+    queued
+        .queue
+        .push(merge_item(1, "asf-1", MergeState::Queued, None, NOW));
+    for (what, s) in [("running", running), ("in the merge queue", queued)] {
+        // the scope of the fixtures is `src/**`
+        let t = screen(View::Now, dirty(s.clone(), "src/lib.rs"), 120, 30);
+        assert!(
+            t.contains("asf-1: its file scope holds the uncommitted src/lib.rs"),
+            "{what}:\n{t}"
+        );
+        let other = screen(View::Now, dirty(s, CONFIG_PATH), 120, 30);
+        assert!(!other.contains("its file scope"), "{what}:\n{other}");
+    }
+}
+
+#[test]
+fn now_keeps_the_other_sections_on_screen_with_many_uncommitted_files() {
+    let files: Vec<String> = (0..25)
+        .map(|i| format!("src/module_{i:02}/a_long_file_name.rs"))
+        .collect();
+    let with_files = |mut s: Snapshot| {
+        s.uncommitted = Uncommitted::new(files.clone());
+        s
+    };
+    let five = ["asf-1", "asf-2", "asf-3", "asf-4", "asf-5"];
+    let mut many_tasks = desk(live(&five));
+    for i in five {
+        many_tasks.runs.push(run(i, RunState::Working, 0.1));
+    }
+    for (what, s, width, height) in [
+        ("idle", desk(vec![]), 120, 30),
+        ("one run", busy(Status::InProgress, true), 120, 30),
+        (
+            "one run, smallest",
+            busy(Status::InProgress, true),
+            MIN_WIDTH,
+            MIN_HEIGHT,
+        ),
+        ("five runs", many_tasks, 120, 30),
+    ] {
+        let t = screen(View::Now, with_files(s), width, height);
+        for part in [
+            "uncommitted: 25 files:",
+            "git add -u",
+            "git commit -m \"chore: commit local changes\"",
+            "RUNNING (",
+            "UP NEXT",
+            "DONE TODAY",
+        ] {
+            assert!(t.contains(part), "{what}: {part:?} missing:\n{t}");
+        }
+        assert!(!t.contains("module_10"), "{what}:\n{t}");
+        if what == "five runs" {
+            assert!(t.contains("+2 more tasks"), "{t}");
+        }
+    }
+}

@@ -22,7 +22,7 @@ use super::bindings::{footer_hints, Binding};
 use super::overlays::{self, Mode, Screen};
 use super::snapshot::{trunc, LoopInfo, Need, NeedSource, Snapshot};
 use super::theme::{Mark, Theme};
-use crate::commands::repo::{listed, Uncommitted};
+use crate::commands::repo::{listed_first, Uncommitted};
 use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 
 /// Smallest terminal the views are laid out for; below it one centred line says so.
@@ -331,11 +331,8 @@ fn banner(snap: &Snapshot, width: usize, theme: &Theme) -> Line<'static> {
 /// The banner that stays while tracked files of the main checkout are uncommitted. It never gives way
 /// to the other banner, and it points at the view that shows the commands.
 fn uncommitted_banner(found: &Uncommitted, width: usize, theme: &Theme) -> Line<'static> {
-    let first = listed(&found.files[..found.files.len().min(1)]);
-    let (files, which) = match found.files.len() {
-        0 | 1 => (first, "it"),
-        n => (format!("{first} (+{} more)", n - 1), "them"),
-    };
+    let files = listed_first(&found.files, 1);
+    let which = if found.files.len() > 1 { "them" } else { "it" };
     let head = format!("{} uncommitted: {files}", Mark::Needs.glyph());
     let long = format!("{head} · a branch changing {which} will not be merged · [1] Now");
     let line = if super::snapshot::text_width(&long) <= width {

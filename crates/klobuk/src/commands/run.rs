@@ -31,16 +31,19 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
         RunCmd::Plan => plan(&ctx),
         RunCmd::Start { id, approve } => {
             let w = Worker::new(&ctx)?;
-            // looked at before the start, so the start itself cannot change the answer
+            // said before the start: a launch can take a while, and a failed one still needs it said
             let uncommitted = check_uncommitted(&ctx);
-            let res = w.start(id, approve.as_deref())?;
             let blocked: Vec<_> = ctx
                 .store
                 .get_issue(id)?
                 .and_then(|issue| blocked_merge(uncommitted.as_ref(), &issue))
                 .into_iter()
                 .collect();
-            let mut text = format!(
+            if let Some(u) = &uncommitted {
+                eprintln!("klobuk: {}", warning_text(u, &blocked));
+            }
+            let res = w.start(id, approve.as_deref())?;
+            let text = format!(
                 "{} started: run {} in {} (workspace {}, pane {}){}",
                 res.run.issue_id,
                 res.run.id,
@@ -53,9 +56,6 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
                     ""
                 }
             );
-            if let Some(u) = &uncommitted {
-                text.push_str(&format!("\n{}", warning_text(u, &blocked)));
-            }
             let mut out = worker::start_json(&res);
             out["uncommitted"] = serde_json::json!(uncommitted);
             out["blocked_merges"] = serde_json::json!(blocked);
