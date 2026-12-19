@@ -653,3 +653,187 @@ fn a_run_waiting_on_a_dialog_is_stopped_when_it_crosses_its_budget() {
     status_of_cost(&f, 1.5);
     assert_eq!((run_of(&f).state, blockers(&f)), (RunState::OverBudget, 1));
 }
+
+// ---- AskUserQuestion: the dialog is the record ------------------------------------------------
+
+fn question(text: &str, options: &[(&str, &str)]) -> serde_json::Value {
+    let options: Vec<_> = options
+        .iter()
+        .map(|(label, description)| serde_json::json!({ "label": label, "description": description }))
+        .collect();
+    serde_json::json!({ "question": text, "header": "Pick", "options": options, "multiSelect": false })
+}
+
+/// The hook input of a dialog; `response` is the `tool_response` of the PostToolUse one.
+fn dialog(questions: &[serde_json::Value], response: Option<serde_json::Value>) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "session_id": "s1",
+        "tool_name": "AskUserQuestion",
+        "tool_use_id": "toolu_1",
+        "tool_input": { "questions": questions },
+    });
+    if let Some(mut r) = response {
+        r["questions"] = serde_json::json!(questions);
+        v["tool_response"] = r;
+    }
+    v
+}
+
+fn run_dialog(f: &Fixture, questions: &[serde_json::Value], response: Option<serde_json::Value>) {
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        ("KLOBUK_ISSUE", f.issue.as_str()),
+    ];
+    let (code, out, err) = hook(&f.wt, "pre-tool", &env, &dialog(questions, None));
+    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    if response.is_some() {
+        let (code, _, err) = hook(&f.wt, "post-tool", &env, &dialog(questions, response));
+        assert_eq!(code, 0, "{err}");
+    }
+}
+
+fn of_kind(f: &Fixture, kind: CommentType) -> Vec<Comment> {
+    let list = store(f).comments(&f.issue).unwrap();
+    list.into_iter().filter(|c| c.kind == kind).collect()
+}
+
+fn drink() -> serde_json::Value {
+    question("Which drink?", &[("Tea", "hot leaves"), ("Coffee", "hot beans")])
+}
+
+#[test]
+fn a_one_question_dialog_is_recorded_with_its_options_and_its_choice() {
+    let f = fixture(None);
+    let answers = serde_json::json!({ "answers": { "Which drink?": "Tea" } });
+    run_dialog(&f, &[drink()], Some(answers));
+    let asked = of_kind(&f, CommentType::Question);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].author, format!("agent:{}", f.issue));
+    assert_eq!(asked[0].to_lane, "human");
+    assert!(asked[0].body.starts_with("Which drink?\n"), "{}", asked[0].body);
+    for part in ["Tea", "hot leaves", "Coffee", "hot beans"] {
+        assert!(asked[0].body.contains(part), "{part}: {}", asked[0].body);
+    }
+    let answered = of_kind(&f, CommentType::Answer);
+    assert_eq!(answered.len(), 1);
+    assert_eq!(
+        (answered[0].reply_to, answered[0].body.as_str()),
+        (Some(asked[0].id), "Tea")
+    );
+}
+
+#[test]
+fn a_two_question_dialog_gets_one_answer_per_question() {
+    let f = fixture(None);
+    let size = question("Which size?", &[("Small", "one cup"), ("Large", "two cups")]);
+    let answers = serde_json::json!({ "answers": { "Which drink?": "Coffee", "Which size?": "Large" } });
+    run_dialog(&f, &[drink(), size], Some(answers));
+    let asked = of_kind(&f, CommentType::Question);
+    let answered = of_kind(&f, CommentType::Answer);
+    assert_eq!((asked.len(), answered.len()), (2, 2));
+    let got: Vec<_> = answered.iter().map(|a| (a.reply_to, a.body.as_str())).collect();
+    assert_eq!(got, [(Some(asked[0].id), "Coffee"), (Some(asked[1].id), "Large")]);
+}
+
+#[test]
+fn a_typed_answer_is_recorded_as_typed() {
+    let f = fixture(None);
+    run_dialog(
+        &f,
+        &[drink()],
+        Some(serde_json::json!({ "answers": {}, "response": "water, please" })),
+    );
+    let answered = of_kind(&f, CommentType::Answer);
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].body, "water, please");
+}
+
+#[test]
+fn a_dialog_closed_without_a_choice_leaves_the_question_open() {
+    let f = fixture(None);
+    run_dialog(&f, &[drink()], None);
+    assert_eq!(of_kind(&f, CommentType::Question).len(), 1);
+    assert!(of_kind(&f, CommentType::Answer).is_empty());
+}
+
+fn scope_question() -> serde_json::Value {
+    question(
+        "SCOPE: docs/a.md because the page is there",
+        &[("Grant docs/a.md", "add it"), ("Refuse", "keep the scope")],
+    )
+}
+
+fn scope_of(f: &Fixture) -> Vec<String> {
+    store(f).get_issue(&f.issue).unwrap().unwrap().file_scope
+}
+
+#[test]
+fn a_granted_scope_request_is_in_the_scope_when_the_dialog_returns() {
+    let f = fixture(None);
+    let q = "SCOPE: docs/a.md because the page is there";
+    run_dialog(
+        &f,
+        &[scope_question()],
+        Some(serde_json::json!({ "answers": { q: "Grant docs/a.md" } })),
+    );
+    assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
+    let answered = of_kind(&f, CommentType::Answer);
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].author, "human");
+    assert!(
+        answered[0].body.starts_with("scope extended:"),
+        "{}",
+        answered[0].body
+    );
+}
+
+#[test]
+fn a_refused_scope_request_changes_nothing_but_is_answered() {
+    let f = fixture(None);
+    let q = "SCOPE: docs/a.md because the page is there";
+    run_dialog(
+        &f,
+        &[scope_question()],
+        Some(serde_json::json!({ "answers": { q: "Refuse" } })),
+    );
+    assert_eq!(scope_of(&f), ["src/**"]);
+    let answered = of_kind(&f, CommentType::Answer);
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].body, "Refuse");
+}
+
+#[test]
+fn a_worker_may_stop_on_an_open_blocker_and_every_hook_says_the_session_is_alive() {
+    let f = fixture(None);
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        ("KLOBUK_ISSUE", f.issue.as_str()),
+    ];
+    f.repo.ok(&[
+        "--lane",
+        f.issue.as_str(),
+        "issue",
+        "comment",
+        f.issue.as_str(),
+        "--type",
+        "BLOCKER",
+        "--to",
+        "human",
+        "--body",
+        "ffmpeg is missing",
+    ]);
+    let (code, out, _) = hook(
+        &f.wt,
+        "stop",
+        &env,
+        &serde_json::json!({ "stop_hook_active": false }),
+    );
+    assert_eq!((code, out.as_str()), (0, ""), "no finish ritual is demanded");
+    let alive = f
+        .repo
+        .path()
+        .join(".factory/runs")
+        .join(f.issue.as_str())
+        .join("alive");
+    assert!(std::fs::read_to_string(alive).unwrap().starts_with(&f.run_id));
+}

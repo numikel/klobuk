@@ -8,12 +8,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
+use klobuk_core::run::{owner_ask, DIALOG_ASKED};
 use klobuk_core::*;
 use serde_json::{json, Value};
 
-use crate::cli::{Cli, HookCmd};
+use crate::cli::{Cli, HookCmd, ScopeCmd};
 use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
+use crate::worker::{dialog_grant, note_alive};
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
 
@@ -76,9 +78,17 @@ fn inner(cli: &Cli, cmd: &HookCmd) -> Result<String, AppError> {
         eprintln!("klobuk hook: no run context (KLOBUK_RUN / KLOBUK_ISSUE); nothing to do");
         return Ok(String::new());
     };
+    note_alive(&ctx.root, &run);
+    let dialog = input.get("tool_name").and_then(Value::as_str) == Some("AskUserQuestion");
     match cmd {
+        HookCmd::PreTool if dialog => record_dialog(&ctx, &run, &input).map(|()| String::new()),
         HookCmd::PreTool => pre_tool(&ctx, &run, &input),
-        HookCmd::PostTool => post_tool(&ctx, &run, &input),
+        HookCmd::PostTool => {
+            if dialog {
+                record_answers(cli, &ctx, &run, &input)?;
+            }
+            post_tool(&ctx, &run, &input)
+        }
         HookCmd::Stop => stop(&ctx, &run, &input),
         HookCmd::Status => status(&ctx, &run, &input),
     }
@@ -222,6 +232,129 @@ fn pre_tool(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
     Ok(deny(&reason))
 }
 
+/// The text of a recorded QUESTION: the exact question and every option.
+fn question_body(q: &Value) -> Option<String> {
+    let text = q.get("question")?.as_str()?;
+    let mut body = format!("{text}\n\nOptions:");
+    for o in q.get("options")?.as_array()? {
+        let label = o.get("label").and_then(Value::as_str).unwrap_or("");
+        let description = o.get("description").and_then(Value::as_str).unwrap_or("");
+        body.push_str(&format!("\n- {label}: {description}"));
+    }
+    Some(body)
+}
+
+/// One QUESTION to the human per question of the dialog that is about to open. A record the worker
+/// posted by hand with the same text is closed: the new one carries the options.
+fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
+    let Some(questions) = input.pointer("/tool_input/questions").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let author = format!("agent:{}", run.issue_id);
+    let mut recorded = Vec::new();
+    for q in questions {
+        let (Some(text), Some(body)) = (q["question"].as_str(), question_body(q)) else {
+            continue;
+        };
+        let before = ctx.store.comments(&run.issue_id)?;
+        let asked = ctx.store.add_comment(&NewComment {
+            issue_id: run.issue_id.clone(),
+            author: author.clone(),
+            kind: CommentType::Question,
+            to_lane: LANE_HUMAN.to_string(),
+            body,
+            reply_to: None,
+        })?;
+        for by_hand in before.iter().filter(|c| {
+            c.kind == CommentType::Question
+                && c.author == author
+                && c.to_lane == LANE_HUMAN
+                && c.resolved_at.is_none()
+                && c.body.trim() == text.trim()
+        }) {
+            ctx.store.add_comment(&NewComment {
+                issue_id: run.issue_id.clone(),
+                author: LANE_ORCHESTRATOR.to_string(),
+                kind: CommentType::Answer,
+                to_lane: run.issue_id.to_string(),
+                body: format!(
+                    "asked again in the dialog, recorded with its options as #{}",
+                    asked.id
+                ),
+                reply_to: Some(by_hand.id),
+            })?;
+        }
+        recorded.push(json!({ "id": asked.id, "text": text }));
+    }
+    ctx.store.append_event(&NewEvent {
+        kind: DIALOG_ASKED.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some("hook".into()),
+        payload: json!({ "tool_use_id": input["tool_use_id"], "questions": recorded }),
+    })?;
+    Ok(())
+}
+
+/// The ANSWER of each recorded question, once the dialog returned: the chosen label(s) or the typed
+/// text, however it was given. A granted `SCOPE:` request extends the scope as the human lane. A
+/// question the dialog left without a choice stays open.
+fn record_answers(cli: &Cli, ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
+    let Some(asked) = ctx.store.last_run_event(&run.id, DIALOG_ASKED)? else {
+        return Ok(());
+    };
+    if asked.payload["tool_use_id"] != input["tool_use_id"] {
+        return Ok(());
+    }
+    let response = &input["tool_response"];
+    let typed = response["response"].as_str().filter(|s| !s.trim().is_empty());
+    for q in asked.payload["questions"].as_array().into_iter().flatten() {
+        let (Some(id), Some(text)) = (q["id"].as_i64(), q["text"].as_str()) else {
+            continue;
+        };
+        let chosen = match &response["answers"][text] {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Array(a) if !a.is_empty() => {
+                Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            }
+            _ => typed.map(str::to_string),
+        };
+        let Some(chosen) = chosen else {
+            continue;
+        };
+        let comments = ctx.store.comments(&run.issue_id)?;
+        if comments
+            .iter()
+            .any(|c| c.kind == CommentType::Answer && c.reply_to == Some(id))
+        {
+            continue;
+        }
+        if let Some(globs) = dialog_grant(text, &chosen) {
+            let mut as_human = Ctx::load(cli)?;
+            as_human.lane = LANE_HUMAN.into();
+            // answers every open SCOPE question, this one included
+            crate::commands::issue::scope(
+                &as_human,
+                &ScopeCmd::Add {
+                    id: run.issue_id.clone(),
+                    globs,
+                },
+            )?;
+            continue;
+        }
+        ctx.store.add_comment(&NewComment {
+            issue_id: run.issue_id.clone(),
+            author: LANE_HUMAN.to_string(),
+            kind: CommentType::Answer,
+            to_lane: run.issue_id.to_string(),
+            body: chosen,
+            reply_to: Some(id),
+        })?;
+    }
+    ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+    Ok(())
+}
+
 fn blocker(ctx: &Ctx, run: &Run, body: String) -> Result<(), AppError> {
     ctx.store.add_comment(&NewComment {
         issue_id: run.issue_id.clone(),
@@ -301,7 +434,10 @@ fn stop(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         .store
         .get_issue(&run.issue_id)?
         .ok_or_else(|| AppError::not_found("issue of run"))?;
-    if issue.status == Status::InReview
+    // a worker that asked the human may stop: the factory shows it as waiting for the owner
+    let asked = owner_ask(run, &ctx.store.comments(&run.issue_id)?).is_some();
+    if asked
+        || issue.status == Status::InReview
         || active
         || matches!(run.state, RunState::OverBudget | RunState::Aborted)
     {

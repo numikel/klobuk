@@ -3,7 +3,7 @@
 //! Completion is never inferred from the agent's screen state: a run is verified only after the
 //! worker ran `klobuk issue finish` (issue `in-review`), and only the orchestrator decides `succeeded`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use klobuk_core::config::{GateWhen, SelfTest};
 use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
+use klobuk_core::run::{owner_ask, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT};
 use klobuk_core::*;
 use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
 use klobuk_vcs::{run_gates, GitCli};
@@ -222,6 +223,96 @@ fn events_of(ctx: &Ctx, id: &IssueId, kinds: &[&str]) -> Result<Vec<Event>, AppE
         );
     }
     Ok(found)
+}
+
+/// The comment a `blocked` run waits on the owner with, when it waits that way (the worker ended its
+/// turn), not on a dialog or a prompt.
+pub(crate) fn owner_wait_of(store: &impl IssueStore, run: &Run) -> Result<Option<i64>, AppError> {
+    if run.state != RunState::Blocked {
+        return Ok(None);
+    }
+    let Some(waits) = store.last_run_event(&run.id, OWNER_WAIT)? else {
+        return Ok(None);
+    };
+    // any later change of state (a dialog, a resume) ends the episode
+    if store
+        .last_run_event(&run.id, "run.state")?
+        .is_some_and(|s| s.seq > waits.seq)
+    {
+        return Ok(None);
+    }
+    Ok(waits.payload["comment_id"].as_i64())
+}
+
+/// The QUESTION comments the hook recorded from AskUserQuestion dialogs of `id`: the hook answers them.
+pub(crate) fn dialog_ids(ctx: &Ctx, id: &IssueId) -> Result<BTreeSet<i64>, AppError> {
+    Ok(events_of(ctx, id, &[DIALOG_ASKED])?
+        .iter()
+        .flat_map(|e| e.payload["questions"].as_array().cloned().unwrap_or_default())
+        .filter_map(|q| q["id"].as_i64())
+        .collect())
+}
+
+/// A session whose hooks and status line have said nothing for this long is checked again.
+const SILENT_AFTER_S: i64 = 300;
+/// ... and failed when it still says nothing this much later (a slept machine reports again first).
+const SILENT_CONFIRM_S: i64 = 60;
+
+fn report_dir(root: &Path, id: &IssueId) -> PathBuf {
+    root.join(FACTORY_DIR).join(RUNS_DIR).join(id.as_str())
+}
+
+/// The hooks and the status line of a factory session call this: the sign that the session of `run`
+/// still runs with the factory settings.
+pub(crate) fn note_alive(root: &Path, run: &Run) {
+    let dir = report_dir(root, &run.issue_id);
+    let written = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("alive"), format!("{}\n{}", run.id, now_rfc3339())));
+    if let Err(e) = written {
+        eprintln!(
+            "klobuk: cannot note that the session of {} is alive: {e}",
+            run.issue_id
+        );
+    }
+    let _ = std::fs::remove_file(dir.join("silent"));
+}
+
+fn age_s(stamp: &str) -> Option<i64> {
+    let at = OffsetDateTime::parse(stamp.trim(), &Rfc3339).ok()?;
+    Some((OffsetDateTime::now_utc() - at).whole_seconds())
+}
+
+/// The session of `run` reported once and has stopped: true on the second sight, `SILENT_CONFIRM_S`
+/// after the first. A session that never reported is not judged.
+fn session_silent(root: &Path, run: &Run) -> bool {
+    let dir = report_dir(root, &run.issue_id);
+    let Ok(alive) = std::fs::read_to_string(dir.join("alive")) else {
+        return false;
+    };
+    let Some((id, at)) = alive.split_once('\n') else {
+        return false;
+    };
+    if id != run.id || age_s(at).is_none_or(|a| a <= SILENT_AFTER_S) {
+        return false;
+    }
+    match std::fs::read_to_string(dir.join("silent")) {
+        Ok(first) => age_s(&first).is_some_and(|a| a >= SILENT_CONFIRM_S),
+        Err(_) => {
+            let _ = std::fs::write(dir.join("silent"), now_rfc3339());
+            false
+        }
+    }
+}
+
+/// What a command says when the pane it would send to is not there.
+fn not_delivered(id: &IssueId, e: RuntimeError) -> AppError {
+    match e {
+        RuntimeError::NotFound(why) => AppError::new(
+            ErrorCode::NotFound,
+            format!("not delivered: the pane of {id} is gone ({why}); the next tick fails the run"),
+        ),
+        e => rt_err(e),
+    }
 }
 
 /// Every `merge.sent_back` and `run.fix_sent_back` event of `id`, oldest first.
@@ -1200,6 +1291,15 @@ fn grantable_glob(g: &str) -> bool {
 
 /// How a scope request starts, in the worker's QUESTION and on its dialog.
 const SCOPE_MARK: &str = "SCOPE:";
+
+/// The paths a recorded `SCOPE:` dialog grants when the human chose `label`; the same rule as a key
+/// on the pane: the label is `Grant <the paths of the question>` and every path is grantable.
+pub(crate) fn dialog_grant(question: &str, label: &str) -> Option<Vec<String>> {
+    if !question.trim_start().starts_with(SCOPE_MARK) {
+        return None;
+    }
+    scope_dialog_grant(&format!("{}\n1. {label}", question.replace('\n', " ")))
+}
 
 /// Whether `keys` answer a dialog: they pick an option (a digit, `y`, `n`) or confirm the highlighted
 /// one (`enter`). `up`, `down` and `esc` move the cursor or dismiss, so the dialog is still waiting.
@@ -2418,7 +2518,7 @@ impl<'a> Worker<'a> {
             .prompt(&h, text, &[], self.ctx.config.worker.prompt_timeout_ms)
         {
             Ok(_) | Err(RuntimeError::Timeout(_)) | Err(RuntimeError::Stalled(_)) => {}
-            Err(e) => return Err(rt_err(e)),
+            Err(e) => return Err(not_delivered(&run.issue_id, e)),
         }
         self.confirm_submitted(run, &h, text, "prompt").map_err(rt_err)
     }
@@ -2448,15 +2548,19 @@ impl<'a> Worker<'a> {
         if !matches!(run.state, RunState::Blocked | RunState::Stalled) {
             return Ok(());
         }
-        if let Some(q) = asked.filter(|q| !q.body.trim_start().starts_with(SCOPE_MARK)) {
-            self.ctx.store.add_comment(&NewComment {
-                issue_id: run.issue_id.clone(),
-                author: LANE_HUMAN.to_string(),
-                kind: CommentType::Answer,
-                to_lane: run.issue_id.to_string(),
-                body: answer.to_string(),
-                reply_to: Some(q.id),
-            })?;
+        let waiting = owner_wait_of(&self.ctx.store, run)?;
+        let scope = |q: &Comment| q.body.trim_start().starts_with(SCOPE_MARK);
+        // while its dialog is open the hook records the answer: exactly one ANSWER per question
+        let hooked = match waiting {
+            Some(_) => BTreeSet::new(),
+            None => dialog_ids(self.ctx, &run.issue_id)?,
+        };
+        if let Some(q) = asked.filter(|q| !scope(q) && !hooked.contains(&q.id)) {
+            self.answer_comment(run, q.id, answer)?;
+        }
+        // the BLOCKER (or older QUESTION) the run waited with is answered by this reply too
+        if let Some(id) = waiting.filter(|id| asked.is_none_or(|q| q.id != *id)) {
+            self.answer_comment(run, id, answer)?;
         }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
         Ok(())
@@ -2491,7 +2595,7 @@ impl<'a> Worker<'a> {
             )));
         }
         let h = Self::handle(&run)?;
-        let info = self.rt.info(&h).map_err(rt_err)?;
+        let info = self.rt.info(&h).map_err(|e| not_delivered(id, e))?;
         if matches!(info.state, AgentState::Blocked | AgentState::Unknown) {
             return Err(AppError::new(
                 ErrorCode::Blocked,
@@ -2965,6 +3069,13 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         let comments = self.ctx.store.comments(&run.issue_id)?;
+        let hooked = dialog_ids(self.ctx, &run.issue_id)?;
+        if self
+            .newest_open_question(&run.issue_id)?
+            .is_some_and(|q| hooked.contains(&q.id))
+        {
+            return Ok(None);
+        }
         let Some(globs) = comments
             .iter()
             .rev()
@@ -3040,7 +3151,10 @@ impl<'a> Worker<'a> {
                 None => continue,
             };
             let handle = Self::handle(run)?;
-            let info = self.rt.info(&handle).ok();
+            let looked = self.rt.info(&handle);
+            // only a runtime that answers can say a pane does not exist
+            let pane_gone = matches!(looked, Err(RuntimeError::NotFound(_))) && self.rt.health().is_ok();
+            let info = looked.ok();
             // first of all: an agent stopped by the usage limit is idle without having finished, and
             // neither `auto_finish` nor the API-error resend may take it for something else
             let idle = info
@@ -3058,12 +3172,33 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             }
+            // a run waiting for verification needs no pane
+            if issue.status != Status::InReview {
+                if pane_gone {
+                    let why =
+                        "the worker pane is gone (closed, or lost with a restart); start the issue again \
+                               to go on from its branch";
+                    transitions.push(self.lose_run(run, &issue, why)?);
+                    continue;
+                }
+                if idle && session_silent(&self.ctx.root, run) {
+                    let why =
+                        "the session reports nothing: it runs without the factory settings (restored after \
+                               a restart); start the issue again to go on from its branch";
+                    transitions.push(self.lose_run(run, &issue, why)?);
+                    continue;
+                }
+            }
             if idle && run.state == RunState::Working && issue.status != Status::InReview {
                 let screen = self.rt.read(&handle, API_PANE_LINES).unwrap_or_default();
                 if let Some(end) = limit_ending(&screen) {
                     transitions.extend(self.recover_limit(run, &handle, end)?);
                     continue;
                 }
+            }
+            if let Some(t) = self.owner_wait(run, &issue, info.as_ref())? {
+                transitions.extend(t);
+                continue;
             }
             let issue = self.auto_finish(run, &issue, info.as_ref())?.unwrap_or(issue);
             if issue.status == Status::InReview {
@@ -3143,6 +3278,126 @@ impl<'a> Worker<'a> {
             checked: active.len() + again.len(),
             transitions,
         })
+    }
+
+    /// Fails a run whose session cannot be reached any more and frees its issue (`ready` again), so a new
+    /// start goes on from the kept worktree and branch.
+    fn lose_run(&self, run: &Run, issue: &Issue, why: &str) -> Result<Transition, AppError> {
+        if let Some(ws) = &run.workspace_id {
+            let _ = self.rt.close_workspace(ws);
+        }
+        self.set_state(run, RunState::Failed, Some(why.to_string()))?;
+        let _ = self.ctx.store.release(&run.issue_id);
+        if issue.kind == IssueType::Review {
+            self.ctx
+                .store
+                .set_status(&run.issue_id, Status::Cancelled, LANE_ORCHESTRATOR)?;
+        }
+        Ok(Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to: RunState::Failed,
+            detail: why.to_string(),
+        })
+    }
+
+    /// A worker that ended its turn with an open BLOCKER or QUESTION to the human waits for the owner:
+    /// the run is `blocked` with the first line of the comment as the reason, until the worker goes on or
+    /// the comment is answered. `Some` when this decides the run for this pass.
+    fn owner_wait(
+        &self,
+        run: &Run,
+        issue: &Issue,
+        agent: Option<&AgentInfo>,
+    ) -> Result<Option<Option<Transition>>, AppError> {
+        let Some(agent) = agent else {
+            return Ok(None);
+        };
+        let waiting = owner_wait_of(&self.ctx.store, run)?;
+        let idle = matches!(agent.state, AgentState::Idle | AgentState::Done);
+        let may_enter = idle
+            && issue.status == Status::InProgress
+            && matches!(
+                run.state,
+                RunState::Working | RunState::Stalled | RunState::Blocked
+            );
+        if waiting.is_none() && !may_enter {
+            return Ok(None);
+        }
+        let comments = self.ctx.store.comments(&run.issue_id)?;
+        let ask = owner_ask(run, &comments);
+        let transition = |to: RunState, detail: String| Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to,
+            detail,
+        };
+        if let Some(id) = waiting {
+            let went_on = matches!(agent.state, AgentState::Working | AgentState::Blocked);
+            let open = comments.iter().any(|c| c.id == id && ask.is_some());
+            if !went_on && open {
+                return Ok(Some(None));
+            }
+            if went_on && ask.is_some_and(|a| a.id == id) {
+                self.answer_comment(run, id, "the worker went on: answered in its pane")?;
+                self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+            }
+            self.set_state(
+                run,
+                RunState::Working,
+                Some("resumed after the owner answered".into()),
+            )?;
+            let detail = "the wait for you is over: the worker goes on".to_string();
+            return Ok(Some(Some(transition(RunState::Working, detail))));
+        }
+        let Some(ask) = ask else {
+            return Ok(None);
+        };
+        // a turn that ended on an API error is not a worker that stopped to wait
+        let screen = self
+            .rt
+            .read(&Self::handle(run)?, API_PANE_LINES)
+            .unwrap_or_default();
+        if api_error_ending(&screen).is_some() {
+            return Ok(None);
+        }
+        let mut reason = klobuk_core::remind::first_line(&ask.body);
+        if dialog_ids(self.ctx, &run.issue_id)?.contains(&ask.id) {
+            reason = format!("dialog closed without a choice: {reason}");
+            self.ctx.store.append_event(&NewEvent {
+                kind: DIALOG_CLOSED.into(),
+                issue_id: Some(run.issue_id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: Some(LANE_ORCHESTRATOR.into()),
+                payload: json!({ "ids": [ask.id] }),
+            })?;
+        }
+        self.set_state(run, RunState::Blocked, Some(reason.clone()))?;
+        self.ctx.store.append_event(&NewEvent {
+            kind: OWNER_WAIT.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({ "comment_id": ask.id }),
+        })?;
+        Ok(Some(Some(transition(
+            RunState::Blocked,
+            format!("waits for you: {reason}"),
+        ))))
+    }
+
+    fn answer_comment(&self, run: &Run, id: i64, body: &str) -> Result<(), AppError> {
+        self.ctx.store.add_comment(&NewComment {
+            issue_id: run.issue_id.clone(),
+            author: LANE_HUMAN.to_string(),
+            kind: CommentType::Answer,
+            to_lane: run.issue_id.to_string(),
+            body: body.to_string(),
+            reply_to: Some(id),
+        })?;
+        Ok(())
     }
 
     /// An agent that is idle although its run is `working`: when its last turn ended on a transient
@@ -5659,6 +5914,185 @@ mod tests {
 
         assert!(comment_by_id(&fx, q.id).resolved_at.is_none());
         assert!(!unread(&fx).contains(&blocker.id));
+    }
+    // ---- a worker that stopped and waits for the owner -------------------------------------------
+
+    /// A working run of an in-progress issue whose pane reports `agent`.
+    fn parked(fx: &Fx, agent: &str) -> Run {
+        let run = run_in(fx, RunState::Working);
+        fx.ctx
+            .store
+            .set_status(&fx.issue.id, Status::InProgress, LANE_ORCHESTRATOR)
+            .unwrap();
+        FakeRuntime::new(fake_path(fx))
+            .script(json!({ "info": [{ "state": agent }] }))
+            .unwrap();
+        run
+    }
+
+    fn blocker_by_worker(fx: &Fx) -> Comment {
+        say(
+            fx,
+            "agent:asf-1",
+            CommentType::Blocker,
+            "ffmpeg is missing\ncheck: ffmpeg -version",
+        )
+    }
+
+    fn tick_watch(fx: &Fx) -> WatchResult {
+        worker(fx).watch_in(GateMode::Background).unwrap()
+    }
+
+    fn now_run(fx: &Fx) -> Run {
+        fx.ctx.store.get_run(&fx.run.id).unwrap().unwrap()
+    }
+
+    fn answers_to(fx: &Fx, id: i64) -> usize {
+        let list = fx.ctx.store.comments(&fx.issue.id).unwrap();
+        list.iter()
+            .filter(|c| c.reply_to == Some(id) && c.kind == CommentType::Answer)
+            .count()
+    }
+
+    #[test]
+    fn a_worker_that_ended_its_turn_with_an_open_blocker_waits_for_the_owner() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = blocker_by_worker(&fx);
+        let seen = tick_watch(&fx);
+        let run = now_run(&fx);
+        assert_eq!(run.state, RunState::Blocked);
+        assert_eq!(run.exit_reason.as_deref(), Some("ffmpeg is missing"));
+        assert!(
+            seen.transitions[0].detail.starts_with("waits for you"),
+            "{}",
+            seen.transitions[0].detail
+        );
+        assert_eq!(owner_wait_of(&fx.ctx.store, &run).unwrap(), Some(asked.id));
+        // no second transition, and nothing turns it into a stalled run
+        FakeRuntime::new(fake_path(&fx))
+            .script(json!({ "info": [{ "state": "idle" }] }))
+            .unwrap();
+        assert!(tick_watch(&fx).transitions.is_empty());
+        assert_eq!(now_run(&fx).state, RunState::Blocked);
+    }
+
+    #[test]
+    fn a_worker_still_inside_its_turn_is_not_waiting() {
+        let fx = fixture();
+        parked(&fx, "working");
+        blocker_by_worker(&fx);
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+    }
+
+    #[test]
+    fn a_reply_resumes_the_worker_and_answers_the_blocker() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = blocker_by_worker(&fx);
+        tick_watch(&fx);
+        let run = worker(&fx).reply(&fx.issue.id, "installed it").unwrap();
+        assert_eq!(run.state, RunState::Working);
+        assert_eq!(answers_to(&fx, asked.id), 1);
+        assert_eq!(owner_wait_of(&fx.ctx.store, &run).unwrap(), None);
+    }
+
+    #[test]
+    fn a_reply_typed_in_the_pane_ends_the_wait_too() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = blocker_by_worker(&fx);
+        tick_watch(&fx);
+        FakeRuntime::new(fake_path(&fx))
+            .script(json!({ "info": [{ "state": "working" }] }))
+            .unwrap();
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+        assert_eq!(answers_to(&fx, asked.id), 1);
+    }
+
+    #[test]
+    fn a_missing_pane_fails_the_run_and_frees_the_issue() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        fx.ctx
+            .store
+            .claim(
+                &fx.issue.id,
+                &NewClaim {
+                    worker: "asf-1".into(),
+                    run_id: None,
+                    worktree: None,
+                    branch: None,
+                    note: None,
+                },
+            )
+            .ok();
+        fx.ctx
+            .store
+            .update_run(
+                &fx.run.id,
+                &RunPatch {
+                    agent_name: Some("gone".into()),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+        tick_watch(&fx);
+        let run = now_run(&fx);
+        assert_eq!(run.state, RunState::Failed);
+        assert!(run.exit_reason.unwrap().contains("pane is gone"));
+    }
+
+    #[test]
+    fn a_message_to_a_missing_pane_is_reported_as_not_delivered() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        fx.ctx
+            .store
+            .update_run(
+                &fx.run.id,
+                &RunPatch {
+                    agent_name: Some("gone".into()),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+        let e = worker(&fx).reply(&fx.issue.id, "hello").unwrap_err();
+        assert!(e.message.contains("not delivered"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_session_that_stops_reporting_is_failed_after_a_second_look() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let run = now_run(&fx);
+        let dir = fx.ctx.root.join(FACTORY_DIR).join(RUNS_DIR).join("asf-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alive"), format!("{}\n2020-01-01T00:00:00Z", run.id)).unwrap();
+        tick_watch(&fx);
+        assert_eq!(
+            now_run(&fx).state,
+            RunState::Working,
+            "one look is not enough (the machine may have slept)"
+        );
+        std::fs::write(dir.join("silent"), "2020-01-01T00:00:00Z").unwrap();
+        FakeRuntime::new(fake_path(&fx))
+            .script(json!({ "info": [{ "state": "idle" }] }))
+            .unwrap();
+        tick_watch(&fx);
+        let run = now_run(&fx);
+        assert_eq!(run.state, RunState::Failed);
+        assert!(run.exit_reason.unwrap().contains("factory settings"));
+    }
+
+    #[test]
+    fn a_session_that_never_reported_is_not_judged_silent() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
     }
 }
 

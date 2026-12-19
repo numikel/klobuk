@@ -4,9 +4,11 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::ids::IssueId;
-use crate::model::{str_enum, ParseEnumError};
+use crate::model::{str_enum, Comment, CommentType, ParseEnumError, LANE_HUMAN};
 use crate::vcs::GateResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -192,5 +194,108 @@ mod tests {
         };
         let s = serde_json::to_string(&g).unwrap();
         assert!(s.contains("\"name\":\"fmt\"") && s.contains("\"ok\":false"));
+    }
+}
+
+/// Event: a run whose worker ended its turn now waits for the owner; payload `{comment_id}`.
+pub const OWNER_WAIT: &str = "run.owner_wait";
+/// Event: the hook recorded an AskUserQuestion dialog; payload `{tool_use_id, questions:[{id,text}]}`.
+pub const DIALOG_ASKED: &str = "dialog.asked";
+/// Event: a recorded dialog closed without a choice; payload `{ids}`.
+pub const DIALOG_CLOSED: &str = "dialog.closed";
+
+/// The newest BLOCKER or QUESTION the worker of `run` addressed to the human in this run that is still
+/// open: not answered, and (a BLOCKER) not followed by a comment of the human.
+pub fn owner_ask<'a>(run: &Run, comments: &'a [Comment]) -> Option<&'a Comment> {
+    let author = format!("agent:{}", run.issue_id);
+    let at = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
+    let started = at(&run.started_at);
+    comments
+        .iter()
+        .filter(|c| matches!(c.kind, CommentType::Blocker | CommentType::Question))
+        .filter(|c| c.author == author && c.to_lane == LANE_HUMAN && c.resolved_at.is_none())
+        .filter(|c| at(&c.created_at) >= started)
+        .filter(|c| {
+            !comments.iter().any(|a| {
+                a.reply_to == Some(c.id) && a.kind == CommentType::Answer
+                    || c.kind == CommentType::Blocker && a.id > c.id && a.author == LANE_HUMAN
+            })
+        })
+        .max_by_key(|c| c.id)
+}
+
+#[cfg(test)]
+mod owner_ask_tests {
+    use super::*;
+
+    fn run() -> Run {
+        serde_json::from_value(serde_json::json!({
+            "id": "r1", "issue_id": "asf-1", "attempt": 1, "runtime": "fake", "state": "working",
+            "worktree": "w", "branch": "b", "base_sha": "s", "cost_usd": 0.0, "input_tokens": 0,
+            "output_tokens": 0, "turns": 0, "tool_calls": 0, "started_at": "2030-01-01T10:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn comment(id: i64, author: &str, kind: CommentType, at: &str) -> Comment {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "issue_id": "asf-1", "author": author, "type": kind, "to_lane": "human",
+            "body": "need ffmpeg", "reply_to": null, "resolved_at": null, "created_at": at
+        }))
+        .unwrap()
+    }
+
+    const AT: &str = "2030-01-01T10:05:00Z";
+
+    fn found(comments: &[Comment]) -> Option<i64> {
+        owner_ask(&run(), comments).map(|c| c.id)
+    }
+
+    #[test]
+    fn the_workers_newest_open_blocker_or_question_is_found() {
+        let list = [
+            comment(1, "agent:asf-1", CommentType::Blocker, AT),
+            comment(2, "agent:asf-1", CommentType::Question, AT),
+        ];
+        assert_eq!(found(&list), Some(2));
+    }
+
+    #[test]
+    fn other_authors_older_runs_and_other_kinds_do_not_count() {
+        assert_eq!(
+            found(&[comment(1, "orchestrator", CommentType::Blocker, AT)]),
+            None
+        );
+        assert_eq!(
+            found(&[comment(1, "agent:asf-2", CommentType::Blocker, AT)]),
+            None
+        );
+        assert_eq!(
+            found(&[comment(
+                1,
+                "agent:asf-1",
+                CommentType::Blocker,
+                "2030-01-01T09:00:00Z"
+            )]),
+            None
+        );
+        assert_eq!(found(&[comment(1, "agent:asf-1", CommentType::Status, AT)]), None);
+    }
+
+    #[test]
+    fn an_answer_or_a_later_human_comment_closes_it() {
+        let mut answer = comment(2, "human", CommentType::Answer, AT);
+        answer.reply_to = Some(1);
+        answer.to_lane = "asf-1".into();
+        let asked = comment(1, "agent:asf-1", CommentType::Question, AT);
+        assert_eq!(found(&[asked.clone(), answer]), None);
+        let blocker = comment(1, "agent:asf-1", CommentType::Blocker, AT);
+        let note = comment(2, "human", CommentType::Fyi, AT);
+        assert_eq!(found(&[blocker, note.clone()]), None);
+        assert_eq!(
+            found(&[asked, note]),
+            Some(1),
+            "a QUESTION needs an ANSWER, not just a remark"
+        );
     }
 }
