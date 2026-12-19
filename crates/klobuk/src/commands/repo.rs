@@ -46,7 +46,8 @@ pub fn run(cli: &Cli, cmd: &RepoCmd) -> Result<Rendered, AppError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uncommitted {
     pub files: Vec<String>,
-    /// `git add` and `git commit`, one command each: PowerShell 5.1 has no `&&`.
+    /// `git add` and `git commit`, one command each: PowerShell 5.1 has no `&&`. They name the files,
+    /// or take every tracked change when a name cannot be typed safely.
     pub commands: [String; 2],
     /// What it means, then the commands, one per line.
     pub message: String,
@@ -58,11 +59,15 @@ impl Uncommitted {
         if files.is_empty() {
             return None;
         }
-        let paths = files.iter().map(|f| quoted(f)).collect::<Vec<_>>().join(" ");
-        let commands = [
-            format!("git add {paths}"),
-            format!("git commit -m \"chore: commit local changes\" -- {paths}"),
-        ];
+        let commit = "git commit -m \"chore: commit local changes\"";
+        // one name that cannot be typed safely, and no name goes into a command
+        let commands = match files.iter().map(|f| quoted(f)).collect::<Option<Vec<_>>>() {
+            Some(paths) => {
+                let paths = paths.join(" ");
+                [format!("git add {paths}"), format!("{commit} -- {paths}")]
+            }
+            None => ["git add -u".to_string(), commit.to_string()],
+        };
         let (which, until) = if files.len() == 1 {
             ("this file", "it is")
         } else {
@@ -71,7 +76,7 @@ impl Uncommitted {
         let message = format!(
             "uncommitted changes to tracked files in the main checkout: {}\nA branch that changes {which} \
              will not be merged until {until} committed. Commit in the repository root:\n  {}\n  {}",
-            files.join(", "),
+            listed(&files),
             commands[0],
             commands[1]
         );
@@ -83,17 +88,27 @@ impl Uncommitted {
     }
 }
 
-/// `path` as an argument that PowerShell and bash read the same way.
-fn quoted(path: &str) -> String {
-    let plain = |c: char| c.is_alphanumeric() || "._/-".contains(c);
-    if path.chars().all(plain) {
-        path.to_string()
-    } else if path.contains('\'') && !path.contains(['$', '`', '"']) {
-        format!("\"{path}\"")
-    } else {
-        // single quotes are literal in both shells
-        format!("'{path}'")
+/// `path` as an argument that PowerShell and bash read the same way; `None` when no spelling is safe
+/// in both (the name comes from the repository, and the owner pastes the command into a shell).
+fn quoted(path: &str) -> Option<String> {
+    // a leading `-` is an option and a leading `:` a pathspec, quoted or not
+    if path.starts_with(['-', ':']) || path.chars().any(char::is_control) {
+        return None;
     }
+    if path.chars().all(|c| c.is_alphanumeric() || "._/-".contains(c)) {
+        return Some(path.to_string());
+    }
+    // PowerShell takes the typographic quotes for quotes too; Windows PowerShell 5.1 loses a `"`
+    if !path.contains(['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '"']) {
+        return Some(format!("'{path}'"));
+    }
+    let expands = ['$', '`', '"', '\\', '!', '\u{201c}', '\u{201d}', '\u{201e}'];
+    (!path.contains(expands)).then(|| format!("\"{path}\""))
+}
+
+/// The names as one line of text: a control character in a name must not start a line of its own.
+pub fn listed(files: &[String]) -> String {
+    files.join(", ").replace(char::is_control, "?")
 }
 
 /// The files a merge can trip over: every uncommitted tracked file of `root`, but the issue export only
@@ -141,7 +156,7 @@ pub fn blocked_merge(found: Option<&Uncommitted>, issue: &Issue) -> Option<Block
     let message = format!(
         "{}: its file scope holds the uncommitted {}; its merge will be blocked unless you commit first",
         issue.id,
-        files.join(", ")
+        listed(&files)
     );
     Some(BlockedMerge {
         issue: issue.id.clone(),
@@ -430,9 +445,37 @@ mod tests {
             ("docs/a b.md", "'docs/a b.md'"),
             ("notes/$draft.md", "'notes/$draft.md'"),
             ("notes/owner's.md", "\"notes/owner's.md\""),
+            // PowerShell reads a typographic quote as a quote too
+            ("notes/a\u{2019}; calc; .md", "\"notes/a\u{2019}; calc; .md\""),
         ] {
             let found = Uncommitted::new(vec![path.to_string()]).unwrap();
             assert_eq!(found.commands[0], format!("git add {argument}"));
+        }
+    }
+
+    #[test]
+    fn a_path_no_spelling_is_safe_for_never_reaches_a_command() {
+        for path in [
+            "a'; calc; $x.md",
+            "a'b`c.md",
+            "a\u{2019}b'$c.md",
+            "say \"hi\".md",
+            "-n.md",
+            ":(top).md",
+            "a\nrm -rf x",
+        ] {
+            let found = Uncommitted::new(vec!["src/lib.rs".to_string(), path.to_string()]).unwrap();
+            assert_eq!(
+                found.commands,
+                ["git add -u", "git commit -m \"chore: commit local changes\""],
+                "{path:?}"
+            );
+            // a line break in a name cannot make a line that looks like a command
+            assert!(
+                !found.message.lines().any(|l| l.trim_start().starts_with("rm ")),
+                "{}",
+                found.message
+            );
         }
     }
 }

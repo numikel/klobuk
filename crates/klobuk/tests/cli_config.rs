@@ -637,3 +637,29 @@ fn set_gives_no_hint_when_no_merge_could_trip_over_the_config() {
     let res = r.ok(&["config", "set", "merge.target", "github"]);
     assert_eq!(res["uncommitted"], Value::Null, "{res}");
 }
+
+#[test]
+fn the_commands_quote_an_awkward_file_name_for_the_platform_shell() {
+    let r = Repo::initialised();
+    let cfg = config_path(&r);
+    let fake = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("runtime = \"herdr\"", "runtime = \"fake\"");
+    std::fs::write(&cfg, fake).unwrap();
+    let names = ["owner's notes.md", "a b; c.md"];
+    for name in names {
+        std::fs::write(r.path().join(name), "one\n").unwrap();
+    }
+    commit_all(&r);
+    for name in names {
+        std::fs::write(r.path().join(name), "two\n").unwrap();
+    }
+    let before = head(&r);
+    let res = r.ok(&["serve", "--once"]);
+    for command in res["uncommitted"]["commands"].as_array().unwrap() {
+        in_shell(r.path(), command.as_str().unwrap());
+    }
+    assert_ne!(head(&r), before);
+    let res = r.ok(&["serve", "--once"]);
+    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+}

@@ -20,7 +20,7 @@ use time::OffsetDateTime;
 use klobuk_store::serve_pulse::{self, LoopState};
 
 use super::steps::run_gate_text;
-use crate::commands::repo::Uncommitted;
+use crate::commands::repo::{listed, Uncommitted};
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
@@ -441,7 +441,7 @@ fn loop_line(info: &LoopInfo) -> Option<String> {
 /// commands are there to be typed.
 fn uncommitted_lines(found: &Uncommitted, width: usize, theme: &Theme) -> Vec<Line<'static>> {
     let which = if found.files.len() == 1 { "it" } else { "them" };
-    let head = format!("uncommitted: {}", found.files.join(", "));
+    let head = format!("uncommitted: {}", listed(&found.files));
     let why = format!("a branch that changes {which} will not be merged; commit in the repository root:");
     let mut lines = Vec::new();
     for (i, part) in wrap_text(&head, width.saturating_sub(6)).into_iter().enumerate() {
