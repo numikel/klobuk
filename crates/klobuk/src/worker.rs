@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use klobuk_core::config::{GateWhen, SelfTest};
 use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
-use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT};
+use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::*;
 use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
 use klobuk_vcs::{run_gates, GitCli};
@@ -356,7 +356,7 @@ fn not_delivered(id: &IssueId, e: RuntimeError) -> AppError {
     match e {
         RuntimeError::NotFound(why) => AppError::new(
             ErrorCode::NotFound,
-            format!("not delivered: the pane of {id} is gone ({why}); the next tick fails the run"),
+            format!("not delivered: the pane of {id} is gone ({why})"),
         ),
         e => rt_err(e),
     }
@@ -3235,18 +3235,23 @@ impl<'a> Worker<'a> {
                 }
             }
             // a run waiting for verification needs no pane
-            if issue.status != Status::InReview {
-                if pane_gone {
-                    let why =
-                        "the worker pane is gone (closed, or lost with a restart); start the issue again \
-                               to go on from its branch";
-                    transitions.push(self.lose_run(run, &issue, why)?);
-                    continue;
-                }
-                if idle && session_silent(&self.ctx.root, run) {
-                    let why =
-                        "the session reports nothing: it runs without the factory settings (restored after \
-                               a restart); start the issue again to go on from its branch";
+            let lost = if issue.status == Status::InReview {
+                None
+            } else if pane_gone {
+                Some(
+                    "the worker pane is gone (closed, or lost with a restart); start the issue again to \
+                     go on from its branch",
+                )
+            } else if idle && session_silent(&self.ctx.root, run) {
+                Some(
+                    "the session reports nothing: it runs without the factory settings (restored after a \
+                     restart); start the issue again to go on from its branch",
+                )
+            } else {
+                None
+            };
+            if let Some(why) = lost {
+                if self.may_be_lost(run)? {
                     transitions.push(self.lose_run(run, &issue, why)?);
                     continue;
                 }
@@ -3342,6 +3347,18 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// Whether a run without a reachable session is given up on. A start that never came up stays
+    /// `blocked` for inspection (else `--dispatch` would repeat it without end), and a run stopped for
+    /// its budget waits for the owner: a fresh start would spend again.
+    fn may_be_lost(&self, run: &Run) -> Result<bool, AppError> {
+        if run.state == RunState::OverBudget {
+            return Ok(false);
+        }
+        Ok(events_of(self.ctx, &run.issue_id, &["run.state"])?
+            .iter()
+            .any(|e| e.run_id.as_ref() == Some(&run.id) && e.payload["to"] == "working"))
+    }
+
     /// Fails a run whose session cannot be reached any more and frees its issue (`ready` again), so a new
     /// start goes on from the kept worktree and branch.
     fn lose_run(&self, run: &Run, issue: &Issue, why: &str) -> Result<Transition, AppError> {
@@ -3349,6 +3366,13 @@ impl<'a> Worker<'a> {
             let _ = self.rt.close_workspace(ws);
         }
         self.set_state(run, RunState::Failed, Some(why.to_string()))?;
+        self.ctx.store.append_event(&NewEvent {
+            kind: RUN_LOST.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({ "reason": why }),
+        })?;
         let _ = self.ctx.store.release(&run.issue_id);
         if issue.kind == IssueType::Review {
             self.ctx
@@ -6428,6 +6452,23 @@ mod tests {
         fx.ctx.store.mark_read("asf-1", &fx.issue.id).unwrap();
         tick_watch(&fx);
         assert!(prompts(&fx).is_empty(), "{:?}", prompts(&fx));
+    }
+    #[test]
+    fn a_run_stopped_for_its_budget_is_not_freed_for_a_new_start() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let lost = RunPatch {
+            state: Some(RunState::OverBudget),
+            agent_name: Some("gone".into()),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&fx.run.id, &lost).unwrap();
+        tick_watch(&fx);
+        assert_eq!(
+            now_run(&fx).state,
+            RunState::OverBudget,
+            "the owner decides about the money"
+        );
     }
 }
 

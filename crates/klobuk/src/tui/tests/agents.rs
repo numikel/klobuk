@@ -581,3 +581,23 @@ fn nothing_is_read_when_the_runtime_is_down_or_no_worker_runs() {
     );
     assert_eq!(agents_app(desk(vec![])).peek_wanted(), None);
 }
+
+#[test]
+fn a_stopped_worker_says_that_it_waits_and_why() {
+    let mut s = desk(vec![issue("asf-7", "Needs a tool", Status::InProgress)]);
+    s.runs
+        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+    s.owner_asks.insert(
+        "asf-7".parse().unwrap(),
+        crate::commands::remind::Ask {
+            comment: 9,
+            question: false,
+            reason: "ffmpeg is missing".into(),
+        },
+    );
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    let shown = render_to_text(&agents_app(s), 140, 30);
+    let row = agents_row(&shown, "asf-7");
+    assert!(row.contains("waits for you"), "{row}");
+    assert!(row.contains("ffmpeg is missing"), "{row}");
+}

@@ -203,6 +203,8 @@ pub const OWNER_WAIT: &str = "run.owner_wait";
 pub const DIALOG_ASKED: &str = "dialog.asked";
 /// Event: the answer `comment_id` reached the worker's session (a reply, a dialog, typed into the pane).
 pub const ANSWER_SENT: &str = "run.answer_sent";
+/// Event: a run failed because its session could not be reached any more; payload `{reason}`.
+pub const RUN_LOST: &str = "run.lost";
 /// Event: a recorded dialog closed without a choice; payload `{ids}`.
 pub const DIALOG_CLOSED: &str = "dialog.closed";
 

@@ -555,12 +555,18 @@ pub(crate) fn limits_words(
     if !line.text.starts_with("limits: unknown") {
         return line;
     }
+    // why the probe failed stays said: it runs just when no session reports
+    let probe = line.text.find("probe failed").map(|at| {
+        let tail = &line.text[at..];
+        tail.strip_suffix(')').unwrap_or(tail).to_string()
+    });
     if !silent.is_empty() {
         let ids: Vec<&str> = silent.iter().map(IssueId::as_str).collect();
         line.text.push_str(&format!(
             " · no report from {} (its session runs without the factory settings?)",
             ids.join(", ")
         ));
+        line.shorter = vec![format!("limits: unknown (no report from {})", ids.join(", "))];
     } else if !in_turn {
         let windows: Vec<(WindowKind, Window)> = reading
             .into_iter()
@@ -583,8 +589,12 @@ pub(crate) fn limits_words(
             }
             None => "no reading yet".to_string(),
         };
-        line.text = format!("limits: not measured, no session is running ({last})");
-        line.shorter = vec!["limits: not measured".to_string()];
+        let (why, short) = match probe {
+            Some(p) => (format!("; {p}"), " (probe failed)"),
+            None => (String::new(), ""),
+        };
+        line.text = format!("limits: not measured, no session is running ({last}{why})");
+        line.shorter = vec![format!("limits: not measured{short}")];
     }
     line
 }

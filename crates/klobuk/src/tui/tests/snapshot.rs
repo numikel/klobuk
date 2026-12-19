@@ -730,3 +730,21 @@ fn an_unknown_reading_is_not_measured_without_a_session_and_a_problem_with_a_sil
     assert!(broken.text.starts_with("limits: unknown"), "{}", broken.text);
     assert!(broken.text.contains("no report from asf-3"), "{}", broken.text);
 }
+
+#[test]
+fn a_failed_probe_stays_in_the_not_measured_line_and_silence_in_the_short_one() {
+    use crate::tui::snapshot::limits_words;
+
+    let cfg = klobuk_core::config::LimitsCfg::default();
+    let failure = Some(("no answer within 60 s".to_string(), 9_880));
+    let line = crate::ctx::limits_line(None, &cfg, 10_000, failure);
+    let idle = limits_words(line.clone(), None, false, &[], 10_000);
+    assert_eq!(
+        idle.text,
+        "limits: not measured, no session is running (no reading yet; probe failed 2 min ago: no answer within 60 s)"
+    );
+    assert_eq!(idle.fit(40), "limits: not measured (probe failed)");
+    let silent: IssueId = "asf-3".parse().unwrap();
+    let broken = limits_words(line, None, true, &[silent], 10_000);
+    assert_eq!(broken.fit(60), "limits: unknown (no report from asf-3)");
+}

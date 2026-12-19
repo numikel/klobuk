@@ -2950,3 +2950,24 @@ fn a_run_stopped_by_the_tool_call_cap_stays_stopped_while_its_agent_keeps_workin
         hook_call(&f, "post-tool", &post_tool);
     }
 }
+
+#[test]
+fn a_start_that_was_refused_stays_blocked_on_the_next_watch() {
+    let f = setup();
+    start_window(&f, 1_200);
+    fake(&f)
+        .script(serde_json::json!({ "start_agent": vec![serde_json::json!({"error": "pane_busy"}); 60] }))
+        .unwrap();
+    f.repo.err(&["run", "start", &f.issue]);
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"].as_array().unwrap().len(), 0, "{res}");
+    assert_eq!(
+        active_run(&f).state,
+        RunState::Blocked,
+        "kept for inspection, not lost"
+    );
+    assert_eq!(count_op(&f, "close_workspace"), 0, "the workspace is kept");
+    // the claim is kept: the issue is not offered for a new start
+    let shown = f.repo.ok(&["issue", "show", &f.issue]);
+    assert_eq!(shown["issue"]["status"], "in-progress", "{shown}");
+}

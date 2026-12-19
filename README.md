@@ -416,9 +416,13 @@ The TUI's second header line shows the latest percentages, the time left until e
 the age of the newest response behind them and where it came from, a factory session or the probe,
 for example
 `limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago (session)`
-(on a narrow terminal the weekly countdown is shortened first), or `limits: unknown`. A reading older
-than `max_reading_age_minutes` is unknown, with one exception: a window that was at its level keeps
-the loop paused until it resets.
+(on a narrow terminal the weekly countdown is shortened first). A reading older than
+`max_reading_age_minutes` is unknown, with one exception: a window that was at its level keeps the
+loop paused until it resets. Without a reading the line says why. With no worker or reviewer turn in
+progress (for example while gates run) nothing can report, so it reads
+`limits: not measured, no session is running (last: 5-hour 33%, 6 min ago)`, followed by the probe's
+failure when it had one. It reads `limits: unknown (…)` while a session should be reporting, and
+names a session that stopped doing so.
 
 - **The limits are shared** with everything else on the account, your own Claude sessions included.
 - **The brake sees your other use only when it asks.** While factory sessions report, what you use

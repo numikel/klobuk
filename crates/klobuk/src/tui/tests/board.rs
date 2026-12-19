@@ -1696,3 +1696,29 @@ fn while_typing_the_filter_every_key_is_text_even_the_ones_bound_elsewhere() {
     assert!(a.board.filter().is_empty());
     assert_eq!(a.handle_key(key('q')), Action::Quit);
 }
+
+#[test]
+fn a_stopped_worker_shows_a_label_that_fits_and_its_whole_reason() {
+    let reason = "ffmpeg is missing on this machine and I may not install it";
+    let mut s = desk(vec![issue("asf-7", "Needs a tool", Status::InProgress)]);
+    s.runs
+        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+    s.owner_asks.insert(
+        "asf-7".parse().unwrap(),
+        crate::commands::remind::Ask {
+            comment: 9,
+            question: false,
+            reason: reason.into(),
+        },
+    );
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    let shown = render_to_text(&board_app(s), 160, 40);
+    let row = shown
+        .lines()
+        .find(|l| l.contains("asf-7") && l.contains("needs reply"))
+        .unwrap_or_else(|| panic!("no row with the label:\n{shown}"));
+    assert!(!row.contains("needs re…"), "{row}");
+    for word in ["ffmpeg is missing", "install it"] {
+        assert!(shown.contains(word), "{word}:\n{shown}");
+    }
+}

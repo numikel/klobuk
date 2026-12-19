@@ -1095,3 +1095,65 @@ fn gates_reused_from_the_verification_replace_the_gates_passed_line_of_that_atte
         ]
     );
 }
+
+// ---- a stopped worker and a lost one ----------------------------------------------------------
+
+fn state(seq: u64, from: &str, to: &str, reason: &str) -> Event {
+    let payload = serde_json::json!({ "from": from, "to": to, "reason": reason });
+    ev(seq, "2026-11-06T11:50:00Z", "run.state", Some("asf-24"), payload)
+}
+
+fn mark(seq: u64, kind: &str) -> Event {
+    let payload = serde_json::json!({ "comment_id": 1 });
+    ev(seq, "2026-11-06T11:50:00Z", kind, Some("asf-24"), payload)
+}
+
+#[test]
+fn a_stopped_worker_reads_as_waiting_not_as_a_failed_start() {
+    // newest first; the bookkeeping events of the hooks and the wait have no line of their own
+    let s = log_desk(vec![
+        mark(5, "run.answer_unsent"),
+        mark(4, "run.answer_sent"),
+        mark(3, "dialog.closed"),
+        mark(2, "run.owner_wait"),
+        state(1, "working", "blocked", "ffmpeg is missing"),
+        mark(0, "dialog.asked"),
+    ]);
+    let shown = lines(&s);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("worker waits for your reply"), "{shown:?}");
+    assert!(shown[0].contains("ffmpeg is missing"), "{shown:?}");
+    assert!(!shown[0].contains("could not start"), "{shown:?}");
+}
+
+#[test]
+fn a_lost_session_reads_as_lost_not_as_a_failed_verification() {
+    let s = log_desk(vec![
+        mark(2, "run.lost"),
+        state(1, "working", "failed", "the worker pane is gone"),
+    ]);
+    let shown = lines(&s);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("worker session was lost"), "{shown:?}");
+    assert!(shown[0].contains("the worker pane is gone"), "{shown:?}");
+    // a failed verification and a failed start keep their lines
+    let kept = log_desk(vec![state(1, "verifying", "failed", "gate test failed")]);
+    assert!(lines(&kept)[0].contains("verification failed"));
+    let start = log_desk(vec![state(1, "starting", "blocked", "agent_pane_busy")]);
+    assert!(lines(&start)[0].contains("worker could not start"));
+}
+
+#[test]
+fn a_reviewer_that_was_lost_says_so() {
+    let payload = serde_json::json!({ "lost_reviewer": "asf-31" });
+    let s = log_desk(vec![ev(
+        1,
+        "2026-11-06T11:50:00Z",
+        "merge.review_held",
+        Some("asf-25"),
+        payload,
+    )]);
+    let shown = lines(&s);
+    assert!(shown[0].contains("reviewer was lost"), "{shown:?}");
+    assert!(!shown[0].contains('{'), "{shown:?}");
+}

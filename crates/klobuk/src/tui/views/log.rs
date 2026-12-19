@@ -13,6 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
+use klobuk_core::run::{ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 
 use crate::commands::merge::GATES_REUSED;
@@ -402,6 +403,17 @@ fn merge_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
     }
 }
 
+/// Whether `kind` says more about the state change `e`: an event of its run that came after it and
+/// before the next change (the events are newest first).
+fn marked(snap: &Snapshot, idx: usize, e: &Event, kind: &str) -> bool {
+    snap.events[..idx]
+        .iter()
+        .rev()
+        .filter(|o| o.run_id == e.run_id)
+        .take_while(|o| o.kind != "run.state")
+        .any(|o| o.kind == kind)
+}
+
 fn run_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
     let reviewer = is_review(snap, e.issue_id.as_ref());
     let reason = text(e, "reason").and_then(first_line);
@@ -424,6 +436,9 @@ fn run_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
             .flatten(),
         // a worker that never came up is blocked with the start error as the reason (`block_start`);
         // the dialog case (`worker asked ...`) has no reason
+        "blocked" if marked(snap, idx, e, OWNER_WAIT) => {
+            said(Sym::Needs, "worker waits for your reply", &[reason])
+        }
         "blocked" if reason.is_some() || text(e, "from") == Some("starting") => {
             said(Sym::Needs, "worker could not start", &[reason])
         }
@@ -439,6 +454,7 @@ fn run_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
             // `run.state` carries {from, to, reason} only; the counts were dropped from the contract
             said(Sym::Done, "run verified", &[some("queued for merge")])
         }
+        "failed" if marked(snap, idx, e, RUN_LOST) => said(Sym::Failed, "worker session was lost", &[reason]),
         "failed" => said(Sym::Failed, "verification failed", &[reason]),
         "stalled" => said(Sym::Needs, "worker went quiet and may be stuck", &[reason]),
         "over_budget" => said(Sym::Needs, "worker is over its budget", &[reason]),
@@ -677,6 +693,11 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
         "store.imported" => said(Sym::Waiting, "store imported from the JSONL export", &[]),
         // the gating line says it, and `run verified` is the verification's own line
         GATES_REUSED | RUN_VERIFIED => None,
+        // bookkeeping: the state line, the comment or the BLOCKER of the same moment says it
+        OWNER_WAIT | RUN_LOST | ANSWER_SENT | DIALOG_ASKED | DIALOG_CLOSED | "run.answer_unsent" => None,
+        "merge.review_held" if e.payload["lost_reviewer"].is_string() => {
+            said(Sym::Waiting, "reviewer was lost; a new one will be started", &[])
+        }
         kind => {
             let payload = compact(&e.payload);
             let head = if payload.is_empty() {

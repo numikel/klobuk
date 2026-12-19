@@ -549,8 +549,9 @@ pub fn select(state: &mut State, snap: &Snapshot, id: &IssueId) {
 
 /// `asking` for a blocked run, `merge failed` for a failed or blocked merge item, else the status.
 fn state_label(snap: &Snapshot, issue: &Issue) -> String {
-    if let Some(n) = snap.reply_need(&issue.id) {
-        format!("waits for you: {}", n.text)
+    // fits LABEL_W; the reason is in the detail panel, the banner and Agents
+    if snap.reply_need(&issue.id).is_some() {
+        "needs reply".into()
     } else if snap
         .run_for(&issue.id)
         .is_some_and(|r| r.state == RunState::Blocked)
@@ -1271,13 +1272,14 @@ fn issue_line(
 ) -> Line<'static> {
     let mark = issue_mark(snap, i);
     let label = state_label(snap, i);
-    let label_style = if mark == Mark::Needs && matches!(label.as_str(), "asking" | "merge failed") {
-        theme.mark(Mark::Needs)
-    } else if i.status == Status::Done {
-        theme.dim()
-    } else {
-        Style::default()
-    };
+    let label_style =
+        if mark == Mark::Needs && matches!(label.as_str(), "asking" | "needs reply" | "merge failed") {
+            theme.mark(Mark::Needs)
+        } else if i.status == Status::Done {
+            theme.dim()
+        } else {
+            Style::default()
+        };
     let mut spans = vec![
         Span::raw(format!("   {} ", if selected { "▸" } else { " " })),
         Span::styled(mark.glyph(), theme.mark(mark)),
@@ -1364,6 +1366,10 @@ fn detail_lines(snap: &Snapshot, id: &IssueId, width: usize, theme: &Theme) -> V
             Span::styled(format!("{} ", mark.glyph()), theme.mark(mark)),
             Span::raw(format!("{} {state}", state_label(snap, i))),
         ]));
+        if let Some(n) = snap.reply_need(&i.id) {
+            let why = wrap_text(&n.text, width.saturating_sub(2));
+            out.extend(why.into_iter().map(|l| Line::from(format!("  {l}"))));
+        }
         out.push(Line::from(format!(
             "  {}",
             trunc(&facts, width.saturating_sub(2))
@@ -1536,6 +1542,13 @@ fn latest(snap: &Snapshot, issue: &Issue) -> Vec<(String, String)> {
         .events
         .iter()
         .filter(|e| e.issue_id.as_ref() == Some(&issue.id) && e.kind.starts_with("run."))
+        // bookkeeping would push the two lines that say something out of the panel
+        .filter(|e| {
+            !matches!(
+                e.kind.as_str(),
+                "run.owner_wait" | "run.answer_sent" | "run.answer_unsent" | "run.lost"
+            )
+        })
     {
         let text = match e.kind.as_str() {
             "run.created" => format!(
