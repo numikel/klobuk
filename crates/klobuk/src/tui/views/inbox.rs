@@ -179,6 +179,8 @@ pub fn info(snap: &Snapshot) -> Vec<&Comment> {
         .iter()
         .filter_map(|n| need_comment(snap, n))
         .map(|c| c.id)
+        // the other questions of an open dialog open with its row
+        .chain(snap.open_dialogs.values().flatten().copied())
         .collect();
     let mut out: Vec<&Comment> = snap.inbox.iter().filter(|c| !shown.contains(&c.id)).collect();
     out.sort_by(|a, b| (&b.created_at, b.id).cmp(&(&a.created_at, a.id)));
@@ -779,13 +781,27 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
     }
 }
 
+/// The row of an open dialog stands for every question it asks: they follow the first in one text.
+fn with_whole_dialog(snap: &Snapshot, need: &Need, mut first: Comment) -> Comment {
+    if need.source != NeedSource::BlockedRun {
+        return first;
+    }
+    for id in snap.open_dialogs.get(&need.issue).into_iter().flatten().skip(1) {
+        if let Some(c) = snap.questions.iter().chain(&snap.inbox).find(|c| c.id == *id) {
+            first.body.push_str("\n\n");
+            first.body.push_str(&c.body);
+        }
+    }
+    first
+}
+
 /// `Enter`: the full comment behind the row.
 fn open(snap: &Snapshot, row: &Row) -> Action {
     match row {
         Row::Comment(c) => Action::OpenComment(c.clone()),
         Row::Need(n) => need_comment(snap, n).cloned().map_or_else(
             || Action::Status(format!("{}: there is no comment to open for this item", n.issue)),
-            Action::OpenComment,
+            |c| Action::OpenComment(with_whole_dialog(snap, n, c)),
         ),
     }
 }

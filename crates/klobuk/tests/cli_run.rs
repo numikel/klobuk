@@ -2971,3 +2971,39 @@ fn a_start_that_was_refused_stays_blocked_on_the_next_watch() {
     let shown = f.repo.ok(&["issue", "show", &f.issue]);
     assert_eq!(shown["issue"]["status"], "in-progress", "{shown}");
 }
+
+#[test]
+fn a_run_waiting_for_the_gate_slot_is_no_session_to_read_limits_from() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let finishing = RunPatch {
+        state: Some(RunState::Finishing),
+        ..RunPatch::default()
+    };
+    store(&f).update_run(&active_run(&f).id, &finishing).unwrap();
+    // a reading six minutes old, older than `max_reading_age_minutes`
+    let private = f.repo.path().join("limits-home/private.toml");
+    std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let reading = serde_json::json!({
+        "five_hour": {
+            "used_percentage": 33.0, "resets_at": now + 3_600, "observed_at": now - 360, "source": "session"
+        },
+        "seven_day": null
+    });
+    std::fs::write(private.with_file_name("limits.json"), reading.to_string()).unwrap();
+    let out = f
+        .repo
+        .klobuk_private(&private)
+        .args(["tui", "--once", "--view", "board"])
+        .env("KLOBUK_USAGE_PROBE", "off")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("limits: not measured"), "{text}");
+    assert!(!text.contains("limits: unknown"), "{text}");
+}

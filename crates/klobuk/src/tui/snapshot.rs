@@ -1123,12 +1123,10 @@ pub fn load_snapshot(
         .filter(|r| is_marked_silent(&ctx.root, &r.issue_id))
         .map(|r| r.issue_id.clone())
         .collect();
-    let in_turn = runs.iter().any(|r| {
-        matches!(
-            r.state,
-            RunState::Starting | RunState::Working | RunState::Finishing
-        )
-    });
+    // a `finishing` worker has handed over its report and waits for the gate slot: it reports nothing
+    let in_turn = runs
+        .iter()
+        .any(|r| matches!(r.state, RunState::Starting | RunState::Working));
     let reading = limits_path().and_then(|p| read_limits(&p));
     let unix = time::OffsetDateTime::now_utc().unix_timestamp();
     let limits = limits_words(

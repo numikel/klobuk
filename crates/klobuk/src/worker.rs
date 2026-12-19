@@ -3505,14 +3505,22 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         let mut reason = klobuk_core::remind::first_line(&ask.body);
-        if dialog_ids(self.ctx, &run.issue_id)?.contains(&ask.id) {
+        // the turn has ended, so no dialog is open: every recorded question still open got no choice
+        let open = crate::tui::snapshot::unanswered_questions(&comments);
+        let left: Vec<i64> = dialog_ids(self.ctx, &run.issue_id)?
+            .into_iter()
+            .filter(|id| open.contains(id))
+            .collect();
+        if left.contains(&ask.id) {
             reason = format!("dialog closed without a choice: {reason}");
+        }
+        if !left.is_empty() {
             self.ctx.store.append_event(&NewEvent {
                 kind: DIALOG_CLOSED.into(),
                 issue_id: Some(run.issue_id.clone()),
                 run_id: Some(run.id.clone()),
                 actor: Some(LANE_ORCHESTRATOR.into()),
-                payload: json!({ "ids": [ask.id] }),
+                payload: json!({ "ids": left }),
             })?;
         }
         self.set_state(run, RunState::Blocked, Some(reason.clone()))?;
@@ -6638,6 +6646,42 @@ mod tests {
         let asked = blocker_by_worker(&fx);
         worker(&fx).keys(&fx.issue.id, &["enter".to_string()]).unwrap();
         assert_eq!(answers_to(&fx, asked.id), 0);
+    }
+    #[test]
+    fn a_dismissed_two_question_dialog_is_closed_for_both_questions() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let older = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+        let newer = say(&fx, "agent:asf-1", CommentType::Question, "Which size?");
+        let questions =
+            json!([{ "id": older.id, "text": "Which drink?" }, { "id": newer.id, "text": "Which size?" }]);
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: DIALOG_ASKED.into(),
+                issue_id: Some(fx.issue.id.clone()),
+                run_id: Some(fx.run.id.clone()),
+                actor: None,
+                payload: json!({ "tool_use_id": "t", "questions": questions }),
+            })
+            .unwrap();
+        let shown = || {
+            let none = Default::default();
+            crate::tui::snapshot::load_snapshot(&fx.ctx, None, &none, &Default::default()).unwrap()
+        };
+        tick_watch(&fx);
+        let closed: Vec<i64> = shown().closed_dialogs.into_iter().collect();
+        assert_eq!(closed, [older.id, newer.id]);
+        worker(&fx).reply(&fx.issue.id, "large").unwrap();
+        assert_eq!(answers_to(&fx, newer.id), 1);
+        let rows = shown().needs_you;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0]
+                .text
+                .starts_with("dialog closed without a choice: Which drink?"),
+            "{rows:?}"
+        );
     }
 }
 

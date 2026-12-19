@@ -1304,3 +1304,26 @@ fn a_question_of_a_closed_dialog_says_so_and_takes_a_typed_answer() {
     a.handle_key(key('a'));
     assert!(matches!(a.mode(), Mode::Input { .. }), "{:?}", a.mode());
 }
+
+#[test]
+fn enter_on_an_open_dialog_with_two_questions_shows_both() {
+    let mut s = desk(vec![issue("asf-7", "Pick a drink", Status::InProgress)]);
+    s.runs
+        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+    s.events
+        .push(state_event(1, "asf-7", "blocked", "2026-11-06T11:56:00Z"));
+    for (n, text) in [(4, "Which drink?\n- Tea"), (5, "Which size?\n- Large")] {
+        let asked = comment("asf-7", CommentType::Question, text);
+        s.questions.push(at(asked, n, "2026-11-06T11:55:00Z"));
+    }
+    s.open_dialogs.insert("asf-7".parse().unwrap(), vec![4, 5]);
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    let mut a = view_of(s);
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let Mode::Comment { comment, .. } = a.mode() else {
+        panic!("the comment window: {:?}", a.mode());
+    };
+    for part in ["Which drink?", "Tea", "Which size?", "Large"] {
+        assert!(comment.body.contains(part), "{part}: {}", comment.body);
+    }
+}
