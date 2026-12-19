@@ -51,7 +51,7 @@ timeout_s = 900
 [[gate]]
 name = "test"
 cmd = ["cargo", "test", "--workspace"]
-timeout_s = 2700
+timeout_s = 7200 # temporary 2026-12-13 (was 2700; 5400 cut a healthy merge gate under load on 2026-12-18): back to 2700 after asf-261 (nextest)
 # no early slow-test stop (slow_tests / slow_after_s): on 2026-11-14 it cut six healthy runs and no hung one; the timeout is the guard
 
 [merge]
@@ -68,6 +68,8 @@ max_rounds = 3
 runner = "claude"
 model = "opus"
 budget_usd = 5
+max_turns = 25 # the planning prompts read the repository first (2026-12-18)
 
 [limits]
-weekly_reserve_pct = 30
+weekly_reserve_pct = 20
+five_hour_reserve_pct = 10
