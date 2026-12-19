@@ -804,7 +804,7 @@ CI runs the same commands on Windows and Linux. New behaviour comes with a faili
 first; integration tests use a fake runtime and a fake GitHub so they run without Herdr or `gh`.
 
 The tests run with [cargo-nextest](https://nexte.st), which runs the tests of all binaries in one
-parallel pool; on Windows that is many times faster, because these tests start thousands of
+parallel pool; on Windows that is about twice as fast, because these tests start thousands of
 processes and `cargo test` runs one test binary after another. Install it once:
 
 ```bash

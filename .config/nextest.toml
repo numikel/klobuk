@@ -11,9 +11,9 @@ test-threads = "num-cpus"
 retries = 0
 # every failure of a run, not only the first
 fail-fast = false
-# `SLOW` after 2 minutes, killed and failed after 10: the longest test takes about a minute on the
-# slowest machine this runs on
-slow-timeout = { period = "120s", terminate-after = 5 }
+# `SLOW` after 2 minutes, killed and failed after 16: the longest test takes about a minute, and
+# several times that on a day when Windows is slow to start processes
+slow-timeout = { period = "120s", terminate-after = 8 }
 # the output of a failed test again at the end of the run, where the gate's tail keeps it
 failure-output = "immediate-final"
 
