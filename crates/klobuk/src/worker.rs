@@ -6099,6 +6099,24 @@ mod tests {
         tick_watch(&fx);
         assert_eq!(now_run(&fx).state, RunState::Working);
     }
+    #[test]
+    fn klobuk_leaves_the_answer_of_a_recorded_dialog_to_the_hook() {
+        let fx = fixture();
+        run_in(&fx, RunState::Blocked);
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "Pick one?");
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: DIALOG_ASKED.into(),
+                issue_id: Some(fx.issue.id.clone()),
+                run_id: Some(fx.run.id.clone()),
+                actor: None,
+                payload: json!({ "tool_use_id": "t", "questions": [{ "id": asked.id, "text": "Pick one?" }] }),
+            })
+            .unwrap();
+        worker(&fx).reply(&fx.issue.id, "the first").unwrap();
+        assert_eq!(answers_to(&fx, asked.id), 0, "the hook records it, exactly once");
+    }
 }
 
 #[cfg(test)]

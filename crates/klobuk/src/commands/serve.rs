@@ -163,6 +163,7 @@ pub struct OwnerWait {
     /// A few plain words on why (a question's text, a merge error); may be empty.
     pub reason: String,
     /// The worker ended its turn: a reply (`klobuk run reply`) is what it waits for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reply: bool,
 }
 
@@ -1678,5 +1679,19 @@ mod tests {
             );
             assert_eq!(merge_is_busy(*s), expect, "{s}");
         }
+    }
+
+    #[test]
+    fn a_stopped_worker_is_listed_with_the_way_to_reply() {
+        let w = OwnerWait {
+            issue: id(3),
+            kind: WaitKind::RunBlocked,
+            reason: "ffmpeg is missing".into(),
+            reply: true,
+        };
+        assert_eq!(
+            w.line(),
+            "asf-3: waits for your reply — ffmpeg is missing (`klobuk run reply asf-3 \"<text>\"`; the worker goes on after it)"
+        );
     }
 }

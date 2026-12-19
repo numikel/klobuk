@@ -2959,12 +2959,15 @@ fn a_sent_back_worker_with_an_open_question_is_not_finished_for_it() {
     ]);
     agent_reports(f, "idle");
     let res = f.repo.ok(&["run", "watch", "--once"]);
-    assert_eq!(res["transitions"].as_array().unwrap().len(), 0, "{res}");
+    assert_eq!(
+        res["transitions"][0]["to"], "blocked",
+        "it waits for the owner: {res}"
+    );
     assert_eq!(status_of(f, &f.issue), "in-progress");
-    assert_eq!(worker_run(f).state, RunState::Working);
+    assert_eq!(worker_run(f).state, RunState::Blocked);
     assert!(events_of(f, "run.auto_finished").is_empty());
 
-    // answered: the next tick finishes it
+    // answered: the next tick ends the wait, the one after it finishes the run
     f.repo.ok(&[
         "issue",
         "comment",
@@ -2979,6 +2982,8 @@ fn a_sent_back_worker_with_an_open_question_is_not_finished_for_it() {
         "yes",
     ]);
     agent_reports(f, "idle");
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "working", "{res}");
     let res = f.repo.ok(&["run", "watch", "--once"]);
     assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
 }
