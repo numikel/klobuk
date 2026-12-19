@@ -1,11 +1,15 @@
 //! `klobuk repo doctor` — environment and store health.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use klobuk_core::config::GateCfg;
 use klobuk_core::{IssueFilter, IssueStore};
 use klobuk_store::serve_pulse;
+use klobuk_vcs::gates::gate_program;
 use serde::Serialize;
 
 use super::repo::{uncommitted, Uncommitted, IGNORE_LINES};
@@ -291,6 +295,142 @@ fn loop_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// Whether `program` starts from `root` the way the gate runner starts it: a path is taken from the
+/// repository root, a bare name is looked up in `path`. Nothing is run. On Windows only `.exe` is
+/// implied, so a `.cmd` or `.bat` script is found under its full name only.
+fn program_exists(root: &Path, program: &str, path: &OsStr) -> bool {
+    let mut names = vec![program.to_string()];
+    if cfg!(windows) && Path::new(program).extension().is_none() {
+        names = vec![format!("{program}.exe")];
+    }
+    let dirs: Vec<PathBuf> = if program.contains(['/', '\\']) {
+        vec![root.to_path_buf()]
+    } else {
+        std::env::split_paths(path).collect()
+    };
+    dirs.iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .any(|file| is_executable(&file))
+}
+
+#[cfg(unix)]
+fn is_executable(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(file: &Path) -> bool {
+    file.is_file()
+}
+
+/// The subcommands `cargo` knows in `root`: built in, installed `cargo-<name>` programs and aliases.
+/// `None` when cargo cannot be asked.
+fn cargo_commands(root: &Path) -> Option<HashSet<String>> {
+    let out = Command::new("cargo")
+        .arg("--list")
+        .current_dir(root)
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.starts_with(' '))
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// The subcommand of a gate that starts `cargo` directly; `None` for another program, or when flags
+/// come before the subcommand.
+fn cargo_subcommand(gate: &GateCfg) -> Option<&str> {
+    let (program, args) = gate.cmd.split_first()?;
+    if gate.shell.is_some() || Path::new(program).file_stem()? != "cargo" {
+        return None;
+    }
+    let first = args.iter().find(|a| !a.starts_with('+'))?;
+    (!first.starts_with('-')).then_some(first.as_str())
+}
+
+fn cargo_install_hint(subcommand: &str) -> String {
+    match subcommand {
+        "clippy" => "run `rustup component add clippy`".into(),
+        "fmt" => "run `rustup component add rustfmt`".into(),
+        "nextest" => "run `cargo install cargo-nextest --locked`".into(),
+        other => format!("run `cargo install cargo-{other}`"),
+    }
+}
+
+/// How to get a missing program that is not a cargo subcommand. `script` is the full name of a
+/// Windows script of that name, which the runner does not start without it.
+fn program_install_hint(program: &str, script: Option<String>) -> String {
+    if let Some(script) = script {
+        return format!("`{script}` is there: name it so in `cmd`, or set `shell` for the gate");
+    }
+    if program == "cargo" {
+        return "install Rust from https://rustup.rs".into();
+    }
+    if program.contains(['/', '\\']) {
+        return "there is no such program file under the repository root".into();
+    }
+    "install it and put it on PATH".into()
+}
+
+/// Why `gate` cannot start, as `` `<program>` is not installed; <how to get it> ``.
+fn gate_problem(
+    root: &Path,
+    gate: &GateCfg,
+    path: &OsStr,
+    cargo: &mut Option<Option<HashSet<String>>>,
+) -> Option<String> {
+    let program = gate_program(&gate.cmd, gate.shell.as_deref())?;
+    if !program_exists(root, &program, path) {
+        let script = ["cmd", "bat"]
+            .iter()
+            .map(|ext| format!("{program}.{ext}"))
+            .find(|s| cfg!(windows) && program_exists(root, s, path));
+        let hint = program_install_hint(&program, script);
+        return Some(format!("`{program}` is not installed; {hint}"));
+    }
+    let subcommand = cargo_subcommand(gate)?;
+    let known = cargo.get_or_insert_with(|| cargo_commands(root)).as_ref()?;
+    (!known.contains(subcommand)).then(|| {
+        format!(
+            "`cargo-{subcommand}` is not installed; {}",
+            cargo_install_hint(subcommand)
+        )
+    })
+}
+
+/// Every gate's program must be installed: a missing one fails the gate after the work is done.
+/// Advisory (`required: false`): the gates may run on another machine than this shell.
+fn gates_check(ctx: &Ctx) -> Check {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut cargo = None;
+    let problems: Vec<String> = ctx
+        .config
+        .gates
+        .iter()
+        .filter_map(|g| {
+            let problem = gate_problem(&ctx.root, g, &path, &mut cargo)?;
+            Some(format!("gate `{}`: {problem}", g.name))
+        })
+        .collect();
+    let detail = match (problems.is_empty(), ctx.config.gates.len()) {
+        (true, 0) => "no gates configured".to_string(),
+        (true, n) => format!("the programs of {n} gate(s) are installed"),
+        // the continuation lines sit under the detail column
+        (false, _) => problems.join("\n                "),
+    };
+    Check {
+        name: "gates",
+        ok: problems.is_empty(),
+        required: false,
+        detail,
+    }
+}
+
 pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     let ctx = Ctx::load(cli)?;
     let mut checks = vec![tool("git", "git", &["--version"], true)];
@@ -329,6 +469,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(db);
     checks.push(tool("herdr", "herdr", &["--version"], false));
     checks.push(tool("claude", "claude", &["--version"], false));
+    checks.push(gates_check(&ctx));
     checks.push(github_check(&ctx));
     checks.push(gitignore_check(&ctx));
     checks.push(checkout_check(&ctx));
@@ -366,4 +507,91 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
         ));
     }
     Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cargo_install_hint, gate_problem, program_exists};
+    use klobuk_core::config::{GateCfg, GateWhen};
+    use std::path::Path;
+
+    /// An invented program `tool` under `dir`, runnable on this platform.
+    fn program(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    const TOOL: &str = if cfg!(windows) { "tool.exe" } else { "tool" };
+
+    fn gate(cmd: &[&str], shell: Option<&str>) -> GateCfg {
+        GateCfg {
+            name: "g".into(),
+            cmd: cmd.iter().map(|s| s.to_string()).collect(),
+            timeout_s: 30,
+            shell: shell.map(str::to_owned),
+            when: GateWhen::ALL.to_vec(),
+            slow_tests: None,
+            slow_after_s: None,
+        }
+    }
+
+    #[test]
+    fn a_name_is_looked_up_in_path_and_a_path_under_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        program(&bin, TOOL);
+        program(&dir.path().join("scripts"), TOOL);
+        let path = bin.clone().into_os_string();
+        let none = std::ffi::OsString::new();
+        assert!(program_exists(dir.path(), "tool", &path));
+        assert!(!program_exists(dir.path(), "tool", &none), "not on PATH");
+        assert!(program_exists(dir.path(), "scripts/tool", &none));
+        assert!(!program_exists(dir.path(), "scripts/other", &none));
+    }
+
+    #[test]
+    fn a_shell_gate_needs_its_shell_only() {
+        let dir = tempfile::tempdir().unwrap();
+        program(
+            &dir.path().join("bin"),
+            if cfg!(windows) { "sh.exe" } else { "sh" },
+        );
+        let path = dir.path().join("bin").into_os_string();
+        let check = |g: &GateCfg| gate_problem(dir.path(), g, &path, &mut None);
+        assert_eq!(check(&gate(&["no-such-tool && echo ok"], Some("bash"))), None);
+        let missing = check(&gate(&["Write-Output hi"], Some("pwsh"))).expect("no PowerShell here");
+        let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
+        assert!(
+            missing.starts_with(&format!("`{shell}` is not installed")),
+            "{missing}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_script_is_named_with_the_way_to_start_it() {
+        let dir = tempfile::tempdir().unwrap();
+        program(&dir.path().join("bin"), "tool.cmd");
+        let path = dir.path().join("bin").into_os_string();
+        let found = gate_problem(dir.path(), &gate(&["tool", "test"], None), &path, &mut None);
+        assert!(found.unwrap().contains("`tool.cmd` is there"));
+        let named = gate_problem(dir.path(), &gate(&["tool.cmd"], None), &path, &mut None);
+        assert_eq!(named, None);
+    }
+
+    #[test]
+    fn a_missing_cargo_subcommand_names_how_to_install_it() {
+        assert_eq!(
+            cargo_install_hint("nextest"),
+            "run `cargo install cargo-nextest --locked`"
+        );
+        assert_eq!(cargo_install_hint("clippy"), "run `rustup component add clippy`");
+        assert_eq!(cargo_install_hint("audit"), "run `cargo install cargo-audit`");
+    }
 }

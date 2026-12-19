@@ -104,6 +104,15 @@ fn build_for(spec: &GateSpec, windows: bool) -> Option<Command> {
     }
 }
 
+/// The program a gate with this `cmd` and `shell` starts: the shell, else the first word of `cmd`.
+/// `None` for a gate with nothing to start.
+pub fn gate_program(cmd: &[String], shell: Option<&str>) -> Option<String> {
+    shell
+        .and_then(|s| shell_program(s, cfg!(windows)))
+        .map(str::to_string)
+        .or_else(|| cmd.first().cloned())
+}
+
 fn build(spec: &GateSpec) -> Option<Command> {
     build_for(spec, cfg!(windows))
 }

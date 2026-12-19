@@ -74,7 +74,7 @@ Then, inside the repository you want to build (not this one):
 ```bash
 cd ~/code/my-project
 klobuk repo init --prefix mp      # creates .factory/config.toml and .factory/factory.db
-klobuk repo doctor                # git, config, database, herdr, claude, github
+klobuk repo doctor                # git, config, database, herdr, claude, gate programs, github
 ```
 
 `repo init` also appends the runtime paths (`.factory/factory.db*`, `.factory/runs/`,
@@ -725,7 +725,7 @@ reported and never fatal.
 | Command | Purpose |
 | --- | --- |
 | `klobuk repo init [--prefix p]` | Create `.factory/` (config + database); idempotent, adopts a committed config |
-| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, github, gitignore, private) |
+| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, private); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it |
 | `klobuk config show` / `klobuk config set <key> <value>` | Read and change the editable settings in `.factory/config.toml` (validated, comments kept) |
 | `klobuk issue list [--status s] [--type t] [--label l] [--ready]` | List issues |
 | `klobuk issue show <id> [--dossier]` | One issue with dependencies; `--dossier` adds comments and hand-offs |

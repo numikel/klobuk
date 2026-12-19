@@ -1008,3 +1008,57 @@ fn a_github_target_says_a_factory_file_stops_the_pull_not_the_merge() {
     let named = res["blocked_merges"][0]["message"].as_str().unwrap();
     assert!(named.contains("cannot pull its merged branch"), "{named}");
 }
+
+// ---- gate programs that are not installed (asf-261) -------------------------------------------------
+
+/// The `gates` check of `repo doctor` for a repository with `gates` appended to its config.
+fn doctor_gates(gates: &str) -> serde_json::Value {
+    let r = Repo::initialised();
+    let cfg = r.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{s}\n{gates}")).unwrap();
+    let report = r.ok(&["repo", "doctor"]);
+    let found = check(&report, "gates").clone();
+    assert_eq!(found["required"], false, "a warning, never a failure: {found}");
+    found
+}
+
+#[test]
+fn doctor_warns_about_a_gate_program_that_is_not_installed() {
+    let found = doctor_gates(
+        "[[gate]]\nname = \"lint\"\ncmd = [\"klobuk-no-such-program\", \"check\"]\n\
+         [[gate]]\nname = \"head\"\ncmd = [\"git\", \"--version\"]\n",
+    );
+    assert_eq!(found["ok"], false, "{found}");
+    let detail = found["detail"].as_str().unwrap();
+    for part in ["gate `lint`", "`klobuk-no-such-program` is not installed", "PATH"] {
+        assert!(detail.contains(part), "missing {part}: {detail}");
+    }
+    assert!(!detail.contains("gate `head`"), "{detail}");
+}
+
+/// `cargo` is there, the subcommand is not: the program that is missing is `cargo-<name>`.
+#[test]
+fn doctor_names_the_install_command_of_a_missing_cargo_subcommand() {
+    let found = doctor_gates(
+        "[[gate]]\nname = \"test\"\ncmd = [\"cargo\", \"klobuk-no-such-subcommand\", \"run\"]\n",
+    );
+    assert_eq!(found["ok"], false, "{found}");
+    let detail = found["detail"].as_str().unwrap();
+    for part in [
+        "gate `test`",
+        "`cargo-klobuk-no-such-subcommand` is not installed",
+        "cargo install cargo-klobuk-no-such-subcommand",
+    ] {
+        assert!(detail.contains(part), "missing {part}: {detail}");
+    }
+}
+
+#[test]
+fn doctor_accepts_installed_gate_programs_and_built_in_cargo_commands() {
+    let found = doctor_gates(
+        "[[gate]]\nname = \"head\"\ncmd = [\"git\", \"--version\"]\n\
+         [[gate]]\nname = \"test\"\ncmd = [\"cargo\", \"test\", \"--workspace\"]\n",
+    );
+    assert_eq!(found["ok"], true, "{found}");
+}
