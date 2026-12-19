@@ -1214,8 +1214,10 @@ fn a_on_a_question_opens_the_dialog_window_only_while_the_worker_shows_one() {
         panic!("no dialog: a typed answer");
     };
     assert!(prompt.contains("does not change the scope"), "{prompt}");
+    // the dialog is recorded; no tick has marked the run `blocked` yet
     s.runs
-        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+        .push(run_at("asf-7", RunState::Working, "2026-11-06T11:30:00Z"));
+    s.open_dialogs.insert(id.clone(), vec![4]);
     assert_eq!(answer_question(&s, id.clone(), 4), Action::OpenAnswer(id));
 }
 
@@ -1251,11 +1253,28 @@ fn enter_on_the_row_of_an_open_dialog_shows_the_recorded_question_and_its_option
         4,
         "2026-11-06T11:55:00Z",
     ));
-    s.open_dialogs.insert("asf-7".parse().unwrap(), 4);
+    s.open_dialogs.insert("asf-7".parse().unwrap(), vec![4]);
     s.needs_you = crate::tui::snapshot::compute_needs(&s);
     let mut a = view_of(s);
     let shown = render_to_text(&a, 120, 30);
     assert!(shown.contains("full question"), "{shown}");
     a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(opened_comment_id(&a), 4);
+}
+
+#[test]
+fn a_in_the_inbox_opens_the_dialog_window_while_the_run_is_still_working() {
+    let mut s = desk(vec![issue("asf-7", "Needs a path", Status::InProgress)]);
+    s.runs
+        .push(run_at("asf-7", RunState::Working, "2026-11-06T11:30:00Z"));
+    s.questions.push(at(
+        comment("asf-7", CommentType::Question, "SCOPE: a.rs because x"),
+        4,
+        "2026-11-06T11:50:00Z",
+    ));
+    s.open_dialogs.insert("asf-7".parse().unwrap(), vec![4]);
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    let mut a = view_of(s);
+    a.handle_key(key('a'));
+    assert!(matches!(a.mode(), Mode::Answer { .. }), "{:?}", a.mode());
 }

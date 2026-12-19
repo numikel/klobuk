@@ -3573,3 +3573,26 @@ fn a_review_and_its_send_back_name_the_full_path_when_the_binary_is_not_on_path(
         "the send-back file names another program than the review brief"
     );
 }
+
+#[test]
+fn a_reviewer_whose_pane_is_gone_is_replaced_by_a_fresh_one() {
+    let f = reviewing();
+    let s = store(&f);
+    let reviews = |s: &SqliteStore| {
+        let mut runs = s.runs(None, true).unwrap();
+        runs.retain(|r| r.issue_id.to_string() != f.issue);
+        runs
+    };
+    let lost = reviews(&s).pop().expect("a reviewer runs");
+    let gone = RunPatch {
+        agent_name: Some("gone".into()),
+        ..RunPatch::default()
+    };
+    s.update_run(&lost.id, &gone).unwrap();
+    f.repo.ok(&["run", "watch", "--once"]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    let fresh = reviews(&s);
+    assert_eq!(fresh.len(), 1, "{res}");
+    assert_ne!(fresh[0].id, lost.id);
+    assert_eq!(item_state(&f), MergeState::Reviewing);
+}

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use klobuk_core::config::{GateWhen, SelfTest};
 use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
-use klobuk_core::run::{owner_ask, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT};
+use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT};
 use klobuk_core::*;
 use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
 use klobuk_vcs::{run_gates, GitCli};
@@ -244,24 +244,25 @@ pub(crate) fn owner_wait_of(store: &impl IssueStore, run: &Run) -> Result<Option
     Ok(waits.payload["comment_id"].as_i64())
 }
 
-/// The recorded question of the dialog `run` shows now.
-pub(crate) fn open_dialog_question(store: &impl IssueStore, run: &Run) -> Result<Option<i64>, AppError> {
-    if run.state != RunState::Blocked {
-        return Ok(None);
-    }
+/// The recorded questions of the dialog `run` shows: asked, not closed, not answered. The hook records
+/// them before the next tick marks the run `blocked`, so the run state is not asked.
+pub(crate) fn open_dialog_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<i64>, AppError> {
     let Some(asked) = store.last_run_event(&run.id, DIALOG_ASKED)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if store
         .last_run_event(&run.id, DIALOG_CLOSED)?
         .is_some_and(|closed| closed.seq > asked.seq)
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let comments = store.comments(&run.issue_id)?;
     let open = crate::tui::snapshot::unanswered_questions(&comments);
     let ids = asked.payload["questions"].as_array().into_iter().flatten();
-    Ok(ids.filter_map(|q| q["id"].as_i64()).find(|id| open.contains(id)))
+    Ok(ids
+        .filter_map(|q| q["id"].as_i64())
+        .filter(|id| open.contains(id))
+        .collect())
 }
 
 /// The QUESTION comments the hook recorded from AskUserQuestion dialogs of `id`: the hook answers them.
@@ -272,6 +273,9 @@ pub(crate) fn dialog_ids(ctx: &Ctx, id: &IssueId) -> Result<BTreeSet<i64>, AppEr
         .filter_map(|q| q["id"].as_i64())
         .collect())
 }
+
+/// The merge queue's event for a round whose reviewer is still to be started (`commands/merge.rs`).
+const REVIEW_OWED: &str = "merge.review_held";
 
 /// Event: an answer posted as a comment could not be typed into the pane; payload `{comment_id}`.
 const ANSWER_UNSENT: &str = "run.answer_unsent";
@@ -2537,7 +2541,7 @@ impl<'a> Worker<'a> {
 
     fn unblock(&self, run: &Run) -> Result<Run, AppError> {
         if matches!(run.state, RunState::Blocked | RunState::Stalled) {
-            return self.set_state(run, RunState::Working, None);
+            return self.set_state(run, RunState::Working, Some("resumed by a reply".into()));
         }
         Ok(run.clone())
     }
@@ -2603,17 +2607,21 @@ impl<'a> Worker<'a> {
             Some(_) => BTreeSet::new(),
             None => dialog_ids(self.ctx, &run.issue_id)?,
         };
-        if let Some(q) = asked.filter(|q| !scope(q) && !hooked.contains(&q.id)) {
-            self.answer_comment(run, q.id, answer)?;
-        }
-        // the BLOCKER (or older QUESTION) the run waited with is answered by this reply too
-        if let Some(id) = waiting {
-            let comments = self.ctx.store.comments(&run.issue_id)?;
-            if !comments
-                .iter()
-                .any(|c| c.kind == CommentType::Answer && c.reply_to == Some(id))
-            {
-                self.answer_comment(run, id, answer)?;
+        match waiting {
+            // a stopped worker waits with one comment: the reply answers that one and no other
+            Some(id) => {
+                let comments = self.ctx.store.comments(&run.issue_id)?;
+                if !comments
+                    .iter()
+                    .any(|c| c.kind == CommentType::Answer && c.reply_to == Some(id))
+                {
+                    self.answer_comment(run, id, answer)?;
+                }
+            }
+            None => {
+                if let Some(q) = asked.filter(|q| !scope(q) && !hooked.contains(&q.id)) {
+                    self.answer_comment(run, q.id, answer)?;
+                }
             }
         }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
@@ -3346,6 +3354,16 @@ impl<'a> Worker<'a> {
             self.ctx
                 .store
                 .set_status(&run.issue_id, Status::Cancelled, LANE_ORCHESTRATOR)?;
+            // the merge item still waits for a verdict: say that a reviewer is owed again
+            if let Some(reviewed) = &issue.parent_id {
+                self.ctx.store.append_event(&NewEvent {
+                    kind: REVIEW_OWED.into(),
+                    issue_id: Some(reviewed.clone()),
+                    run_id: None,
+                    actor: Some(LANE_ORCHESTRATOR.into()),
+                    payload: json!({ "lost_reviewer": run.issue_id }),
+                })?;
+            }
         }
         Ok(Transition {
             run_id: run.id.clone(),
@@ -3402,6 +3420,14 @@ impl<'a> Worker<'a> {
             return Ok(Some(self.send_answer(run, reply)?.then(|| {
                 transition(RunState::Working, "the answer was sent to the worker".into())
             })));
+        }
+        // an answer given between the end of the turn and this look; a send that is held or failed
+        // leaves the run to the rest of the pass
+        if let Some(reply) = self.undelivered_answer(run, &comments)? {
+            if self.send_answer(run, reply)? {
+                let detail = "the answer was sent to the worker".to_string();
+                return Ok(Some(Some(transition(RunState::Working, detail))));
+            }
         }
         let Some(ask) = ask else {
             return Ok(None);
@@ -3471,6 +3497,7 @@ impl<'a> Worker<'a> {
             )?;
             return Ok(false);
         }
+        self.note_sent(run, reply.id)?;
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
         self.set_state(
             run,
@@ -3480,8 +3507,56 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
+    /// The newest answer to a BLOCKER or QUESTION of this run that its session has not got: not sent by
+    /// a reply, a dialog or an earlier pass, and not read by the worker in its inbox.
+    fn undelivered_answer<'c>(
+        &self,
+        run: &Run,
+        comments: &'c [Comment],
+    ) -> Result<Option<&'c Comment>, AppError> {
+        let author = format!("agent:{}", run.issue_id);
+        let at = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
+        let started = at(&run.started_at);
+        let answers: Vec<&Comment> = comments
+            .iter()
+            .filter(|c| matches!(c.kind, CommentType::Blocker | CommentType::Question))
+            .filter(|c| c.author == author && c.to_lane == LANE_HUMAN && at(&c.created_at) >= started)
+            .filter_map(|ask| reply_to_ask(comments, ask.id))
+            .collect();
+        if answers.is_empty() {
+            return Ok(None);
+        }
+        let unread: BTreeSet<i64> = self
+            .ctx
+            .store
+            .inbox(run.issue_id.as_str(), true, false)?
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        let sent: BTreeSet<i64> = events_of(self.ctx, &run.issue_id, &[ANSWER_SENT])?
+            .iter()
+            .filter_map(|e| e.payload["comment_id"].as_i64())
+            .collect();
+        Ok(answers
+            .into_iter()
+            .filter(|c| unread.contains(&c.id) && !sent.contains(&c.id))
+            .max_by_key(|c| c.id))
+    }
+
+    fn note_sent(&self, run: &Run, comment: i64) -> Result<(), AppError> {
+        self.ctx.store.append_event(&NewEvent {
+            kind: ANSWER_SENT.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({ "comment_id": comment }),
+        })?;
+        Ok(())
+    }
+
+    /// Records the ANSWER of a reply that has gone to the session.
     fn answer_comment(&self, run: &Run, id: i64, body: &str) -> Result<(), AppError> {
-        self.ctx.store.add_comment(&NewComment {
+        let answer = self.ctx.store.add_comment(&NewComment {
             issue_id: run.issue_id.clone(),
             author: LANE_HUMAN.to_string(),
             kind: CommentType::Answer,
@@ -3489,7 +3564,7 @@ impl<'a> Worker<'a> {
             body: body.to_string(),
             reply_to: Some(id),
         })?;
-        Ok(())
+        self.note_sent(run, answer.id)
     }
 
     /// An agent that is idle although its run is `working`: when its last turn ended on a transient
@@ -6086,6 +6161,7 @@ mod tests {
         tick_watch(&fx);
         let run = worker(&fx).reply(&fx.issue.id, "installed it").unwrap();
         assert_eq!(run.state, RunState::Working);
+        assert_eq!(run.exit_reason.as_deref(), Some("resumed by a reply"));
         assert_eq!(answers_to(&fx, asked.id), 1);
         assert_eq!(owner_wait_of(&fx.ctx.store, &run).unwrap(), None);
     }
@@ -6291,9 +6367,12 @@ mod tests {
     #[test]
     fn the_question_of_an_open_dialog_is_known_until_it_is_answered() {
         let fx = fixture();
-        let run = run_in(&fx, RunState::Blocked);
+        let run = run_in(&fx, RunState::Working);
         let asked = say(&fx, "agent:asf-1", CommentType::Question, "Pick one?");
-        assert_eq!(open_dialog_question(&fx.ctx.store, &run).unwrap(), None);
+        assert_eq!(
+            open_dialog_questions(&fx.ctx.store, &run).unwrap(),
+            Vec::<i64>::new()
+        );
         fx.ctx
             .store
             .append_event(&NewEvent {
@@ -6304,9 +6383,51 @@ mod tests {
                 payload: json!({ "tool_use_id": "t", "questions": [{ "id": asked.id, "text": "Pick one?" }] }),
             })
             .unwrap();
-        assert_eq!(open_dialog_question(&fx.ctx.store, &run).unwrap(), Some(asked.id));
+        assert_eq!(open_dialog_questions(&fx.ctx.store, &run).unwrap(), [asked.id]);
         human_says(&fx, CommentType::Answer, "the first", Some(asked.id));
-        assert_eq!(open_dialog_question(&fx.ctx.store, &run).unwrap(), None);
+        assert_eq!(
+            open_dialog_questions(&fx.ctx.store, &run).unwrap(),
+            Vec::<i64>::new()
+        );
+    }
+    #[test]
+    fn a_reply_to_a_waiting_worker_answers_only_what_it_waits_with() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let older = say(&fx, "agent:asf-1", CommentType::Question, "keep the old name?");
+        let blocker = blocker_by_worker(&fx);
+        tick_watch(&fx);
+        worker(&fx).reply(&fx.issue.id, "installed it").unwrap();
+        assert_eq!(answers_to(&fx, blocker.id), 1);
+        assert_eq!(answers_to(&fx, older.id), 0, "nobody answered it");
+    }
+
+    #[test]
+    fn an_answer_given_before_the_first_look_is_typed_into_the_pane_once() {
+        for asked_as in [CommentType::Question, CommentType::Blocker] {
+            let fx = fixture();
+            parked(&fx, "idle");
+            let asked = say(&fx, "agent:asf-1", asked_as, "install ffmpeg?");
+            human_says(&fx, CommentType::Answer, "installed it", Some(asked.id));
+            tick_watch(&fx);
+            agent(&fx, "idle");
+            tick_watch(&fx);
+            let sent = prompts(&fx);
+            let n = sent.iter().filter(|p| p.contains("installed it")).count();
+            assert_eq!(n, 1, "{asked_as:?}: {sent:?}");
+            assert_eq!(now_run(&fx).state, RunState::Working);
+        }
+    }
+
+    #[test]
+    fn an_answer_the_worker_has_read_is_not_typed_again() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "install ffmpeg?");
+        human_says(&fx, CommentType::Answer, "installed it", Some(asked.id));
+        fx.ctx.store.mark_read("asf-1", &fx.issue.id).unwrap();
+        tick_watch(&fx);
+        assert!(prompts(&fx).is_empty(), "{:?}", prompts(&fx));
     }
 }
 

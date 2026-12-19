@@ -878,3 +878,37 @@ fn a_refusal_next_to_a_grant_is_recorded_as_a_refusal() {
     assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
     assert_eq!(answer_bodies(&f), ["scope extended: docs/a.md", "Refuse"]);
 }
+
+#[test]
+fn a_grant_in_the_dialog_extends_the_scope_even_after_a_typed_answer_to_the_record() {
+    let f = fixture(None);
+    run_dialog(&f, &[scope_question()], None);
+    let asked = of_kind(&f, CommentType::Question)[0].id.to_string();
+    f.repo.ok(&[
+        "issue",
+        "comment",
+        f.issue.as_str(),
+        "--type",
+        "ANSWER",
+        "--to",
+        f.issue.as_str(),
+        "--reply-to",
+        &asked,
+        "--body",
+        "see the dialog",
+    ]);
+    let q = "SCOPE: docs/a.md because the page is there";
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        ("KLOBUK_ISSUE", f.issue.as_str()),
+    ];
+    let answers = serde_json::json!({ "answers": { q: "Grant docs/a.md" } });
+    hook(
+        &f.wt,
+        "post-tool",
+        &env,
+        &dialog(&[scope_question()], Some(answers)),
+    );
+    assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
+    assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
+}

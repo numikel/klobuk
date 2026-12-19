@@ -201,6 +201,8 @@ mod tests {
 pub const OWNER_WAIT: &str = "run.owner_wait";
 /// Event: the hook recorded an AskUserQuestion dialog; payload `{tool_use_id, questions:[{id,text}]}`.
 pub const DIALOG_ASKED: &str = "dialog.asked";
+/// Event: the answer `comment_id` reached the worker's session (a reply, a dialog, typed into the pane).
+pub const ANSWER_SENT: &str = "run.answer_sent";
 /// Event: a recorded dialog closed without a choice; payload `{ids}`.
 pub const DIALOG_CLOSED: &str = "dialog.closed";
 

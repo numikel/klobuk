@@ -26,7 +26,7 @@ use crate::commands::repo::{uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{is_marked_silent, open_dialog_question, read_gate_live, GateLive, FIX_SENT_BACK};
+use crate::worker::{is_marked_silent, open_dialog_questions, read_gate_live, GateLive, FIX_SENT_BACK};
 
 /// The event the merge queue appends when a review round starts (`commands/merge.rs`); its payload
 /// carries the `round` number.
@@ -95,7 +95,7 @@ impl RuntimeState {
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     /// The recorded question of each dialog a blocked worker shows now.
-    pub open_dialogs: BTreeMap<IssueId, i64>,
+    pub open_dialogs: BTreeMap<IssueId, Vec<i64>>,
     /// The runs that wait for a reply because their worker stopped, by issue.
     pub owner_asks: BTreeMap<IssueId, Ask>,
     pub repo_name: String,
@@ -828,7 +828,8 @@ pub fn answer_question(snap: &Snapshot, id: IssueId, question: i64) -> Action {
     if snap.reply_need(&id).is_some() {
         return stopped_reply_input(snap, id);
     }
-    if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
+    // the recorded dialog says it, not the run state, which lags a tick behind
+    if snap.open_dialogs.get(&id).is_some_and(|q| q.contains(&question)) {
         return Action::OpenAnswer(id);
     }
     let note = if snap.is_scope_request(question) {
@@ -1080,8 +1081,9 @@ pub fn load_snapshot(
     let owner_asks = owner_asks(store, &runs)?;
     let mut open_dialogs = BTreeMap::new();
     for run in &runs {
-        if let Some(id) = open_dialog_question(store, run)? {
-            open_dialogs.insert(run.issue_id.clone(), id);
+        let ids = open_dialog_questions(store, run)?;
+        if !ids.is_empty() {
+            open_dialogs.insert(run.issue_id.clone(), ids);
         }
     }
     // the comment a stopped worker waits on may be older than the issue's newest BLOCKER

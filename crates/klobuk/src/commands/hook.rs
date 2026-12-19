@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
-use klobuk_core::run::{owner_ask, DIALOG_ASKED};
+use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED};
 use klobuk_core::*;
 use serde_json::{json, Value};
 
@@ -271,7 +271,7 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
                 && c.resolved_at.is_none()
                 && c.body.trim() == text.trim()
         }) {
-            ctx.store.add_comment(&NewComment {
+            let closed = ctx.store.add_comment(&NewComment {
                 issue_id: run.issue_id.clone(),
                 author: LANE_ORCHESTRATOR.to_string(),
                 kind: CommentType::Answer,
@@ -282,6 +282,8 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
                 ),
                 reply_to: Some(by_hand.id),
             })?;
+            // bookkeeping, nothing to type into the pane
+            note_sent(ctx, run, closed.id)?;
         }
         recorded.push(json!({ "id": asked.id, "text": text }));
     }
@@ -321,6 +323,11 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
         let Some(chosen) = chosen else {
             continue;
         };
+        // the grant first: a record answered elsewhere meanwhile does not take it back
+        let grant = dialog_grant(text, &chosen);
+        if let Some(globs) = &grant {
+            extend_scope(ctx, &run.issue_id, globs)?;
+        }
         let comments = ctx.store.comments(&run.issue_id)?;
         if comments
             .iter()
@@ -329,14 +336,11 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             continue;
         }
         // one ANSWER per question: `klobuk issue scope add` would answer every open request at once
-        let body = match dialog_grant(text, &chosen) {
-            Some(globs) => {
-                extend_scope(ctx, &run.issue_id, &globs)?;
-                format!("scope extended: {}", globs.join(", "))
-            }
+        let body = match grant {
+            Some(globs) => format!("scope extended: {}", globs.join(", ")),
             None => chosen,
         };
-        ctx.store.add_comment(&NewComment {
+        let answer = ctx.store.add_comment(&NewComment {
             issue_id: run.issue_id.clone(),
             author: LANE_HUMAN.to_string(),
             kind: CommentType::Answer,
@@ -344,8 +348,21 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             body,
             reply_to: Some(id),
         })?;
+        // the dialog has returned it to the session
+        note_sent(ctx, run, answer.id)?;
     }
     ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+    Ok(())
+}
+
+fn note_sent(ctx: &Ctx, run: &Run, comment: i64) -> Result<(), AppError> {
+    ctx.store.append_event(&NewEvent {
+        kind: ANSWER_SENT.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some("hook".into()),
+        payload: json!({ "comment_id": comment }),
+    })?;
     Ok(())
 }
 

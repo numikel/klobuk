@@ -152,7 +152,7 @@ fn need_comment<'a>(snap: &'a Snapshot, need: &Need) -> Option<&'a Comment> {
         NeedSource::Question(id) => snap.questions.iter().chain(&snap.inbox).find(|c| c.id == id),
         // the record of the open dialog has every option; the BLOCKER has the last screen lines
         NeedSource::BlockedRun if snap.open_dialogs.contains_key(&need.issue) => {
-            let id = snap.open_dialogs[&need.issue];
+            let id = snap.open_dialogs[&need.issue][0];
             snap.questions.iter().chain(&snap.inbox).find(|c| c.id == id)
         }
         NeedSource::Reply(id) => snap
