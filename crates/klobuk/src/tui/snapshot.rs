@@ -26,7 +26,7 @@ use crate::commands::repo::{uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{is_marked_silent, read_gate_live, GateLive, FIX_SENT_BACK};
+use crate::worker::{is_marked_silent, open_dialog_question, read_gate_live, GateLive, FIX_SENT_BACK};
 
 /// The event the merge queue appends when a review round starts (`commands/merge.rs`); its payload
 /// carries the `round` number.
@@ -94,6 +94,8 @@ impl RuntimeState {
 /// Everything the TUI shows, loaded in one pass ([`load_snapshot`]).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
+    /// The recorded question of each dialog a blocked worker shows now.
+    pub open_dialogs: BTreeMap<IssueId, i64>,
     /// The runs that wait for a reply because their worker stopped, by issue.
     pub owner_asks: BTreeMap<IssueId, Ask>,
     pub repo_name: String,
@@ -208,6 +210,14 @@ impl LoopInfo {
 }
 
 impl Snapshot {
+    /// Whether the QUESTION `comment` asks for a wider file scope.
+    fn is_scope_request(&self, comment: i64) -> bool {
+        self.questions
+            .iter()
+            .chain(&self.inbox)
+            .any(|c| c.id == comment && c.body.trim_start().starts_with("SCOPE:"))
+    }
+
     /// The row of a stopped worker of `id` that waits for a reply.
     pub fn reply_need(&self, id: &IssueId) -> Option<&Need> {
         self.needs_you
@@ -787,7 +797,7 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 /// `a` on a row of an issue: the answer overlay for a blocked run; anything else says why not.
 pub fn answer_blocked(snap: &Snapshot, id: IssueId) -> Action {
     if snap.reply_need(&id).is_some() {
-        stopped_reply_input(id)
+        stopped_reply_input(snap, id)
     } else if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
         Action::OpenAnswer(id)
     } else {
@@ -795,10 +805,18 @@ pub fn answer_blocked(snap: &Snapshot, id: IssueId) -> Action {
     }
 }
 
+/// What a typed line says about the scope when it answers a `SCOPE:` request.
+const SCOPE_NOTE: &str = "; typed text does not change the scope";
+
 /// `a` on a stopped worker: the reply that makes it go on.
-pub fn stopped_reply_input(id: IssueId) -> Action {
+pub fn stopped_reply_input(snap: &Snapshot, id: IssueId) -> Action {
+    let scope = matches!(
+        snap.reply_need(&id).map(|n| &n.source),
+        Some(NeedSource::Reply(c)) if snap.is_scope_request(*c)
+    );
+    let note = if scope { SCOPE_NOTE } else { "" };
     Action::OpenInput {
-        prompt: format!("reply to {id} (the worker goes on after it)"),
+        prompt: format!("reply to {id} (the worker goes on after it{note})"),
         buf: String::new(),
         target: InputTarget::Reply(id),
     }
@@ -808,18 +826,13 @@ pub fn stopped_reply_input(id: IssueId) -> Action {
 /// stopped, else a typed answer. Typed text never changes the scope of a `SCOPE:` request.
 pub fn answer_question(snap: &Snapshot, id: IssueId, question: i64) -> Action {
     if snap.reply_need(&id).is_some() {
-        return stopped_reply_input(id);
+        return stopped_reply_input(snap, id);
     }
     if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
         return Action::OpenAnswer(id);
     }
-    let scope = snap
-        .questions
-        .iter()
-        .chain(&snap.inbox)
-        .any(|c| c.id == question && c.body.trim_start().starts_with("SCOPE:"));
-    let note = if scope {
-        "; typed text does not change the scope"
+    let note = if snap.is_scope_request(question) {
+        SCOPE_NOTE
     } else {
         ""
     };
@@ -1065,6 +1078,12 @@ pub fn load_snapshot(
     // A failed check shows no warning: `klobuk repo doctor` says why.
     let uncommitted = uncommitted(&ctx.root, cfg, &issues).ok().flatten();
     let owner_asks = owner_asks(store, &runs)?;
+    let mut open_dialogs = BTreeMap::new();
+    for run in &runs {
+        if let Some(id) = open_dialog_question(store, run)? {
+            open_dialogs.insert(run.issue_id.clone(), id);
+        }
+    }
     // the comment a stopped worker waits on may be older than the issue's newest BLOCKER
     for (issue, ask) in &owner_asks {
         if !ask.question && !blockers.iter().any(|c| c.id == ask.comment) {
@@ -1097,6 +1116,7 @@ pub fn load_snapshot(
         unix,
     );
     let mut snap = Snapshot {
+        open_dialogs,
         owner_asks,
         repo_name: ctx
             .root

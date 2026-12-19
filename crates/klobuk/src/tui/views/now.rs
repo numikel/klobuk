@@ -829,7 +829,7 @@ fn answer(snap: &Snapshot, row: Option<NowRow>) -> Action {
         Some(NowRow::Need(n)) => match n.source {
             NeedSource::BlockedRun | NeedSource::Run(RunState::Stalled) => Action::OpenAnswer(n.issue),
             NeedSource::Question(question) => answer_question(snap, n.issue, question),
-            NeedSource::Reply(_) => stopped_reply_input(n.issue),
+            NeedSource::Reply(_) => stopped_reply_input(snap, n.issue),
             _ => Action::Status(format!(
                 "{}: a answers a question; this row takes {}",
                 n.issue,

@@ -150,6 +150,11 @@ fn posted_for(c: &Comment, since: &str) -> bool {
 fn need_comment<'a>(snap: &'a Snapshot, need: &Need) -> Option<&'a Comment> {
     match need.source {
         NeedSource::Question(id) => snap.questions.iter().chain(&snap.inbox).find(|c| c.id == id),
+        // the record of the open dialog has every option; the BLOCKER has the last screen lines
+        NeedSource::BlockedRun if snap.open_dialogs.contains_key(&need.issue) => {
+            let id = snap.open_dialogs[&need.issue];
+            snap.questions.iter().chain(&snap.inbox).find(|c| c.id == id)
+        }
         NeedSource::Reply(id) => snap
             .questions
             .iter()
@@ -382,6 +387,7 @@ fn hint_parts(snap: &Snapshot, need: &Need) -> Vec<Part> {
     let enter = |label| need_comment(snap, need).map(|_| Part::Key("Enter", label));
     let parts: Vec<Option<Part>> = match need.source {
         NeedSource::BlockedRun => vec![
+            enter("full question").filter(|_| snap.open_dialogs.contains_key(&need.issue)),
             Some(Part::Text("asked in the worker pane")),
             Some(Part::Key("a", "answer")),
         ],
@@ -793,7 +799,7 @@ fn answer(snap: &Snapshot, row: &Row) -> Action {
                 Action::OpenAnswer(n.issue.clone())
             }
             NeedSource::Question(question) => answer_question(snap, n.issue.clone(), question),
-            NeedSource::Reply(_) => stopped_reply_input(n.issue.clone()),
+            NeedSource::Reply(_) => stopped_reply_input(snap, n.issue.clone()),
             _ => Action::Status(format!(
                 "{}: a answers a question; this row takes {}",
                 n.issue,

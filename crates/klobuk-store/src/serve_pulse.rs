@@ -65,12 +65,18 @@ impl ServeMode {
     }
 }
 
+/// How much of a reason the header quotes, so the segments after it stay on the line.
+const HEADER_REASON_CHARS: usize = 48;
+
 /// One thing the loop waits for the owner on: the issue and a few plain words (`question`,
 /// `worker waits for input`). Written only while `klobuk serve --until-done` is idle on the owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PulseWait {
     pub issue: String,
     pub what: String,
+    /// The first line of the comment a stopped worker waits with; empty for every other wait.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,8 +282,16 @@ impl LoopState {
                     0 => String::new(),
                     n => format!(" (+{n})"),
                 };
+                let why = match waiting[0].reason.as_str() {
+                    "" => String::new(),
+                    r if r.chars().count() <= HEADER_REASON_CHARS => format!(" — {r}"),
+                    r => format!(
+                        " — {}…",
+                        r.chars().take(HEADER_REASON_CHARS - 1).collect::<String>()
+                    ),
+                };
                 format!(
-                    "loop waiting for you: {} {}{more}",
+                    "loop waiting for you: {} {}{why}{more}",
                     waiting[0].issue, waiting[0].what
                 )
             }
@@ -772,6 +786,7 @@ mod tests {
         PulseWait {
             issue: issue.into(),
             what: what.into(),
+            reason: String::new(),
         }
     }
 

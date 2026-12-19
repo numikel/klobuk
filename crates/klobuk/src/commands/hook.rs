@@ -12,7 +12,7 @@ use klobuk_core::run::{owner_ask, DIALOG_ASKED};
 use klobuk_core::*;
 use serde_json::{json, Value};
 
-use crate::cli::{Cli, HookCmd, ScopeCmd};
+use crate::cli::{Cli, HookCmd};
 use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
 use crate::worker::{dialog_grant, note_alive};
@@ -85,7 +85,7 @@ fn inner(cli: &Cli, cmd: &HookCmd) -> Result<String, AppError> {
         HookCmd::PreTool => pre_tool(&ctx, &run, &input),
         HookCmd::PostTool => {
             if dialog {
-                record_answers(cli, &ctx, &run, &input)?;
+                record_answers(&ctx, &run, &input)?;
             }
             post_tool(&ctx, &run, &input)
         }
@@ -214,11 +214,10 @@ fn pre_tool(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
     if set.is_match(&rel) {
         return Ok(String::new());
     }
-    let klobuk = crate::ctx::klobuk_bin();
     let reason = format!(
         "klobuk: `{rel}` is outside the file scope of {id} ({scope}). Edit only files matching the scope; if the scope is \
-         too narrow, ask for it with `{klobuk} issue comment {id} --type QUESTION --to human --body \"SCOPE: <path> because <reason>\"`, \
-         then continue with other work and check `{klobuk} issue inbox`.",
+         too narrow, ask with the AskUserQuestion tool: the question is `SCOPE: <path> because <reason>`, option 1 is \
+         `Grant <path>` and option 2 refuses. A granted path is in the scope when the dialog returns.",
         id = issue.id,
         scope = issue.file_scope.join(", "),
     );
@@ -299,7 +298,7 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
 /// The ANSWER of each recorded question, once the dialog returned: the chosen label(s) or the typed
 /// text, however it was given. A granted `SCOPE:` request extends the scope as the human lane. A
 /// question the dialog left without a choice stays open.
-fn record_answers(cli: &Cli, ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
+fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
     let Some(asked) = ctx.store.last_run_event(&run.id, DIALOG_ASKED)? else {
         return Ok(());
     };
@@ -329,29 +328,45 @@ fn record_answers(cli: &Cli, ctx: &Ctx, run: &Run, input: &Value) -> Result<(), 
         {
             continue;
         }
-        if let Some(globs) = dialog_grant(text, &chosen) {
-            let mut as_human = Ctx::load(cli)?;
-            as_human.lane = LANE_HUMAN.into();
-            // answers every open SCOPE question, this one included
-            crate::commands::issue::scope(
-                &as_human,
-                &ScopeCmd::Add {
-                    id: run.issue_id.clone(),
-                    globs,
-                },
-            )?;
-            continue;
-        }
+        // one ANSWER per question: `klobuk issue scope add` would answer every open request at once
+        let body = match dialog_grant(text, &chosen) {
+            Some(globs) => {
+                extend_scope(ctx, &run.issue_id, &globs)?;
+                format!("scope extended: {}", globs.join(", "))
+            }
+            None => chosen,
+        };
         ctx.store.add_comment(&NewComment {
             issue_id: run.issue_id.clone(),
             author: LANE_HUMAN.to_string(),
             kind: CommentType::Answer,
             to_lane: run.issue_id.to_string(),
-            body: chosen,
+            body,
             reply_to: Some(id),
         })?;
     }
     ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+    Ok(())
+}
+
+fn extend_scope(ctx: &Ctx, id: &IssueId, globs: &[String]) -> Result<(), AppError> {
+    let issue = ctx
+        .store
+        .get_issue(id)?
+        .ok_or_else(|| AppError::not_found("issue of run"))?;
+    let mut scope = issue.file_scope;
+    for g in globs {
+        if !scope.contains(g) {
+            scope.push(g.clone());
+        }
+    }
+    ctx.store.update_issue(
+        id,
+        &IssuePatch {
+            file_scope: Some(scope),
+            ..IssuePatch::default()
+        },
+    )?;
     Ok(())
 }
 

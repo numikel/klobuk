@@ -444,7 +444,8 @@ A worker that cannot go on without you (a tool is missing, you must grant access
 ends its turn. A run whose worker has ended its turn with an open BLOCKER or QUESTION to `human` is
 `blocked` at once, as **waiting for you**: the run list, the TUI (Board, Agents, NEEDS YOU) and the loop
 header show the first line of the comment, and the reply (`a` in the TUI, or
-`klobuk run reply <id> "…"`) answers it and sends the worker on. A worker still inside its turn is not
+`klobuk run reply <id> "…"`) answers it and sends the worker on. An ANSWER posted with
+`klobuk issue comment` is typed into its pane on the next tick. A worker still inside its turn is not
 shown as waiting. A run whose pane is gone, or whose session stopped reporting (restored after a restart
 without the factory's settings), fails with that reason; its issue is `ready` again and a new start
 goes on from the kept branch.

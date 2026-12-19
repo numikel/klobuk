@@ -30,6 +30,7 @@ fn waiting(what: &[(&str, &str)]) -> LoopState {
             .map(|(issue, what)| PulseWait {
                 issue: (*issue).into(),
                 what: (*what).into(),
+                reason: String::new(),
             })
             .collect(),
         paused: None,
@@ -461,4 +462,28 @@ fn a_running_loop_adds_no_row_to_the_now_view() {
     assert_eq!(now::rows(&with), now::rows(&plain));
     let text = render_to_text(&app_on(View::Now, with), 140, 40);
     assert!(!text.contains("Enter explain"));
+}
+
+#[test]
+fn the_header_says_why_a_stopped_worker_waits() {
+    let LoopState::Running {
+        mut waiting,
+        mode,
+        age_s,
+        paused,
+    } = waiting(&[("asf-7", "waits for your reply")])
+    else {
+        panic!("running");
+    };
+    waiting[0].reason = "ffmpeg is missing".into();
+    let state = LoopState::Running {
+        mode,
+        age_s,
+        waiting,
+        paused,
+    };
+    assert_eq!(
+        state.header(),
+        "loop waiting for you: asf-7 waits for your reply — ffmpeg is missing"
+    );
 }

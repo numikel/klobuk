@@ -244,6 +244,26 @@ pub(crate) fn owner_wait_of(store: &impl IssueStore, run: &Run) -> Result<Option
     Ok(waits.payload["comment_id"].as_i64())
 }
 
+/// The recorded question of the dialog `run` shows now.
+pub(crate) fn open_dialog_question(store: &impl IssueStore, run: &Run) -> Result<Option<i64>, AppError> {
+    if run.state != RunState::Blocked {
+        return Ok(None);
+    }
+    let Some(asked) = store.last_run_event(&run.id, DIALOG_ASKED)? else {
+        return Ok(None);
+    };
+    if store
+        .last_run_event(&run.id, DIALOG_CLOSED)?
+        .is_some_and(|closed| closed.seq > asked.seq)
+    {
+        return Ok(None);
+    }
+    let comments = store.comments(&run.issue_id)?;
+    let open = crate::tui::snapshot::unanswered_questions(&comments);
+    let ids = asked.payload["questions"].as_array().into_iter().flatten();
+    Ok(ids.filter_map(|q| q["id"].as_i64()).find(|id| open.contains(id)))
+}
+
 /// The QUESTION comments the hook recorded from AskUserQuestion dialogs of `id`: the hook answers them.
 pub(crate) fn dialog_ids(ctx: &Ctx, id: &IssueId) -> Result<BTreeSet<i64>, AppError> {
     Ok(events_of(ctx, id, &[DIALOG_ASKED])?
@@ -251,6 +271,24 @@ pub(crate) fn dialog_ids(ctx: &Ctx, id: &IssueId) -> Result<BTreeSet<i64>, AppEr
         .flat_map(|e| e.payload["questions"].as_array().cloned().unwrap_or_default())
         .filter_map(|q| q["id"].as_i64())
         .collect())
+}
+
+/// Event: an answer posted as a comment could not be typed into the pane; payload `{comment_id}`.
+const ANSWER_UNSENT: &str = "run.answer_unsent";
+
+/// The newest comment that answers the BLOCKER or QUESTION `id` a stopped worker waits with: an ANSWER
+/// to it, or (a BLOCKER) a later comment of the human.
+fn reply_to_ask(comments: &[Comment], id: i64) -> Option<&Comment> {
+    let blocker = comments
+        .iter()
+        .any(|c| c.id == id && c.kind == CommentType::Blocker);
+    comments
+        .iter()
+        .filter(|c| {
+            c.reply_to == Some(id) && c.kind == CommentType::Answer
+                || blocker && c.id > id && c.author == LANE_HUMAN
+        })
+        .max_by_key(|c| c.id)
 }
 
 /// A session whose hooks and status line have said nothing for this long is checked again.
@@ -1585,7 +1623,12 @@ fn scope_dialog_grant(body: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = body.lines().collect();
     let option_at = option_one(&lines)?;
     let option = after_marker(lines[option_at]).strip_prefix("1.")?.trim_start();
-    let granted = split_globs(option.strip_prefix("Grant")?);
+    let mut paths = option.strip_prefix("Grant")?.trim_end();
+    // a note after the paths, such as `(Recommended)`; the paths must still be the question's
+    if let Some(at) = paths.rfind(" (").filter(|_| paths.ends_with(')')) {
+        paths = &paths[..at];
+    }
+    let granted = split_globs(paths);
     let at = lines[..option_at].iter().rposition(|l| l.contains(SCOPE_MARK))?;
     let line = lines[at];
     let mut text = line[line.find(SCOPE_MARK)? + SCOPE_MARK.len()..]
@@ -2564,8 +2607,14 @@ impl<'a> Worker<'a> {
             self.answer_comment(run, q.id, answer)?;
         }
         // the BLOCKER (or older QUESTION) the run waited with is answered by this reply too
-        if let Some(id) = waiting.filter(|id| asked.is_none_or(|q| q.id != *id)) {
-            self.answer_comment(run, id, answer)?;
+        if let Some(id) = waiting {
+            let comments = self.ctx.store.comments(&run.issue_id)?;
+            if !comments
+                .iter()
+                .any(|c| c.kind == CommentType::Answer && c.reply_to == Some(id))
+            {
+                self.answer_comment(run, id, answer)?;
+            }
         }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
         Ok(())
@@ -3340,22 +3389,19 @@ impl<'a> Worker<'a> {
             detail,
         };
         if let Some(id) = waiting {
-            let went_on = matches!(agent.state, AgentState::Working | AgentState::Blocked);
-            let open = comments.iter().any(|c| c.id == id && ask.is_some());
-            if !went_on && open {
+            // a turn that starts by itself (a background command ended) proves no answer: the comment
+            // stays open, and the run waits again when the turn ends
+            if matches!(agent.state, AgentState::Working | AgentState::Blocked) {
+                self.set_state(run, RunState::Working, Some("the worker went on".into()))?;
+                let detail = "the worker goes on".to_string();
+                return Ok(Some(Some(transition(RunState::Working, detail))));
+            }
+            let Some(reply) = reply_to_ask(&comments, id) else {
                 return Ok(Some(None));
-            }
-            if went_on && ask.is_some_and(|a| a.id == id) {
-                self.answer_comment(run, id, "the worker went on: answered in its pane")?;
-                self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
-            }
-            self.set_state(
-                run,
-                RunState::Working,
-                Some("resumed after the owner answered".into()),
-            )?;
-            let detail = "the wait for you is over: the worker goes on".to_string();
-            return Ok(Some(Some(transition(RunState::Working, detail))));
+            };
+            return Ok(Some(self.send_answer(run, reply)?.then(|| {
+                transition(RunState::Working, "the answer was sent to the worker".into())
+            })));
         }
         let Some(ask) = ask else {
             return Ok(None);
@@ -3391,6 +3437,47 @@ impl<'a> Worker<'a> {
             RunState::Blocked,
             format!("waits for you: {reason}"),
         ))))
+    }
+
+    /// Types an answer the owner posted as a comment into the pane of the stopped worker and resumes
+    /// the run. `false` keeps the run waiting: the usage limits hold the prompt, or it could not be
+    /// sent (said once in a BLOCKER, then left to `klobuk run reply`).
+    fn send_answer(&self, run: &Run, reply: &Comment) -> Result<bool, AppError> {
+        if self.ctx.pause().is_some() {
+            return Ok(false);
+        }
+        let unsent = self.ctx.store.last_run_event(&run.id, ANSWER_UNSENT)?;
+        if unsent.is_some_and(|e| e.payload["comment_id"].as_i64() == Some(reply.id)) {
+            return Ok(false);
+        }
+        let body = reply.body.lines().collect::<Vec<_>>().join(" ");
+        let text = format!("The owner answered on {}: {body}", run.issue_id);
+        if let Err(e) = self.deliver(run, &Self::handle(run)?, &text) {
+            self.ctx.store.append_event(&NewEvent {
+                kind: ANSWER_UNSENT.into(),
+                issue_id: Some(run.issue_id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: Some(LANE_ORCHESTRATOR.into()),
+                payload: json!({ "comment_id": reply.id }),
+            })?;
+            self.blocker(
+                run,
+                format!(
+                    "The answer on {id} could not be sent to the worker: {error}. Send it with \
+                     `klobuk run reply {id} \"<text>\"`.",
+                    id = run.issue_id,
+                    error = e.message
+                ),
+            )?;
+            return Ok(false);
+        }
+        self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+        self.set_state(
+            run,
+            RunState::Working,
+            Some("resumed after the owner answered".into()),
+        )?;
+        Ok(true)
     }
 
     fn answer_comment(&self, run: &Run, id: i64, body: &str) -> Result<(), AppError> {
@@ -6004,36 +6091,36 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_typed_in_the_pane_ends_the_wait_too() {
+    fn activity_in_the_pane_ends_the_wait_without_answering_in_the_owners_name() {
         let fx = fixture();
         parked(&fx, "idle");
-        let asked = blocker_by_worker(&fx);
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "install ffmpeg?");
         tick_watch(&fx);
-        FakeRuntime::new(fake_path(&fx))
-            .script(json!({ "info": [{ "state": "working" }] }))
-            .unwrap();
+        agent(&fx, "working");
         tick_watch(&fx);
         assert_eq!(now_run(&fx).state, RunState::Working);
-        assert_eq!(answers_to(&fx, asked.id), 1);
+        assert_eq!(answers_to(&fx, asked.id), 0);
+        // nobody answered: it waits again when the turn ends
+        agent(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(
+            owner_wait_of(&fx.ctx.store, &now_run(&fx)).unwrap(),
+            Some(asked.id)
+        );
     }
 
     #[test]
     fn a_missing_pane_fails_the_run_and_frees_the_issue() {
         let fx = fixture();
+        let claim = NewClaim {
+            worker: "asf-1".into(),
+            run_id: None,
+            worktree: None,
+            branch: None,
+            note: None,
+        };
+        fx.ctx.store.claim(&fx.issue.id, &claim).unwrap();
         parked(&fx, "idle");
-        fx.ctx
-            .store
-            .claim(
-                &fx.issue.id,
-                &NewClaim {
-                    worker: "asf-1".into(),
-                    run_id: None,
-                    worktree: None,
-                    branch: None,
-                    note: None,
-                },
-            )
-            .ok();
         fx.ctx
             .store
             .update_run(
@@ -6048,6 +6135,8 @@ mod tests {
         let run = now_run(&fx);
         assert_eq!(run.state, RunState::Failed);
         assert!(run.exit_reason.unwrap().contains("pane is gone"));
+        let issue = fx.ctx.store.get_issue(&fx.issue.id).unwrap().unwrap();
+        assert_eq!(issue.status, Status::Ready, "the issue can start again");
     }
 
     #[test]
@@ -6116,6 +6205,108 @@ mod tests {
             .unwrap();
         worker(&fx).reply(&fx.issue.id, "the first").unwrap();
         assert_eq!(answers_to(&fx, asked.id), 0, "the hook records it, exactly once");
+    }
+    fn agent(fx: &Fx, state: &str) {
+        FakeRuntime::new(fake_path(fx))
+            .script(json!({ "info": [{ "state": state }] }))
+            .unwrap();
+    }
+
+    fn prompts(fx: &Fx) -> Vec<String> {
+        let log = FakeRuntime::new(fake_path(fx)).log();
+        log.iter()
+            .filter(|e| e.op == "prompt")
+            .map(|e| e.args["text"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn human_says(fx: &Fx, kind: CommentType, body: &str, reply_to: Option<i64>) {
+        fx.ctx
+            .store
+            .add_comment(&NewComment {
+                issue_id: fx.issue.id.clone(),
+                author: LANE_HUMAN.into(),
+                kind,
+                to_lane: "asf-1".into(),
+                body: body.into(),
+                reply_to,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_answer_posted_as_a_comment_is_typed_into_the_idle_pane() {
+        for (asked_as, said_as) in [
+            (CommentType::Question, CommentType::Answer),
+            (CommentType::Blocker, CommentType::Answer),
+            (CommentType::Blocker, CommentType::Fyi),
+        ] {
+            let fx = fixture();
+            parked(&fx, "idle");
+            let asked = say(&fx, "agent:asf-1", asked_as, "install ffmpeg?");
+            tick_watch(&fx);
+            let reply_to = (said_as == CommentType::Answer).then_some(asked.id);
+            human_says(&fx, said_as, "installed it", reply_to);
+            agent(&fx, "idle");
+            tick_watch(&fx);
+            let sent = prompts(&fx);
+            assert!(
+                sent.iter().any(|p| p.contains("installed it")),
+                "{asked_as:?}/{said_as:?}: {sent:?}"
+            );
+            assert_eq!(now_run(&fx).state, RunState::Working);
+        }
+    }
+
+    #[test]
+    fn a_reply_to_a_stopped_scope_question_answers_it_and_keeps_the_scope() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = say(
+            &fx,
+            "agent:asf-1",
+            CommentType::Question,
+            "SCOPE: docs/a.md because x",
+        );
+        tick_watch(&fx);
+        worker(&fx).reply(&fx.issue.id, "do without that file").unwrap();
+        assert_eq!(answers_to(&fx, asked.id), 1);
+        let issue = fx.ctx.store.get_issue(&fx.issue.id).unwrap().unwrap();
+        assert_eq!(issue.file_scope, ["src/**"]);
+    }
+
+    #[test]
+    fn a_grant_label_marked_as_recommended_is_still_a_grant() {
+        let q = "SCOPE: docs/a.md because x";
+        for label in ["Grant docs/a.md (Recommended)", "Grant docs/a.md (Zalecane)"] {
+            assert_eq!(
+                dialog_grant(q, label),
+                Some(vec!["docs/a.md".to_string()]),
+                "{label}"
+            );
+        }
+        assert_eq!(dialog_grant(q, "Grant docs/b.md (Recommended)"), None);
+    }
+
+    #[test]
+    fn the_question_of_an_open_dialog_is_known_until_it_is_answered() {
+        let fx = fixture();
+        let run = run_in(&fx, RunState::Blocked);
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "Pick one?");
+        assert_eq!(open_dialog_question(&fx.ctx.store, &run).unwrap(), None);
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: DIALOG_ASKED.into(),
+                issue_id: Some(fx.issue.id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: None,
+                payload: json!({ "tool_use_id": "t", "questions": [{ "id": asked.id, "text": "Pick one?" }] }),
+            })
+            .unwrap();
+        assert_eq!(open_dialog_question(&fx.ctx.store, &run).unwrap(), Some(asked.id));
+        human_says(&fx, CommentType::Answer, "the first", Some(asked.id));
+        assert_eq!(open_dialog_question(&fx.ctx.store, &run).unwrap(), None);
     }
 }
 

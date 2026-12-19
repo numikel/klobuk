@@ -2984,6 +2984,8 @@ fn a_sent_back_worker_with_an_open_question_is_not_finished_for_it() {
     agent_reports(f, "idle");
     let res = f.repo.ok(&["run", "watch", "--once"]);
     assert_eq!(res["transitions"][0]["to"], "working", "{res}");
+    // the worker got the answer and ends its turn
+    agent_reports(f, "idle");
     let res = f.repo.ok(&["run", "watch", "--once"]);
     assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
 }

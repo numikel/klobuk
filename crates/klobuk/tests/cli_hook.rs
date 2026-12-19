@@ -149,16 +149,18 @@ fn pre_tool_deny_text_names_the_scope_request_command() {
         .as_str()
         .unwrap();
     // the reason quotes the klobuk binary by its full path: never print it
-    assert!(
-        reason.contains(
-            "issue comment asf-1 --type QUESTION --to human --body \"SCOPE: <path> because <reason>\""
-        ),
-        "the reason does not give the scope request command"
-    );
-    assert!(
-        reason.contains("continue with other work and check `") && reason.contains("issue inbox`"),
-        "the reason does not say to go on and check the inbox"
-    );
+    for part in [
+        "AskUserQuestion",
+        "`SCOPE: <path> because <reason>`",
+        "`Grant <path>`",
+        "in the scope when the dialog returns",
+    ] {
+        assert!(
+            reason.contains(part),
+            "the reason does not point to the dialog: {part}"
+        );
+    }
+    assert!(!reason.contains("issue comment"), "no record by hand");
     assert!(
         !reason.contains("BLOCKER"),
         "the scope request replaces the old BLOCKER advice"
@@ -836,4 +838,43 @@ fn a_worker_may_stop_on_an_open_blocker_and_every_hook_says_the_session_is_alive
         .join(f.issue.as_str())
         .join("alive");
     assert!(std::fs::read_to_string(alive).unwrap().starts_with(&f.run_id));
+}
+
+fn two_scope_dialog(second_choice: &str) -> Fixture {
+    let f = fixture(None);
+    let other = "SCOPE: docs/b.md because the index is there";
+    let second = question(
+        other,
+        &[("Grant docs/b.md", "add it"), ("Refuse", "keep the scope")],
+    );
+    let mut answers = serde_json::json!({});
+    answers["SCOPE: docs/a.md because the page is there"] = serde_json::json!("Grant docs/a.md");
+    answers[other] = serde_json::json!(second_choice);
+    let response = serde_json::json!({ "answers": answers });
+    run_dialog(&f, &[scope_question(), second], Some(response));
+    f
+}
+
+fn answer_bodies(f: &Fixture) -> Vec<String> {
+    of_kind(f, CommentType::Answer)
+        .into_iter()
+        .map(|c| c.body)
+        .collect()
+}
+
+#[test]
+fn two_granted_scope_questions_of_one_dialog_add_both_paths() {
+    let f = two_scope_dialog("Grant docs/b.md");
+    assert_eq!(scope_of(&f), ["src/**", "docs/a.md", "docs/b.md"]);
+    assert_eq!(
+        answer_bodies(&f),
+        ["scope extended: docs/a.md", "scope extended: docs/b.md"]
+    );
+}
+
+#[test]
+fn a_refusal_next_to_a_grant_is_recorded_as_a_refusal() {
+    let f = two_scope_dialog("Refuse");
+    assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
+    assert_eq!(answer_bodies(&f), ["scope extended: docs/a.md", "Refuse"]);
 }

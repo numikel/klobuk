@@ -144,6 +144,7 @@ fn loop_waiting_for_the_owner() {
     let wait = PulseWait {
         issue: "asf-7".into(),
         what: "question".into(),
+        reason: String::new(),
     };
     let s = with_loop(quiet(), running(vec![wait]));
     let (action, status, _) = press(s.clone(), key('S'));

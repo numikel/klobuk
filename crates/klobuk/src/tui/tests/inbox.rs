@@ -1218,3 +1218,44 @@ fn a_on_a_question_opens_the_dialog_window_only_while_the_worker_shows_one() {
         .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
     assert_eq!(answer_question(&s, id.clone(), 4), Action::OpenAnswer(id));
 }
+
+#[test]
+fn the_reply_to_a_stopped_scope_question_says_that_typing_changes_no_scope() {
+    let mut s = stopped_desk(CommentType::Question);
+    s.questions[0].body = "SCOPE: a.rs because x".into();
+    let Action::OpenInput { prompt, .. } = crate::tui::snapshot::answer_blocked(&s, "asf-7".parse().unwrap())
+    else {
+        panic!("a reply line");
+    };
+    assert!(prompt.contains("does not change the scope"), "{prompt}");
+}
+
+#[test]
+fn enter_on_the_row_of_an_open_dialog_shows_the_recorded_question_and_its_options() {
+    let mut s = desk(vec![issue("asf-7", "Pick a drink", Status::InProgress)]);
+    s.runs
+        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+    s.events
+        .push(state_event(1, "asf-7", "blocked", "2026-11-06T11:56:00Z"));
+    s.blockers.push(at(
+        comment("asf-7", CommentType::Blocker, SCREEN_BODY),
+        3,
+        "2026-11-06T11:56:00Z",
+    ));
+    s.questions.push(at(
+        comment(
+            "asf-7",
+            CommentType::Question,
+            "Which drink?\n\nOptions:\n- Tea: hot leaves\n- Coffee: hot beans",
+        ),
+        4,
+        "2026-11-06T11:55:00Z",
+    ));
+    s.open_dialogs.insert("asf-7".parse().unwrap(), 4);
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    let mut a = view_of(s);
+    let shown = render_to_text(&a, 120, 30);
+    assert!(shown.contains("full question"), "{shown}");
+    a.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(opened_comment_id(&a), 4);
+}

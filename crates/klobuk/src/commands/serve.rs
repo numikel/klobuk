@@ -870,6 +870,7 @@ impl Heartbeat {
             .map(|w| PulseWait {
                 issue: w.issue.to_string(),
                 what: w.what().to_string(),
+                reason: if w.reply { w.reason.clone() } else { String::new() },
             })
             .collect();
         if self.pulse.set_waiting(list) {
