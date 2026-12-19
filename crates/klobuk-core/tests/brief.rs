@@ -261,13 +261,34 @@ fn worker_brief_routes_every_question_through_ask_user_question() {
 }
 
 #[test]
-fn worker_brief_still_posts_the_question_for_the_record() {
+fn worker_brief_leaves_the_record_of_a_dialog_to_the_hook() {
+    let b = worker_brief();
+    let p = protocol(&b);
+    assert!(
+        p.contains(
+            "The factory's hook records the dialog as a QUESTION to the human and the choice as its ANSWER"
+        ),
+        "{p}"
+    );
+    assert!(
+        p.contains("do not post a QUESTION comment for it yourself"),
+        "{p}"
+    );
+    assert!(!b.contains("for the record"), "{b}");
+    assert!(!b.contains("--type QUESTION"), "{b}");
+}
+
+#[test]
+fn worker_brief_says_what_to_do_when_it_cannot_go_on_without_the_owner() {
     let b = worker_brief();
     assert!(
-        b.contains("D:/bin/klobuk.exe issue comment asf-9 --type QUESTION --to human"),
+        b.contains(
+            "D:/bin/klobuk.exe issue comment asf-9 --type BLOCKER --to human --body \"<what is needed>; check: <how to check it is there>\""
+        ),
         "{b}"
     );
-    assert!(b.contains("for the record"), "{b}");
+    assert!(b.contains("then end your turn"), "{b}");
+    assert!(b.contains("shows the task as waiting for the owner"), "{b}");
 }
 
 #[test]
@@ -281,12 +302,7 @@ fn worker_brief_asks_scope_requests_in_the_dialog_with_a_grant_option_first() {
     assert!(p.contains("option 1 is `Grant <path>`"), "{p}");
     assert!(p.contains("option 2 refuses"), "{p}");
     assert!(
-        p.contains("klobuk extends your scope and answers the QUESTION"),
-        "{p}"
-    );
-    // the QUESTION must exist before the human can grant, or klobuk has nothing to answer
-    assert!(
-        p.contains("Post the same text for the record BEFORE you open the dialog"),
+        p.contains("a granted request is in your scope when the dialog returns"),
         "{p}"
     );
 }
@@ -334,21 +350,6 @@ fn worker_brief_has_the_rule_for_tests_that_run_a_loop_as_a_process() {
     assert!(
         p.contains("`LiveServe`") && p.contains("crates/klobuk/tests/cli_serve.rs"),
         "{p}"
-    );
-}
-
-#[test]
-fn worker_brief_tells_how_to_ask_for_a_scope_extension() {
-    let b = worker_brief();
-    assert!(
-        b.contains(
-            "D:/bin/klobuk.exe issue comment asf-9 --type QUESTION --to human --body \"SCOPE: <path> because <reason>\""
-        ),
-        "{b}"
-    );
-    assert!(
-        b.contains("continue with other work and check `D:/bin/klobuk.exe issue inbox`"),
-        "{b}"
     );
 }
 

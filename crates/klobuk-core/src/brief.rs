@@ -150,14 +150,15 @@ pub fn render_brief(b: &BriefInput<'_>) -> String {
 - Shared state lives in the klobuk store. Before each phase and before finishing run `{klobuk} issue inbox` and act on it \
 (ANSWER a QUESTION addressed to you, respect a DECISION, report a BLOCKER).\n\
 - Questions: ask EVERY question that needs a human answer with the AskUserQuestion tool, with 2-4 closed options and the \
-recommended one first; the human answers in that dialog, not in the inbox. Also post it once for the record, so the inbox and the \
-finish guard see it: `{klobuk} issue comment {id} --type QUESTION --to human --body \"...\"`. `{klobuk} issue finish` is refused while a \
+recommended one first; the human answers in that dialog, not in the inbox. The factory's hook records the dialog as a QUESTION to \
+the human and the choice as its ANSWER, so do not post a QUESTION comment for it yourself. `{klobuk} issue finish` is refused while a \
 QUESTION to human is unanswered, so resolve every one before finishing.\n\
 - Scope too narrow: when you need a file outside your scope, ask for it with AskUserQuestion. The question text starts with \
-`SCOPE: <path> because <reason>`, option 1 is `Grant <path>` and option 2 refuses. Post the same text for the record BEFORE you open the dialog, so the QUESTION exists when the human grants: \
-`{klobuk} issue comment {id} --type QUESTION --to human --body \"SCOPE: <path> because <reason>\"`. When the human picks option 1, \
-klobuk extends your scope and answers the QUESTION (`scope extended: ...`) at once; continue with other work and check \
-`{klobuk} issue inbox` if you are not sure.\n\
+`SCOPE: <path> because <reason>`, option 1 is `Grant <path>` and option 2 refuses. When the human picks option 1, klobuk extends \
+your scope: a granted request is in your scope when the dialog returns.\n\
+- When you cannot go on without the owner (a tool is missing, you may not install it, you lack access): post \
+`{klobuk} issue comment {id} --type BLOCKER --to human --body \"<what is needed>; check: <how to check it is there>\"`, then end \
+your turn. The factory shows the task as waiting for the owner and types their reply into this session; go on from there.\n\
 - Never answer your own QUESTION or SCOPE request, and never pass `--lane` to speak as `human`, `orchestrator` or another issue \
 (the CLI refuses it). Wait for an ANSWER from `human` or `orchestrator` (`klobuk issue scope add` posts the scope answer) in your inbox.\n\
 - Deviations: when you depart from the brief or settle a choice it left open, record it with \
@@ -443,11 +444,18 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
             }
         }
     }
+    // the hooks answer questions and grant scope: only Claude Code calls them
+    for rule in ["Bash(klobuk hook *)".to_string(), format!("Bash({bin} hook *)")] {
+        if !deny.contains(&rule) {
+            deny.push(rule);
+        }
+    }
     json!({
         "permissions": { "allow": allow, "deny": deny },
         "hooks": {
             "PreToolUse": [
-                { "matcher": "Edit|Write|MultiEdit", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] }
+                { "matcher": "Edit|Write|MultiEdit", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] },
+                { "matcher": "AskUserQuestion", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] }
             ],
             "PostToolUse": [
                 { "matcher": "*", "hooks": [hook(format!("{bin} hook post-tool"), s.hook_timeout_s)] }
@@ -663,6 +671,9 @@ mod tests {
 
         let pre = &v["hooks"]["PreToolUse"][0];
         assert_eq!(pre["matcher"], "Edit|Write|MultiEdit");
+        assert_eq!(v["hooks"]["PreToolUse"][1]["matcher"], "AskUserQuestion");
+        let denied = v["permissions"]["deny"].as_array().unwrap();
+        assert!(denied.iter().any(|r| r == "Bash(klobuk hook *)"), "{denied:?}");
         assert_eq!(pre["hooks"][0]["type"], "command");
         assert_eq!(pre["hooks"][0]["command"], "D:/bin/klobuk.exe hook pre-tool");
         assert_eq!(pre["hooks"][0]["timeout"], 30);
@@ -718,7 +729,7 @@ mod tests {
             .filter(|d| *d == &Value::String(lane.clone()))
             .count();
         assert_eq!(n, 1, "{v}");
-        // a bare binary name has no path form, so no second set of rules
-        assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 3);
+        // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule)
+        assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 4);
     }
 }
