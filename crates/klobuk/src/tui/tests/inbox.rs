@@ -1278,3 +1278,29 @@ fn a_in_the_inbox_opens_the_dialog_window_while_the_run_is_still_working() {
     a.handle_key(key('a'));
     assert!(matches!(a.mode(), Mode::Answer { .. }), "{:?}", a.mode());
 }
+
+#[test]
+fn a_question_of_a_closed_dialog_says_so_and_takes_a_typed_answer() {
+    let mut s = desk(vec![issue("asf-7", "Pick a drink", Status::InProgress)]);
+    s.runs
+        .push(run_at("asf-7", RunState::Working, "2026-11-06T11:30:00Z"));
+    s.questions.push(at(
+        comment("asf-7", CommentType::Question, "Which drink?"),
+        4,
+        "2026-11-06T11:55:00Z",
+    ));
+    s.closed_dialogs.insert(4);
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    assert!(
+        s.needs_you[0]
+            .text
+            .starts_with("dialog closed without a choice: Which drink?"),
+        "{:?}",
+        s.needs_you[0]
+    );
+    let mut a = view_of(s);
+    let shown = render_to_text(&a, 120, 30);
+    assert!(shown.contains("dialog closed without a choice"), "{shown}");
+    a.handle_key(key('a'));
+    assert!(matches!(a.mode(), Mode::Input { .. }), "{:?}", a.mode());
+}

@@ -912,3 +912,43 @@ fn a_grant_in_the_dialog_extends_the_scope_even_after_a_typed_answer_to_the_reco
     assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
     assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
 }
+
+/// The ids the store records as closed without a choice, and the QUESTIONs the human has not read.
+fn closed_and_unread(f: &Fixture) -> (Vec<i64>, Vec<i64>) {
+    let closed = store(f)
+        .events_since(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "dialog.closed")
+        .flat_map(|e| e.payload["ids"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| v.as_i64())
+        .collect();
+    let unread = store(f)
+        .inbox("human", true, false)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.kind == CommentType::Question)
+        .map(|c| c.id)
+        .collect();
+    (closed, unread)
+}
+
+#[test]
+fn a_dialog_that_returns_without_an_answer_is_closed_and_stays_unread() {
+    let f = fixture(None);
+    run_dialog(&f, &[drink()], Some(serde_json::json!({ "answers": {} })));
+    let id = of_kind(&f, CommentType::Question)[0].id;
+    assert!(of_kind(&f, CommentType::Answer).is_empty());
+    assert_eq!(closed_and_unread(&f), (vec![id], vec![id]));
+}
+
+#[test]
+fn the_unanswered_question_of_a_two_question_dialog_is_closed() {
+    let f = fixture(None);
+    let size = question("Which size?", &[("Small", "one cup"), ("Large", "two cups")]);
+    let answers = serde_json::json!({ "answers": { "Which drink?": "Coffee" } });
+    run_dialog(&f, &[drink(), size], Some(answers));
+    let asked = of_kind(&f, CommentType::Question);
+    assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
+    assert_eq!(closed_and_unread(&f), (vec![asked[1].id], vec![asked[1].id]));
+}

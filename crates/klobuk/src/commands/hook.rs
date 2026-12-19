@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
-use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED};
+use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED};
 use klobuk_core::*;
 use serde_json::{json, Value};
 
@@ -309,6 +309,7 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
     }
     let response = &input["tool_response"];
     let typed = response["response"].as_str().filter(|s| !s.trim().is_empty());
+    let mut unanswered = Vec::new();
     for q in asked.payload["questions"].as_array().into_iter().flatten() {
         let (Some(id), Some(text)) = (q["id"].as_i64(), q["text"].as_str()) else {
             continue;
@@ -320,7 +321,16 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             }
             _ => typed.map(str::to_string),
         };
+        // no choice for it (the dialog closed by itself): the hook will never answer this one
         let Some(chosen) = chosen else {
+            let answered = ctx
+                .store
+                .comments(&run.issue_id)?
+                .iter()
+                .any(|c| c.kind == CommentType::Answer && c.reply_to == Some(id));
+            if !answered {
+                unanswered.push(id);
+            }
             continue;
         };
         // the grant first: a record answered elsewhere meanwhile does not take it back
@@ -351,7 +361,18 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
         // the dialog has returned it to the session
         note_sent(ctx, run, answer.id)?;
     }
-    ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+    if unanswered.is_empty() {
+        ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+    } else {
+        // not marked read: the cursor is per issue, and these still wait for the human
+        ctx.store.append_event(&NewEvent {
+            kind: DIALOG_CLOSED.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some("hook".into()),
+            payload: json!({ "ids": unanswered }),
+        })?;
+    }
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 //! and what the snapshot cannot hold (the comments of one issue, the screen of one pane) arrives
 //! through an `Action` the event loop executes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use klobuk_core::config::GateWhen;
@@ -11,6 +11,7 @@ use klobuk_core::config_edit::{editable_keys, lookup};
 use klobuk_core::limits::{Reading, Window, WindowKind};
 pub use klobuk_core::remind::Act;
 use klobuk_core::remind::{self, EventIndex, Wait, WaitInput, WaitKind};
+use klobuk_core::run::DIALOG_CLOSED;
 use klobuk_core::*;
 use klobuk_store::serve_pulse::{self, LoopState, ServeMode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -94,6 +95,8 @@ impl RuntimeState {
 /// Everything the TUI shows, loaded in one pass ([`load_snapshot`]).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
+    /// The recorded questions whose dialog returned without a choice for them.
+    pub closed_dialogs: BTreeSet<i64>,
     /// The recorded question of each dialog a blocked worker shows now.
     pub open_dialogs: BTreeMap<IssueId, Vec<i64>>,
     /// The runs that wait for a reply because their worker stopped, by issue.
@@ -675,6 +678,12 @@ pub fn compute_needs(snap: &Snapshot) -> Vec<Need> {
     for need in one_wait_per_ask(waits, &snap.owner_asks)
         .into_iter()
         .filter_map(need_of)
+        .map(|mut n| {
+            if matches!(n.source, NeedSource::Question(id) if snap.closed_dialogs.contains(&id)) {
+                n.text = format!("dialog closed without a choice: {}", n.text);
+            }
+            n
+        })
     {
         match rows.iter_mut().find(|r| r.issue == need.issue) {
             None => rows.push(need),
@@ -972,6 +981,13 @@ pub fn load_snapshot(
     }
     let merge_all = store.merge_queue()?;
     let mut events = store.events_since(0, usize::MAX)?;
+    // read from every event too: a question can stay open longer than the log keeps its lines
+    let closed_dialogs: BTreeSet<i64> = events
+        .iter()
+        .filter(|e| e.kind == DIALOG_CLOSED)
+        .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_i64)
+        .collect();
     // The review round is read from every event, before the log is cut to its newest lines.
     let rounds: BTreeMap<IssueId, i64> = events
         .iter()
@@ -1128,6 +1144,7 @@ pub fn load_snapshot(
         unix,
     );
     let mut snap = Snapshot {
+        closed_dialogs,
         open_dialogs,
         owner_asks,
         repo_name: ctx

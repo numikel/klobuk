@@ -2540,6 +2540,8 @@ impl<'a> Worker<'a> {
     }
 
     fn unblock(&self, run: &Run) -> Result<Run, AppError> {
+        // the loop may have moved the run while the text or the keys went out
+        let run = &self.ctx.store.get_run(&run.id)?.unwrap_or_else(|| run.clone());
         if matches!(run.state, RunState::Blocked | RunState::Stalled) {
             return self.set_state(run, RunState::Working, Some("resumed by a reply".into()));
         }
@@ -2554,13 +2556,43 @@ impl<'a> Worker<'a> {
 
     fn reply_with(&self, id: &IssueId, text: &str, wait: Duration) -> Result<Run, AppError> {
         let run = self.run_for(id)?;
+        // both read before the text goes out: a send takes a while, and the loop looks meanwhile
         let asked = self.newest_open_question(&run.issue_id)?;
-        if let Some(done) = self.reply_on_tab(&run, asked.as_ref(), text, wait)? {
+        let waiting = self.stopped_with(&run)?;
+        if let Some(done) = self.reply_on_tab(&run, asked.as_ref(), waiting, text, wait)? {
             return Ok(done);
         }
         self.send_text(&run, text)?;
-        self.settle_answer(&run, asked.as_ref(), text)?;
+        self.settle_answer(&run, asked.as_ref(), waiting, text)?;
         self.unblock(&run)
+    }
+
+    /// The comment a reply answers because the worker stopped with it: the loop has marked the wait, or
+    /// the turn has ended and the loop has not looked yet.
+    fn stopped_with(&self, run: &Run) -> Result<Option<i64>, AppError> {
+        if let Some(id) = owner_wait_of(&self.ctx.store, run)? {
+            return Ok(Some(id));
+        }
+        if !matches!(
+            run.state,
+            RunState::Working | RunState::Stalled | RunState::Blocked
+        ) {
+            return Ok(None);
+        }
+        let in_progress = self
+            .ctx
+            .store
+            .get_issue(&run.issue_id)?
+            .is_some_and(|i| i.status == Status::InProgress);
+        let idle = Self::handle(run)
+            .ok()
+            .and_then(|h| self.rt.info(&h).ok())
+            .is_some_and(|a| matches!(a.state, AgentState::Idle | AgentState::Done));
+        if !(in_progress && idle) {
+            return Ok(None);
+        }
+        let comments = self.ctx.store.comments(&run.issue_id)?;
+        Ok(owner_ask(run, &comments).map(|c| c.id))
     }
 
     fn send_text(&self, run: &Run, text: &str) -> Result<(), AppError> {
@@ -2596,11 +2628,16 @@ impl<'a> Worker<'a> {
     ///   the QUESTION. The cursor is per issue, so a newer unread comment of the same issue goes with them.
     ///
     /// A run in any other state, or text sent to a worker that did not wait, settles nothing.
-    fn settle_answer(&self, run: &Run, asked: Option<&Comment>, answer: &str) -> Result<(), AppError> {
-        if !matches!(run.state, RunState::Blocked | RunState::Stalled) {
+    fn settle_answer(
+        &self,
+        run: &Run,
+        asked: Option<&Comment>,
+        waiting: Option<i64>,
+        answer: &str,
+    ) -> Result<(), AppError> {
+        if waiting.is_none() && !matches!(run.state, RunState::Blocked | RunState::Stalled) {
             return Ok(());
         }
-        let waiting = owner_wait_of(&self.ctx.store, run)?;
         let scope = |q: &Comment| q.body.trim_start().starts_with(SCOPE_MARK);
         // while its dialog is open the hook records the answer: exactly one ANSWER per question
         let hooked = match waiting {
@@ -2917,6 +2954,8 @@ impl<'a> Worker<'a> {
         let run = self.run_for(id)?;
         let h = Self::handle(&run)?;
         let asked = self.newest_open_question(&run.issue_id)?;
+        // only a wait the loop has marked: a stray key on an idle pane answers nothing
+        let waiting = owner_wait_of(&self.ctx.store, &run)?;
         if let Some(globs) = self.granted_scope(&run, &h, keys)? {
             crate::commands::issue::scope(
                 self.ctx,
@@ -3006,7 +3045,7 @@ impl<'a> Worker<'a> {
             } else {
                 answer_text(review.as_deref(), &sent.join(" "), tabbed)
             };
-            self.settle_answer(&run, asked.as_ref(), &how)?;
+            self.settle_answer(&run, asked.as_ref(), waiting, &how)?;
         }
         self.unblock(&run)
     }
@@ -3039,6 +3078,7 @@ impl<'a> Worker<'a> {
         &self,
         run: &Run,
         asked: Option<&Comment>,
+        waiting: Option<i64>,
         text: &str,
         wait: Duration,
     ) -> Result<Option<Run>, AppError> {
@@ -3084,7 +3124,7 @@ impl<'a> Worker<'a> {
         }
         let review = self.submit_review(&h, wait)?;
         let how = answer_text(Some(&review), "a typed reply, enter", true);
-        self.settle_answer(run, asked, &how)?;
+        self.settle_answer(run, asked, waiting, &how)?;
         self.unblock(run).map(Some)
     }
 
@@ -6469,6 +6509,135 @@ mod tests {
             RunState::OverBudget,
             "the owner decides about the money"
         );
+    }
+    /// A runtime in which the loop takes a whole look between the send of a prompt and what follows it.
+    struct TickMidway {
+        inner: FakeRuntime,
+        root: PathBuf,
+        path: PathBuf,
+        agent: &'static str,
+    }
+
+    impl AgentRuntime for TickMidway {
+        fn health(&self) -> Result<RuntimeInfo, RuntimeError> {
+            self.inner.health()
+        }
+        fn open_workspace(&self, r: &OpenWorkspace) -> Result<WorkspaceRef, RuntimeError> {
+            self.inner.open_workspace(r)
+        }
+        fn start_agent(&self, r: &StartAgent) -> Result<AgentInfo, RuntimeError> {
+            self.inner.start_agent(r)
+        }
+        fn prompt(
+            &self,
+            h: &AgentHandle,
+            text: &str,
+            until: &[AgentState],
+            timeout_ms: u64,
+        ) -> Result<AgentInfo, RuntimeError> {
+            let sent = self.inner.prompt(h, text, until, timeout_ms);
+            FakeRuntime::new(self.path.clone())
+                .script(json!({ "info": [{ "state": self.agent }] }))
+                .unwrap();
+            let db = self.root.join(FACTORY_DIR).join("factory.db");
+            let ctx = Ctx {
+                root: self.root.clone(),
+                config: Config::default(),
+                store: SqliteStore::open(&db).unwrap(),
+                lane: LANE_ORCHESTRATOR.into(),
+                limits_file: None,
+            };
+            let tick = Worker {
+                ctx: &ctx,
+                rt: Box::new(FakeRuntime::new(self.path.clone())),
+                vcs: GitCli,
+            };
+            tick.watch_in(GateMode::Background).unwrap();
+            sent
+        }
+        fn wait(
+            &self,
+            h: &AgentHandle,
+            until: &[AgentState],
+            timeout_ms: u64,
+        ) -> Result<AgentInfo, RuntimeError> {
+            self.inner.wait(h, until, timeout_ms)
+        }
+        fn info(&self, h: &AgentHandle) -> Result<AgentInfo, RuntimeError> {
+            self.inner.info(h)
+        }
+        fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError> {
+            self.inner.read(h, lines)
+        }
+        fn send_keys(&self, h: &AgentHandle, keys: &[&str]) -> Result<(), RuntimeError> {
+            self.inner.send_keys(h, keys)
+        }
+        fn focus(&self, h: &AgentHandle) -> Result<(), RuntimeError> {
+            self.inner.focus(h)
+        }
+        fn report(
+            &self,
+            pane_id: &str,
+            title: Option<&str>,
+            tokens: &[(String, String)],
+        ) -> Result<(), RuntimeError> {
+            self.inner.report(pane_id, title, tokens)
+        }
+        fn close_workspace(&self, workspace_id: &str) -> Result<(), RuntimeError> {
+            self.inner.close_workspace(workspace_id)
+        }
+        fn notify(&self, title: &str, body: &str, sound: Option<&str>) -> Result<(), RuntimeError> {
+            self.inner.notify(title, body, sound)
+        }
+    }
+
+    fn reply_with_a_look_midway(fx: &Fx, agent: &'static str) -> Run {
+        let w = Worker {
+            ctx: &fx.ctx,
+            rt: Box::new(TickMidway {
+                inner: FakeRuntime::new(fake_path(fx)),
+                root: fx.ctx.root.clone(),
+                path: fake_path(fx),
+                agent,
+            }),
+            vcs: GitCli,
+        };
+        w.reply(&fx.issue.id, "installed it").unwrap()
+    }
+
+    #[test]
+    fn a_reply_answers_the_waiting_comment_when_the_loop_looks_in_between() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let older = say(&fx, "agent:asf-1", CommentType::Question, "keep the old name?");
+        let blocker = blocker_by_worker(&fx);
+        tick_watch(&fx);
+        assert_eq!(reply_with_a_look_midway(&fx, "working").state, RunState::Working);
+        assert_eq!(answers_to(&fx, blocker.id), 1);
+        assert_eq!(answers_to(&fx, older.id), 0);
+    }
+
+    #[test]
+    fn a_reply_before_the_first_look_answers_the_comment_the_worker_stopped_with() {
+        for midway in [None, Some("idle")] {
+            let fx = fixture();
+            parked(&fx, "idle");
+            let asked = blocker_by_worker(&fx);
+            let run = match midway {
+                None => worker(&fx).reply(&fx.issue.id, "installed it").unwrap(),
+                Some(state) => reply_with_a_look_midway(&fx, state),
+            };
+            assert_eq!(run.state, RunState::Working, "{midway:?}");
+            assert_eq!(answers_to(&fx, asked.id), 1, "{midway:?}");
+        }
+    }
+    #[test]
+    fn a_key_on_an_idle_pane_that_was_not_marked_yet_answers_nothing() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = blocker_by_worker(&fx);
+        worker(&fx).keys(&fx.issue.id, &["enter".to_string()]).unwrap();
+        assert_eq!(answers_to(&fx, asked.id), 0);
     }
 }
 
