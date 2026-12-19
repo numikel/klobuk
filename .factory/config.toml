@@ -72,4 +72,4 @@ max_turns = 25 # the planning prompts read the repository first (2026-12-18)
 
 [limits]
 weekly_reserve_pct = 20
-five_hour_reserve_pct = 10
+five_hour_reserve_pct = 5
