@@ -450,3 +450,102 @@ fn plan_new_rejects_an_unknown_methodology_and_one_without_prompt_stages() {
         "nothing written on error"
     );
 }
+
+/// `canned()` with a PRD that leaves two questions open, one of them blocking.
+fn canned_with_open_questions() -> serde_json::Value {
+    let mut v = canned();
+    v["prd"]["prd_markdown"] = "# Greeting feature
+
+Greeting language [OPEN Q1].
+
+## Open questions
+
+### Q1: Which language does the greeting use?
+Blocks: yes (US-01)
+
+### Q2: Should the name be capitalised?
+Blocks: no
+"
+    .into();
+    v
+}
+
+/// The text `plan new` prints for `idea.md`, with `extra` arguments.
+fn plan_new_text(repo: &Repo, extra: &[&str]) -> String {
+    let idea = repo.path().join("idea.md");
+    std::fs::write(&idea, "I want a greet function.\n").unwrap();
+    let out = repo
+        .klobuk()
+        .args(["plan", "new", "--from", idea.to_str().unwrap()])
+        .args(extra)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn plan_new_names_the_open_questions_and_asks_to_answer_the_blocking_ones() {
+    for extra in [&["--dry-run"][..], &[]] {
+        let r = Repo::initialised();
+        fake_llm(&r, canned_with_open_questions());
+        let text = plan_new_text(&r, extra);
+        let prd = ".factory/plan/greeting-feature/prd.md";
+        let note = text
+            .lines()
+            .find(|l| l.starts_with("note: "))
+            .unwrap_or_else(|| panic!("{extra:?}: no note in {text}"));
+        for fact in [
+            "2 open question(s), 1 blocking",
+            prd,
+            "answer the blocking one(s) before you start the loop",
+        ] {
+            assert!(note.contains(fact), "{extra:?}: missing `{fact}` in: {note}");
+        }
+
+        let idea = r.path().join("idea.md");
+        let mut args = vec!["plan", "new", "--from", idea.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let res = r.ok(&args);
+        assert_eq!(res["open_questions"], 2, "{res}");
+        assert_eq!(res["blocking_questions"], 1, "{res}");
+    }
+}
+
+#[test]
+fn plan_new_prints_no_note_for_a_prd_without_open_questions() {
+    for extra in [&["--dry-run"][..], &[]] {
+        let r = Repo::initialised();
+        fake_llm(&r, canned());
+        let text = plan_new_text(&r, extra);
+        assert!(!text.contains("open question"), "{extra:?}: {text}");
+        assert!(!text.contains("note:"), "{extra:?}: {text}");
+
+        let idea = r.path().join("idea.md");
+        let mut args = vec!["plan", "new", "--from", idea.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let res = r.ok(&args);
+        assert_eq!(res["open_questions"], 0, "{res}");
+        assert_eq!(res["blocking_questions"], 0, "{res}");
+    }
+}
+
+#[test]
+fn plan_new_does_not_ask_to_answer_when_no_open_question_blocks() {
+    let r = Repo::initialised();
+    let mut v = canned();
+    v["prd"]["prd_markdown"] = "# P\n\n### Q1: Which colour?\nBlocks: no\n".into();
+    fake_llm(&r, v);
+    let text = plan_new_text(&r, &[]);
+    assert!(text.contains("1 open question(s), 0 blocking"), "{text}");
+    assert!(text.contains("before you start the loop"), "{text}");
+    assert!(!text.contains("answer"), "{text}");
+}
+
+#[test]
+fn the_shipped_prd_prompt_asks_for_the_marker_that_is_counted() {
+    let prompt = shipped_prompt("idea-to-prd.md");
+    for marker in ["`Blocks: yes`", "`Blocks: no`", "### Q1:"] {
+        assert!(prompt.contains(marker), "the prompt does not ask for {marker}");
+    }
+}

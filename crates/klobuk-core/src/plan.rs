@@ -6,6 +6,7 @@
 //! `**Depends on:** Task 1, Task 2` for explicit ones.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -277,6 +278,15 @@ fn fence(line: &str) -> Option<(char, usize, &str)> {
     (len >= 3 && !(c == '`' && rest.contains('`'))).then_some((c, len, rest))
 }
 
+/// Opens or closes the fenced code block that `open` tracks, when `line` is its fence.
+fn toggle_fence(open: &mut Option<(char, usize)>, line: &str) {
+    match (*open, fence(line)) {
+        (None, Some((c, len, _))) => *open = Some((c, len)),
+        (Some((c, len)), Some((d, n, rest))) if c == d && n >= len && rest.trim().is_empty() => *open = None,
+        _ => {}
+    }
+}
+
 pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
     let mut title: Option<String> = None;
     let mut goal: Option<String> = None;
@@ -311,13 +321,7 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
             open_fence = None;
             continue;
         }
-        match (open_fence, fence(line)) {
-            (None, Some((c, len, _))) => open_fence = Some((c, len)),
-            (Some((c, len)), Some((d, n, rest))) if c == d && n >= len && rest.trim().is_empty() => {
-                open_fence = None
-            }
-            _ => {}
-        }
+        toggle_fence(&mut open_fence, line);
         // code comments (`# ...`) inside a fence are not headings
         if open_fence.is_none() && heading_level(line).is_some_and(|level| outside || level <= task_level) {
             outside = true;
@@ -631,6 +635,81 @@ pub fn parse_spec_kit(md: &str) -> Result<ParsedPlan, PlanParseError> {
         tasks,
         ignored: Vec::new(),
     })
+}
+
+/// What the PRD's open questions add up to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OpenQuestions {
+    pub open_questions: usize,
+    pub blocking_questions: usize,
+}
+
+/// The words of a line without the Markdown around them: emphasis and code marks anywhere, heading,
+/// quote and list markers in front.
+fn plain(line: &str) -> String {
+    let text = line.replace(['*', '`'], "");
+    let text = text.trim_start_matches([' ', '\t', '#', '>', '-', '+']);
+    let after_digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    // the `1.` or `1)` of a numbered list
+    let item = after_digits.strip_prefix(['.', ')']);
+    item.unwrap_or(text).trim().to_string()
+}
+
+/// `Q12: …` → 12; not `Q1 2027` (a quarter) and not `Q3revenue`.
+fn question_id(text: &str) -> Option<u32> {
+    let rest = text.strip_prefix('Q')?;
+    let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let id = rest[..rest.len() - tail.len()].parse().ok()?;
+    let glued = tail.starts_with(char::is_alphanumeric);
+    let quarter = tail.trim_start().starts_with(|c: char| c.is_ascii_digit());
+    (!glued && !quarter).then_some(id)
+}
+
+/// `Blocks: yes (US-01)` → `Some(true)`; `None` for anything that is neither `yes` nor `no`.
+fn blocks_marker(text: &str) -> Option<bool> {
+    let (label, value) = text.split_once(':')?;
+    if !label.trim().eq_ignore_ascii_case("blocks") {
+        return None;
+    }
+    let word: String = value
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .collect();
+    match word.to_ascii_lowercase().as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Counts the open questions of a PRD in the form the shipped `idea-to-prd` prompt asks for: an entry
+/// starts a line with its identifier (`### Q1: …`) and has a `Blocks: yes` or `Blocks: no` line, both
+/// the same in every language. An entry without a readable marker counts as blocking, so that a
+/// badly written question is never reported as safe to skip.
+pub fn count_open_questions(md: &str) -> OpenQuestions {
+    // identifier → what its marker says
+    let mut entries: BTreeMap<u32, Option<bool>> = BTreeMap::new();
+    let mut current = None;
+    let mut open_fence = None;
+    for line in md.lines() {
+        toggle_fence(&mut open_fence, line);
+        if open_fence.is_some() {
+            continue;
+        }
+        let text = plain(line);
+        if let Some(id) = question_id(&text) {
+            entries.entry(id).or_default();
+            current = Some(id);
+        } else if let (Some(id), Some(blocks)) = (current, blocks_marker(&text)) {
+            let marker = entries.entry(id).or_default();
+            *marker = Some(blocks || *marker == Some(true));
+        }
+    }
+    OpenQuestions {
+        open_questions: entries.len(),
+        blocking_questions: entries.values().filter(|m| **m != Some(false)).count(),
+    }
 }
 
 #[cfg(test)]
@@ -1111,5 +1190,111 @@ no boxes here
         assert_eq!(via_any.tasks.len(), 5);
         assert_eq!(parse_plan(PLAN, PlanFormat::Auto).unwrap().tasks.len(), 3);
         assert!(parse_plan(PLAN, PlanFormat::SpecKit).is_err());
+    }
+
+    fn questions(open_questions: usize, blocking_questions: usize) -> OpenQuestions {
+        OpenQuestions {
+            open_questions,
+            blocking_questions,
+        }
+    }
+
+    #[test]
+    fn every_form_of_the_blocks_marker_is_read() {
+        for marker in [
+            "Blocks: no",
+            "blocks: No",
+            "**Blocks:** no",
+            "**Blocks**: no",
+            "**Blocks: no**",
+            "- Blocks: no",
+            "* **Blocks:** no",
+            "`Blocks: no`",
+            "   Blocks: no.",
+            "Blocks: no (US-02 can start)",
+        ] {
+            let no = format!("### Q1: Which format?\n{marker}\n");
+            assert_eq!(count_open_questions(&no), questions(1, 0), "{marker}");
+            let yes = no.replace("No", "Yes").replace(" no", " yes");
+            assert_eq!(count_open_questions(&yes), questions(1, 1), "{marker}");
+        }
+    }
+
+    #[test]
+    fn every_form_of_a_question_identifier_is_read() {
+        for first in [
+            "### Q1: Which format?",
+            "#### Q1 — Which format?",
+            "Q1: Which format?",
+            "Q1. Which format?",
+            "- Q1) Which format?",
+            "- **Q1** Which format?",
+            "**Q1:** Which format?",
+            "1. **Q1** – Which format?",
+            "Q1",
+        ] {
+            let md = format!("{first}\nBlocks: no\n");
+            assert_eq!(count_open_questions(&md), questions(1, 0), "{first}");
+        }
+    }
+
+    #[test]
+    fn questions_are_counted_once_each_whatever_the_language() {
+        let md = "# P
+
+Format daty [OPEN Q1], limit [OPEN Q2].
+Q2: see the last section.
+
+## Otwarte pytania
+### Q1: Jaki format?
+Dlaczego to ważne: eksport.
+Blocks: yes — US-01
+
+### Q2: Jaki limit?
+Blocks: no
+
+### Q10: Kto może kasować?
+Blocks: yes
+";
+        assert_eq!(count_open_questions(md), questions(3, 2));
+    }
+
+    #[test]
+    fn a_question_without_a_readable_marker_counts_as_blocking() {
+        for md in [
+            "### Q1: Which format?\n",
+            "### Q1: Which format?\nIt blocks US-01.\n",
+            "### Q1: Which format?\nBlocks: US-01\n",
+            "### Q1: Which format?\nBlocks: nothing yet\n",
+        ] {
+            assert_eq!(count_open_questions(md), questions(1, 1), "{md}");
+        }
+    }
+
+    #[test]
+    fn a_later_no_does_not_clear_a_yes() {
+        let md = "### Q1: Which format?\nBlocks: yes\n\n## Summary\nQ1: see above.\nBlocks: no\n";
+        assert_eq!(count_open_questions(md), questions(1, 1));
+    }
+
+    #[test]
+    fn text_that_only_looks_like_a_question_is_not_counted() {
+        let md = "# P
+
+Q1 2027 is the target.
+Q3revenue and QA, Quality: high.
+Settled, see [OPEN Q4].
+| Q1 | 100 users |
+```
+Q5: inside a code sample
+Blocks: yes
+```
+Blocks: yes
+";
+        assert_eq!(count_open_questions(md), questions(0, 0));
+        assert_eq!(
+            count_open_questions("# P\n\n## Open questions\nNone.\n"),
+            questions(0, 0)
+        );
     }
 }

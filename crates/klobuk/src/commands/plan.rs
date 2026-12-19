@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use klobuk_core::config::PlannerCfg;
-use klobuk_core::plan::IgnoredCheckboxes;
+use klobuk_core::plan::{count_open_questions, IgnoredCheckboxes, OpenQuestions};
 use klobuk_core::*;
 use klobuk_runtime::llm::{planner_from_config, Structured, StructuredRequest};
 use serde::Serialize;
@@ -28,6 +28,9 @@ struct DryRun {
     ignored_checkboxes: Vec<IgnoredCheckboxes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prd_path: Option<String>,
+    /// `plan new` only: what the PRD leaves open.
+    #[serde(flatten)]
+    questions: Option<OpenQuestions>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +46,8 @@ struct ImportResult {
     prd_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_usd: Option<f64>,
+    #[serde(flatten)]
+    questions: Option<OpenQuestions>,
 }
 
 pub fn run(cli: &Cli, cmd: &PlanCmd) -> Result<Rendered, AppError> {
@@ -82,9 +87,35 @@ fn ignored_notes(ignored: &[IgnoredCheckboxes]) -> String {
         .collect()
 }
 
-fn dry_run_view(plan: &ParsedPlan, prd_path: Option<String>) -> Result<Rendered, AppError> {
+/// Asks the owner to deal with the PRD's open questions before the loop starts the tasks; empty when
+/// it has none.
+fn questions_note(questions: OpenQuestions, prd_path: &str) -> String {
+    let OpenQuestions {
+        open_questions,
+        blocking_questions,
+    } = questions;
+    if open_questions == 0 {
+        return String::new();
+    }
+    let answer = if blocking_questions > 0 {
+        " and answer the blocking one(s)"
+    } else {
+        ""
+    };
+    format!(
+        "\nnote: the PRD has {open_questions} open question(s), {blocking_questions} blocking. Read {prd_path}{answer} before you start the loop."
+    )
+}
+
+/// `prd` is the PRD path and its open questions: `plan new` has them, `plan import` does not.
+fn dry_run_view(plan: &ParsedPlan, prd: Option<(String, OpenQuestions)>) -> Result<Rendered, AppError> {
+    let note = prd
+        .as_ref()
+        .map(|(path, questions)| questions_note(*questions, path))
+        .unwrap_or_default();
+    let (prd_path, questions) = prd.unzip();
     let text = format!(
-        "{}\n{}\n{}{}",
+        "{}\n{}\n{}{}{note}",
         plan.title,
         plan.goal.as_deref().unwrap_or(""),
         plan.tasks
@@ -105,6 +136,7 @@ fn dry_run_view(plan: &ParsedPlan, prd_path: Option<String>) -> Result<Rendered,
             tasks: plan.tasks.clone(),
             ignored_checkboxes: plan.ignored.clone(),
             prd_path,
+            questions,
         },
         text,
     )
@@ -183,6 +215,7 @@ fn create_from_plan(
         slug: None,
         prd_path: None,
         cost_usd: None,
+        questions: None,
     })
 }
 
@@ -384,6 +417,8 @@ fn step_error(
 struct Staged {
     slug: String,
     prd_path: String,
+    /// Of the PRD in `prd.md`; none when no stage wrote one.
+    questions: OpenQuestions,
     cost: f64,
     last: Value,
 }
@@ -405,6 +440,7 @@ fn run_stages(
     let mut cost = 0.0;
     let mut dir: Option<(String, PathBuf)> = None;
     let mut prd_path = String::new();
+    let mut questions = OpenQuestions::default();
     let mut last = Value::Null;
     for (i, stage) in method.stages.iter().enumerate() {
         let request = StructuredRequest {
@@ -438,6 +474,7 @@ fn run_stages(
         let markdown = out.output.get("prd_markdown").and_then(Value::as_str);
         if let Some(md) = markdown {
             std::fs::write(plan_dir.join("prd.md"), md)?;
+            questions = count_open_questions(md);
         }
         if prd_path.is_empty() || markdown.is_some() {
             let shown = if markdown.is_some() {
@@ -456,6 +493,7 @@ fn run_stages(
     Ok(Staged {
         slug,
         prd_path,
+        questions,
         cost,
         last,
     })
@@ -477,25 +515,28 @@ fn new(
     let Staged {
         slug,
         prd_path,
+        questions,
         cost,
         last,
     } = run_stages(llm.as_ref(), &ctx.root, cfg, &method, &idea, slug)?;
     let plan = tasks_from_value(&last)?;
     if dry_run {
-        return dry_run_view(&plan, Some(prd_path));
+        return dry_run_view(&plan, Some((prd_path, questions)));
     }
     let mut res = create_from_plan(&ctx, &plan, &format!("plan:{slug}"), no_epic)?;
     res.slug = Some(slug.clone());
     res.prd_path = Some(prd_path.clone());
     res.cost_usd = Some(cost);
+    res.questions = Some(questions);
     let text = format!(
-        "plan `{slug}`: PRD at {prd_path}; {} issue(s) created, {} skipped{}; llm cost ${cost:.3}",
+        "plan `{slug}`: PRD at {prd_path}; {} issue(s) created, {} skipped{}; llm cost ${cost:.3}{}",
         res.created.len(),
         res.skipped.len(),
         res.epic
             .as_ref()
             .map(|e| format!(", epic {e}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        questions_note(questions, &prd_path)
     );
     Rendered::new(&res, text)
 }

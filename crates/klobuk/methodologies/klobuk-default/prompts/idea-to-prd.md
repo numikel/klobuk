@@ -38,7 +38,7 @@ For a change to an existing system:
 11. Constraints and compatibility: formats, interfaces, files and behaviour that must keep working, and data that must be migrated, each with its source.
 12. Non-goals: what this increment deliberately does not do, one line each with the reason; ideas for later increments belong here.
 13. Settled by sources: each detail you settled from the repository, with its source.
-14. Open questions: Q1, Q2 … each with the question, why it matters, the options you can see (if any), whether it blocks and what it blocks (story or requirement), and a note that the owner answers it.
+14. Open questions: Q1, Q2 … each with the question, why it matters, the options you can see (if any), whether it blocks and what it blocks (story or requirement), and a note that the owner answers it. A program counts them, so keep this form, one entry per question and no table: a heading `### Q1: <the question>`, then a line of its own that is exactly `Blocks: yes` or `Blocks: no`, then the rest. Write that line in English whatever the language of the PRD.
 
 For a new product, replace sections 1–3 with Problem (the specific pain: who, in what situation, at what cost, and the insight behind the idea) and Users (one primary user and the moment they reach for the product). Requirements carry no [new], [modified], [removed] or [preserved] tags, and Constraints lists only what the idea or a source states.
 
@@ -59,7 +59,7 @@ Check the PRD before you return it and fix whatever fails:
 - Every detail is stated in the idea, carries a source, or is marked as an open question; you answered no open question yourself.
 - Every user story has a priority, an independent test and Given / When / Then scenarios; every requirement points to a story; every goal is checkable.
 - For a change to an existing system, the paths in Current system and Constraints exist (Glob) and the preserved behaviours are named.
-- Every open question says whether it blocks and what.
+- Every open question has its `### Q1:` heading and its `Blocks: yes` or `Blocks: no` line, and says what it blocks.
 - No new technology is chosen without the idea or a source.
 </check_before_returning>
 
