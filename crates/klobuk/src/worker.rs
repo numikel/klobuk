@@ -304,6 +304,11 @@ fn session_silent(root: &Path, run: &Run) -> bool {
     }
 }
 
+/// The session of `id` was found silent and is not yet given up on.
+pub(crate) fn is_marked_silent(root: &Path, id: &IssueId) -> bool {
+    report_dir(root, id).join("silent").exists()
+}
+
 /// What a command says when the pane it would send to is not there.
 fn not_delivered(id: &IssueId, e: RuntimeError) -> AppError {
     match e {

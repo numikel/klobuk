@@ -549,7 +549,9 @@ pub fn select(state: &mut State, snap: &Snapshot, id: &IssueId) {
 
 /// `asking` for a blocked run, `merge failed` for a failed or blocked merge item, else the status.
 fn state_label(snap: &Snapshot, issue: &Issue) -> String {
-    if snap
+    if let Some(n) = snap.reply_need(&issue.id) {
+        format!("waits for you: {}", n.text)
+    } else if snap
         .run_for(&issue.id)
         .is_some_and(|r| r.state == RunState::Blocked)
     {

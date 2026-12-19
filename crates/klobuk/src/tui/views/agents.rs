@@ -204,7 +204,9 @@ fn entry<'a>(snap: &'a Snapshot, run: &'a Run) -> Entry<'a> {
     };
     // A blocked run is asking; a reviewer reviews, unless its run has gone wrong (then the run state
     // says so, as it does for a worker).
+    let stopped = snap.reply_need(&run.issue_id);
     let state = match run.state {
+        RunState::Blocked if stopped.is_some() => "waits for you".to_string(),
         RunState::Blocked => "asking".to_string(),
         s if reviewer && !run_needs_you(s) => "reviewing".to_string(),
         s => s.to_string(),
@@ -220,6 +222,8 @@ fn entry<'a>(snap: &'a Snapshot, run: &'a Run) -> Entry<'a> {
             task.push_str(&format!(" · r{round}"));
         }
         task
+    } else if let Some(n) = stopped {
+        format!("{} · a reply: {own}", n.text)
     } else {
         own.to_string()
     };
@@ -246,7 +250,9 @@ fn activity(snap: &Snapshot, run: &Run) -> String {
         let since = snap
             .needs_you
             .iter()
-            .find(|n| n.issue == run.issue_id && n.source == NeedSource::BlockedRun)
+            .find(|n| {
+                n.issue == run.issue_id && matches!(n.source, NeedSource::BlockedRun | NeedSource::Reply(_))
+            })
             .map(|n| n.since.as_str())
             .or(run.last_seen_at.as_deref())
             .unwrap_or(&run.started_at);

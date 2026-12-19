@@ -305,6 +305,7 @@ fn the_reminders_and_the_snapshot_agree_on_what_waits_for_the_human() {
                 let kind = match &n.source {
                     NeedSource::BlockedRun => WaitKind::RunBlocked,
                     NeedSource::Question(_) => WaitKind::Question,
+                    NeedSource::Reply(_) => WaitKind::RunBlocked,
                     NeedSource::Run(RunState::Failed) => WaitKind::RunFailed,
                     NeedSource::Run(RunState::Stalled) => WaitKind::RunStalled,
                     NeedSource::Run(_) => WaitKind::RunOverBudget,
@@ -699,4 +700,33 @@ fn a_runtime_that_never_answered_stays_unknown_until_it_has_failed_enough() {
     let down = (1..RUNTIME_DOWN_AFTER).fold(once, |st, _| st.observe(Some(Err("x".into()))));
     assert_eq!(down.ok, Some(false));
     assert_eq!(down.observe(None), down, "a skipped probe changes nothing");
+}
+
+#[test]
+fn an_unknown_reading_is_not_measured_without_a_session_and_a_problem_with_a_silent_one() {
+    use crate::tui::snapshot::limits_words;
+    use klobuk_core::limits::{Reading, Source, Window};
+
+    let cfg = klobuk_core::config::LimitsCfg::default();
+    let now = 100_000;
+    let reading = Reading {
+        five_hour: Some(Window {
+            used_percentage: 33.0,
+            resets_at: now - 1,
+            observed_at: now - 360,
+            source: Source::Session,
+        }),
+        seven_day: None,
+    };
+    let line = crate::ctx::limits_line(Some(&reading), &cfg, now, None);
+    assert!(line.text.starts_with("limits: unknown"), "{}", line.text);
+    let idle = limits_words(line.clone(), Some(&reading), false, &[], now);
+    assert_eq!(
+        idle.text,
+        "limits: not measured, no session is running (last: 5-hour 33%, 6 min ago)"
+    );
+    let silent: IssueId = "asf-3".parse().unwrap();
+    let broken = limits_words(line.clone(), Some(&reading), true, &[silent], now);
+    assert!(broken.text.starts_with("limits: unknown"), "{}", broken.text);
+    assert!(broken.text.contains("no report from asf-3"), "{}", broken.text);
 }

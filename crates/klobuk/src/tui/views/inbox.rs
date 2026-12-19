@@ -17,10 +17,9 @@ use ratatui::Frame;
 
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
-use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
-    age, answer_blocked, first_line, fit, move_selection, parse_time, reply_input, text_width, trunc, Need,
-    NeedSource, Snapshot,
+    age, answer_blocked, answer_question, first_line, fit, move_selection, parse_time, reply_input,
+    stopped_reply_input, text_width, trunc, Need, NeedSource, Snapshot,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -151,6 +150,12 @@ fn posted_for(c: &Comment, since: &str) -> bool {
 fn need_comment<'a>(snap: &'a Snapshot, need: &Need) -> Option<&'a Comment> {
     match need.source {
         NeedSource::Question(id) => snap.questions.iter().chain(&snap.inbox).find(|c| c.id == id),
+        NeedSource::Reply(id) => snap
+            .questions
+            .iter()
+            .chain(&snap.blockers)
+            .chain(&snap.inbox)
+            .find(|c| c.id == id),
         _ => snap
             .blockers
             .iter()
@@ -359,6 +364,8 @@ pub fn summarize(snap: &Snapshot, need: &Need) -> Summary {
 fn need_kind(need: &Need) -> &'static str {
     match need.source {
         NeedSource::BlockedRun | NeedSource::Question(_) => "QUESTION",
+        NeedSource::Reply(_) if need.label == "question" => "QUESTION",
+        NeedSource::Reply(_) => "BLOCKER",
         NeedSource::Run(_) | NeedSource::Merge(_) => "BLOCKER",
     }
 }
@@ -379,6 +386,11 @@ fn hint_parts(snap: &Snapshot, need: &Need) -> Vec<Part> {
             Some(Part::Key("a", "answer")),
         ],
         NeedSource::Question(_) => vec![enter("full question"), Some(Part::Key("a", "answer"))],
+        NeedSource::Reply(_) => vec![
+            enter("full comment"),
+            Some(Part::Key("a", "reply")),
+            Some(Part::Text("the worker goes on after it")),
+        ],
         NeedSource::Run(RunState::Stalled) => vec![
             enter("full comment"),
             Some(Part::Key("a", "answer")),
@@ -401,7 +413,10 @@ fn hint_parts(snap: &Snapshot, need: &Need) -> Vec<Part> {
 /// The key that handles `need` here, for the message a wrong key gets.
 fn takes(need: &Need) -> &'static str {
     match need.source {
-        NeedSource::BlockedRun | NeedSource::Question(_) | NeedSource::Run(RunState::Stalled) => "a answer",
+        NeedSource::BlockedRun
+        | NeedSource::Question(_)
+        | NeedSource::Reply(_)
+        | NeedSource::Run(RunState::Stalled) => "a answer",
         NeedSource::Run(RunState::OverBudget) => "x in the Now view (abort)",
         NeedSource::Run(_) | NeedSource::Merge(_) => "v verify again",
     }
@@ -777,11 +792,8 @@ fn answer(snap: &Snapshot, row: &Row) -> Action {
             NeedSource::BlockedRun | NeedSource::Run(RunState::Stalled) => {
                 Action::OpenAnswer(n.issue.clone())
             }
-            NeedSource::Question(question) => Action::OpenInput {
-                prompt: format!("answer {} (#{question})", n.issue),
-                buf: String::new(),
-                target: InputTarget::Answer(n.issue.clone(), question),
-            },
+            NeedSource::Question(question) => answer_question(snap, n.issue.clone(), question),
+            NeedSource::Reply(_) => stopped_reply_input(n.issue.clone()),
             _ => Action::Status(format!(
                 "{}: a answers a question; this row takes {}",
                 n.issue,

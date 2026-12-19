@@ -63,10 +63,23 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
         }
         RunCmd::List => {
             let runs = Worker::new(&ctx)?.list()?;
+            let asks = super::remind::owner_asks(&ctx.store, &runs)?;
             let text = if runs.is_empty() {
                 "no runs".to_string()
             } else {
-                runs.iter().map(worker::run_line).collect::<Vec<_>>().join("\n")
+                runs.iter()
+                    .map(|r| {
+                        let mut line = worker::run_line(r);
+                        if asks.contains_key(&r.issue_id) && r.state == RunState::Blocked {
+                            line.push_str(&format!(
+                                "\n    waits for you: `klobuk run reply {} \"<text>\"`; the worker goes on after it",
+                                r.issue_id
+                            ));
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             Rendered::new(&runs, text)
         }

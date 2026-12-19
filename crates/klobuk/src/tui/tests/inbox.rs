@@ -1147,3 +1147,74 @@ mod settled {
         nothing_is_left(&mut a, &ctx);
     }
 }
+
+// ---- a worker that stopped and waits for a reply ----------------------------------------------
+
+fn stopped_desk(kind: CommentType) -> Snapshot {
+    let mut s = desk(vec![issue("asf-7", "Needs a tool", Status::InProgress)]);
+    let asked = at(
+        comment("asf-7", kind, "ffmpeg is missing"),
+        9,
+        "2026-11-06T11:50:00Z",
+    );
+    s.runs
+        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+    s.owner_asks.insert(
+        "asf-7".parse().unwrap(),
+        crate::commands::remind::Ask {
+            comment: 9,
+            question: kind == CommentType::Question,
+            reason: "ffmpeg is missing".into(),
+        },
+    );
+    if kind == CommentType::Question {
+        s.questions.push(asked);
+    } else {
+        s.blockers.push(asked);
+    }
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    s
+}
+
+#[test]
+fn a_stopped_worker_is_one_row_that_says_why_and_how_to_reply() {
+    for kind in [CommentType::Blocker, CommentType::Question] {
+        let s = stopped_desk(kind);
+        assert_eq!(s.needs_you.len(), 1, "{kind:?}: {:?}", s.needs_you);
+        assert_eq!(s.needs_you[0].source, crate::tui::snapshot::NeedSource::Reply(9));
+        let shown = render_to_text(&view_of(s), 120, 30);
+        assert!(shown.contains("ffmpeg is missing"), "{shown}");
+        assert!(shown.contains("the worker goes on after it"), "{shown}");
+    }
+}
+
+#[test]
+fn a_on_a_stopped_worker_opens_the_reply() {
+    let s = stopped_desk(CommentType::Blocker);
+    let Action::OpenInput { prompt, target, .. } =
+        crate::tui::snapshot::answer_blocked(&s, "asf-7".parse().unwrap())
+    else {
+        panic!("a reply line");
+    };
+    assert!(prompt.contains("reply to asf-7"), "{prompt}");
+    assert_eq!(target, InputTarget::Reply("asf-7".parse().unwrap()));
+}
+
+#[test]
+fn a_on_a_question_opens_the_dialog_window_only_while_the_worker_shows_one() {
+    use crate::tui::snapshot::answer_question;
+    let id: IssueId = "asf-7".parse().unwrap();
+    let mut s = desk(vec![issue("asf-7", "Needs a path", Status::InProgress)]);
+    s.questions.push(at(
+        comment("asf-7", CommentType::Question, "SCOPE: a.rs because x"),
+        4,
+        "2026-11-06T11:50:00Z",
+    ));
+    let Action::OpenInput { prompt, .. } = answer_question(&s, id.clone(), 4) else {
+        panic!("no dialog: a typed answer");
+    };
+    assert!(prompt.contains("does not change the scope"), "{prompt}");
+    s.runs
+        .push(run_at("asf-7", RunState::Blocked, "2026-11-06T11:30:00Z"));
+    assert_eq!(answer_question(&s, id.clone(), 4), Action::OpenAnswer(id));
+}

@@ -216,6 +216,7 @@ fn banner_line(needs: &[Need], width: usize, theme: &Theme) -> Line<'static> {
         Some(n) => {
             let prefix = match n.source {
                 NeedSource::Question(_) => format!("{mark} {} asks: ", n.issue),
+                NeedSource::Reply(_) => format!("{mark} {} waits for your reply: ", n.issue),
                 _ => format!("{mark} {} {}: ", n.issue, n.label),
             };
             let left = room.saturating_sub(super::snapshot::text_width(&prefix)).max(1);

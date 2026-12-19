@@ -146,7 +146,13 @@ fn questions_waiting(ctx: &Ctx) -> Result<usize, AppError> {
     {
         n += unanswered_questions(&ctx.store.comments(&issue.id)?).len();
     }
-    Ok(n + blocked_runs(ctx.store.runs(None, true)?.iter().map(|r| r.state)))
+    let runs = ctx.store.runs(None, true)?;
+    // a stopped worker that asked is counted with its question already
+    let counted = remind::owner_asks(&ctx.store, &runs)?
+        .values()
+        .filter(|a| a.question)
+        .count();
+    Ok(n + blocked_runs(runs.iter().map(|r| r.state)) - counted)
 }
 
 /// One thing the idle loop waits for the owner on.
@@ -156,12 +162,15 @@ pub struct OwnerWait {
     pub kind: WaitKind,
     /// A few plain words on why (a question's text, a merge error); may be empty.
     pub reason: String,
+    /// The worker ended its turn: a reply (`klobuk run reply`) is what it waits for.
+    pub reply: bool,
 }
 
 impl OwnerWait {
     /// What the pulse, the TUI header and the notice call it.
     fn what(&self) -> &'static str {
         match self.kind {
+            WaitKind::RunBlocked if self.reply => "waits for your reply",
             WaitKind::Question => "question",
             WaitKind::RunBlocked => "worker waits for input",
             WaitKind::RunStalled => "worker stalled",
@@ -175,10 +184,17 @@ impl OwnerWait {
     }
 
     fn line(&self) -> String {
-        match self.reason.as_str() {
+        let mut line = match self.reason.as_str() {
             "" => format!("{}: {}", self.issue, self.what()),
             r => format!("{}: {} — {r}", self.issue, self.what()),
+        };
+        if self.reply {
+            let id = &self.issue;
+            line.push_str(&format!(
+                " (`klobuk run reply {id} \"<text>\"`; the worker goes on after it)"
+            ));
         }
+        line
     }
 }
 
@@ -191,6 +207,8 @@ fn owner_waits(ctx: &Ctx) -> Result<Vec<OwnerWait>, AppError> {
         .into_iter()
         .filter(|w| w.kind != WaitKind::Blocker)
         .map(|w| OwnerWait {
+            // a stopped worker's run takes the key of the comment it waits on
+            reply: w.kind == WaitKind::RunBlocked && !w.key.starts_with("run:"),
             issue: w.issue,
             kind: w.kind,
             reason: w.reason,
@@ -1298,6 +1316,7 @@ mod tests {
 
     fn asks(n: u32) -> OwnerWait {
         OwnerWait {
+            reply: false,
             issue: id(n),
             kind: WaitKind::Question,
             reason: "which crate?".into(),
@@ -1608,6 +1627,7 @@ mod tests {
         );
         // a new reason on the same issue and kind is not news, a new issue is
         let same = [OwnerWait {
+            reply: false,
             reason: "another text".into(),
             ..asks(7)
         }];
@@ -1628,6 +1648,7 @@ mod tests {
             WaitKind::MergeBlocked,
         ] {
             let w = OwnerWait {
+                reply: false,
                 issue: id(7),
                 kind,
                 reason: String::new(),

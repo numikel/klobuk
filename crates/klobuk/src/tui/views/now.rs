@@ -27,8 +27,8 @@ use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
-    age, first_line, fit, money, move_selection, offset_of, parse_time, text_width, trunc, wrap_text,
-    LoopInfo, Need, NeedSource, Snapshot,
+    age, answer_question, first_line, fit, money, move_selection, offset_of, parse_time, stopped_reply_input,
+    text_width, trunc, wrap_text, LoopInfo, Need, NeedSource, Snapshot,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -367,6 +367,7 @@ fn wait_kind(source: &NeedSource) -> WaitKind {
     match source {
         NeedSource::BlockedRun => WaitKind::RunBlocked,
         NeedSource::Question(_) => WaitKind::Question,
+        NeedSource::Reply(_) => WaitKind::RunBlocked,
         NeedSource::Run(RunState::Failed) => WaitKind::RunFailed,
         NeedSource::Run(RunState::Stalled) => WaitKind::RunStalled,
         NeedSource::Run(_) => WaitKind::RunOverBudget,
@@ -775,7 +776,7 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
             Some(r) => r.issue().map_or(Action::None, |i| Action::Focus(i.clone())),
             None => Action::None,
         },
-        KeyCode::Char('a') => answer(row),
+        KeyCode::Char('a') => answer(snap, row),
         KeyCode::Char('v') => verify(row),
         KeyCode::Char('r') => retry(row),
         KeyCode::Char('x') => abort(row),
@@ -823,15 +824,12 @@ fn explain_loop(snap: &Snapshot) -> Action {
 
 /// `a`: a blocked or stalled worker gets the answer overlay (a reply moves a stalled run back to
 /// working), a QUESTION comment a typed answer.
-fn answer(row: Option<NowRow>) -> Action {
+fn answer(snap: &Snapshot, row: Option<NowRow>) -> Action {
     match row {
         Some(NowRow::Need(n)) => match n.source {
             NeedSource::BlockedRun | NeedSource::Run(RunState::Stalled) => Action::OpenAnswer(n.issue),
-            NeedSource::Question(question) => Action::OpenInput {
-                prompt: format!("answer {} (#{question})", n.issue),
-                buf: String::new(),
-                target: InputTarget::Answer(n.issue, question),
-            },
+            NeedSource::Question(question) => answer_question(snap, n.issue, question),
+            NeedSource::Reply(_) => stopped_reply_input(n.issue),
             _ => Action::Status(format!(
                 "{}: a answers a question; this row takes {}",
                 n.issue,

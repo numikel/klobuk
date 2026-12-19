@@ -8,6 +8,7 @@ use std::path::Path;
 
 use klobuk_core::config::GateWhen;
 use klobuk_core::config_edit::{editable_keys, lookup};
+use klobuk_core::limits::{Reading, Window, WindowKind};
 pub use klobuk_core::remind::Act;
 use klobuk_core::remind::{self, EventIndex, Wait, WaitInput, WaitKind};
 use klobuk_core::*;
@@ -20,11 +21,12 @@ use time::{OffsetDateTime, UtcOffset};
 use super::app::Action;
 use super::overlays::InputTarget;
 use super::theme::Mark;
+use crate::commands::remind::{one_wait_per_ask, owner_asks, Ask};
 use crate::commands::repo::{uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{read_gate_live, GateLive, FIX_SENT_BACK};
+use crate::worker::{is_marked_silent, read_gate_live, GateLive, FIX_SENT_BACK};
 
 /// The event the merge queue appends when a review round starts (`commands/merge.rs`); its payload
 /// carries the `round` number.
@@ -92,6 +94,8 @@ impl RuntimeState {
 /// Everything the TUI shows, loaded in one pass ([`load_snapshot`]).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
+    /// The runs that wait for a reply because their worker stopped, by issue.
+    pub owner_asks: BTreeMap<IssueId, Ask>,
     pub repo_name: String,
     pub branch: String,
     /// `None` = no probe has answered yet, `Some(true)` = up, `Some(false)` = [`RUNTIME_DOWN_AFTER`]
@@ -204,11 +208,19 @@ impl LoopInfo {
 }
 
 impl Snapshot {
+    /// The row of a stopped worker of `id` that waits for a reply.
+    pub fn reply_need(&self, id: &IssueId) -> Option<&Need> {
+        self.needs_you
+            .iter()
+            .find(|n| &n.issue == id && matches!(n.source, NeedSource::Reply(_)))
+    }
+
     /// What `stuck` waits for, in a few words: the oldest thing that needs the human.
     fn stuck_waiting(&self) -> Option<String> {
         let n = self.needs_you.first()?;
         Some(match n.source {
             NeedSource::Question(_) | NeedSource::BlockedRun => format!("{} waits for your answer", n.issue),
+            NeedSource::Reply(_) => format!("{} waits for your reply", n.issue),
             _ => format!("{} {}", n.issue, n.label),
         })
     }
@@ -496,6 +508,8 @@ pub enum NeedSource {
     Question(i64),
     /// A run in `failed`, `stalled` or `over_budget`.
     Run(RunState),
+    /// A worker that ended its turn and waits for a reply to this comment (its id).
+    Reply(i64),
     /// A merge item in `failed` or `blocked`.
     Merge(MergeState),
 }
@@ -519,12 +533,65 @@ pub fn first_line(s: &str) -> Option<&str> {
     s.lines().map(str::trim).find(|l| !l.is_empty())
 }
 
+/// What an unknown reading means: with no worker or reviewer turn in progress nothing can report, so
+/// it is said as "not measured"; a session that should report and does not is named as the problem.
+pub(crate) fn limits_words(
+    mut line: LimitsLine,
+    reading: Option<&Reading>,
+    in_turn: bool,
+    silent: &[IssueId],
+    now: i64,
+) -> LimitsLine {
+    if !line.text.starts_with("limits: unknown") {
+        return line;
+    }
+    if !silent.is_empty() {
+        let ids: Vec<&str> = silent.iter().map(IssueId::as_str).collect();
+        line.text.push_str(&format!(
+            " · no report from {} (its session runs without the factory settings?)",
+            ids.join(", ")
+        ));
+    } else if !in_turn {
+        let windows: Vec<(WindowKind, Window)> = reading
+            .into_iter()
+            .flat_map(|r| {
+                [
+                    (WindowKind::FiveHour, r.five_hour),
+                    (WindowKind::Weekly, r.seven_day),
+                ]
+            })
+            .filter_map(|(kind, w)| Some((kind, w?)))
+            .collect();
+        let last = match windows.iter().map(|(_, w)| w.observed_at).max() {
+            Some(at) => {
+                let used: Vec<String> = windows
+                    .iter()
+                    .map(|(kind, w)| format!("{} {:.0}%", kind.label(), w.used_percentage))
+                    .collect();
+                let age = serve_pulse::fmt_age((now - at).max(0));
+                format!("last: {}, {age} ago", used.join(" · "))
+            }
+            None => "no reading yet".to_string(),
+        };
+        line.text = format!("limits: not measured, no session is running ({last})");
+        line.shorter = vec!["limits: not measured".to_string()];
+    }
+    line
+}
+
 /// The row `w` makes in NEEDS YOU, with the words the TUI shows when the wait has no text of its own;
 /// `None` for a wait that no key acts on (a blocked issue).
 fn need_of(w: Wait) -> Option<Need> {
     let act = w.act?;
     let (source, label, fallback) = match w.waiting.kind {
-        WaitKind::RunBlocked => (NeedSource::BlockedRun, "question", "waiting for your answer"),
+        WaitKind::RunBlocked => match w.comment {
+            // the key of a stopped worker's wait names the kind of its comment
+            Some(id) if w.waiting.key.starts_with("blocker:") => {
+                (NeedSource::Reply(id), "blocker", "waits for your reply")
+            }
+            Some(id) => (NeedSource::Reply(id), "question", "waits for your reply"),
+            None => (NeedSource::BlockedRun, "question", "waiting for your answer"),
+        },
         WaitKind::Question => (NeedSource::Question(w.comment?), "question", "(empty question)"),
         WaitKind::RunFailed => (
             NeedSource::Run(RunState::Failed),
@@ -585,7 +652,10 @@ pub fn compute_needs(snap: &Snapshot) -> Vec<Need> {
         index: &index,
     });
     let mut rows: Vec<Need> = Vec::new();
-    for need in waits.into_iter().filter_map(need_of) {
+    for need in one_wait_per_ask(waits, &snap.owner_asks)
+        .into_iter()
+        .filter_map(need_of)
+    {
         match rows.iter_mut().find(|r| r.issue == need.issue) {
             None => rows.push(need),
             Some(row) => row.since = row.since.clone().min(need.since),
@@ -716,10 +786,47 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 
 /// `a` on a row of an issue: the answer overlay for a blocked run; anything else says why not.
 pub fn answer_blocked(snap: &Snapshot, id: IssueId) -> Action {
-    if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
+    if snap.reply_need(&id).is_some() {
+        stopped_reply_input(id)
+    } else if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
         Action::OpenAnswer(id)
     } else {
         Action::Status(format!("{id} has no blocked run to answer"))
+    }
+}
+
+/// `a` on a stopped worker: the reply that makes it go on.
+pub fn stopped_reply_input(id: IssueId) -> Action {
+    Action::OpenInput {
+        prompt: format!("reply to {id} (the worker goes on after it)"),
+        buf: String::new(),
+        target: InputTarget::Reply(id),
+    }
+}
+
+/// `a` on a QUESTION: the answer window while its worker shows a dialog, the reply when the worker
+/// stopped, else a typed answer. Typed text never changes the scope of a `SCOPE:` request.
+pub fn answer_question(snap: &Snapshot, id: IssueId, question: i64) -> Action {
+    if snap.reply_need(&id).is_some() {
+        return stopped_reply_input(id);
+    }
+    if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
+        return Action::OpenAnswer(id);
+    }
+    let scope = snap
+        .questions
+        .iter()
+        .chain(&snap.inbox)
+        .any(|c| c.id == question && c.body.trim_start().starts_with("SCOPE:"));
+    let note = if scope {
+        "; typed text does not change the scope"
+    } else {
+        ""
+    };
+    Action::OpenInput {
+        prompt: format!("answer {id} (#{question}{note})"),
+        buf: String::new(),
+        target: InputTarget::Answer(id, question),
     }
 }
 
@@ -957,7 +1064,40 @@ pub fn load_snapshot(
     // shortcut: one `git status` per refresh; cache it when a large repository makes the refresh lag.
     // A failed check shows no warning: `klobuk repo doctor` says why.
     let uncommitted = uncommitted(&ctx.root, cfg, &issues).ok().flatten();
+    let owner_asks = owner_asks(store, &runs)?;
+    // the comment a stopped worker waits on may be older than the issue's newest BLOCKER
+    for (issue, ask) in &owner_asks {
+        if !ask.question && !blockers.iter().any(|c| c.id == ask.comment) {
+            blockers.extend(store.comments(issue)?.into_iter().find(|c| c.id == ask.comment));
+        }
+    }
+    let silent: Vec<IssueId> = runs
+        .iter()
+        .filter(|r| is_marked_silent(&ctx.root, &r.issue_id))
+        .map(|r| r.issue_id.clone())
+        .collect();
+    let in_turn = runs.iter().any(|r| {
+        matches!(
+            r.state,
+            RunState::Starting | RunState::Working | RunState::Finishing
+        )
+    });
+    let reading = limits_path().and_then(|p| read_limits(&p));
+    let unix = time::OffsetDateTime::now_utc().unix_timestamp();
+    let limits = limits_words(
+        limits_line(
+            reading.as_ref(),
+            &cfg.limits,
+            unix,
+            limits_path().and_then(|p| last_failure(&p)),
+        ),
+        reading.as_ref(),
+        in_turn,
+        &silent,
+        unix,
+    );
     let mut snap = Snapshot {
+        owner_asks,
         repo_name: ctx
             .root
             .file_name()
@@ -998,12 +1138,7 @@ pub fn load_snapshot(
         detail: None,
         pane_preview: None,
         serve: None,
-        limits: Some(limits_line(
-            limits_path().and_then(|p| read_limits(&p)).as_ref(),
-            &cfg.limits,
-            time::OffsetDateTime::now_utc().unix_timestamp(),
-            limits_path().and_then(|p| last_failure(&p)),
-        )),
+        limits: Some(limits),
         gate_live,
         gates: cfg
             .gates

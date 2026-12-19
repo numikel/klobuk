@@ -5,15 +5,15 @@
 //! Both go through the runtime port's `notify` and the optional `[notify] command`. Only the serve
 //! loop calls this. The decisions are pure and live in `klobuk_core::remind`; this module is the IO.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use klobuk_core::limits::{pause_text, Pause};
-use klobuk_core::remind::{self, EventIndex, WaitInput, WaitKind, Waiting, EVENT_REMINDED};
+use klobuk_core::remind::{self, EventIndex, Wait, WaitInput, WaitKind, Waiting, EVENT_REMINDED};
 use klobuk_core::{
-    AgentRuntime, Comment, CommentType, IssueFilter, IssueId, IssueStore, NewEvent, LANE_HUMAN,
+    AgentRuntime, Comment, CommentType, IssueFilter, IssueId, IssueStore, NewEvent, Run, LANE_HUMAN,
     LANE_ORCHESTRATOR,
 };
 use serde::Serialize;
@@ -23,6 +23,7 @@ use time::OffsetDateTime;
 use crate::ctx::Ctx;
 use crate::output::AppError;
 use crate::tui::app::unanswered_questions;
+use crate::worker::owner_wait_of;
 
 /// How long `[notify] command` may run before it is killed.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -280,6 +281,58 @@ fn deliver(
     })
 }
 
+/// A run whose worker ended its turn: the comment it waits on, and the line that says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ask {
+    pub comment: i64,
+    pub question: bool,
+    pub reason: String,
+}
+
+/// The runs among `runs` that wait for the owner because their worker stopped, by issue.
+pub(crate) fn owner_asks(store: &impl IssueStore, runs: &[Run]) -> Result<BTreeMap<IssueId, Ask>, AppError> {
+    let mut asks = BTreeMap::new();
+    for run in runs {
+        let Some(id) = owner_wait_of(store, run)? else {
+            continue;
+        };
+        if let Some(c) = store.comments(&run.issue_id)?.into_iter().find(|c| c.id == id) {
+            let ask = Ask {
+                comment: id,
+                question: c.kind == CommentType::Question,
+                reason: run.exit_reason.clone().unwrap_or_default(),
+            };
+            asks.insert(run.issue_id.clone(), ask);
+        }
+    }
+    Ok(asks)
+}
+
+/// One wait per comment: the stopped worker's run stands for its QUESTION, carries the comment (so the
+/// views know a reply goes to the worker) and takes the comment's key, so what was announced as a
+/// comment is not announced again as a run.
+pub(crate) fn one_wait_per_ask(waits: Vec<Wait>, asks: &BTreeMap<IssueId, Ask>) -> Vec<Wait> {
+    waits
+        .into_iter()
+        .filter_map(|mut w| {
+            let Some(ask) = asks.get(&w.waiting.issue) else {
+                return Some(w);
+            };
+            match w.waiting.kind {
+                WaitKind::Question if w.comment == Some(ask.comment) => None,
+                WaitKind::RunBlocked => {
+                    let kind = if ask.question { "question" } else { "blocker" };
+                    w.waiting.key = format!("{kind}:{}", ask.comment);
+                    w.waiting.reason = ask.reason.clone();
+                    w.comment = Some(ask.comment);
+                    Some(w)
+                }
+                _ => Some(w),
+            }
+        })
+        .collect()
+}
+
 /// Everything that waits for the human right now, with the time it began to wait and a key that
 /// names this episode: [`remind::waits`] (the rule shared with the TUI) plus the open BLOCKER
 /// comments to the human (announced, never reminded), which the store cannot tell are still open.
@@ -319,6 +372,7 @@ pub(crate) fn collect(ctx: &Ctx, index: &EventIndex, now: OffsetDateTime) -> Res
         blockers: &blockers,
         index,
     });
+    let waits = one_wait_per_ask(waits, &owner_asks(store, &runs)?);
     Ok(waits.into_iter().map(|w| w.waiting).chain(news).collect())
 }
 
@@ -1371,5 +1425,58 @@ mod flow_tests {
             "{got:?}"
         );
         assert_eq!(tick(&fx, &mut state, later(1)), Notices::default());
+    }
+
+    #[test]
+    fn a_worker_that_stopped_for_the_owner_is_one_wait_and_is_announced_once() {
+        let fx = alerting();
+        let id = issue(&fx, "needs a tool", Status::InProgress);
+        let run = run_in(&fx, &id, RunState::Working, None);
+        let author = format!("agent:{id}");
+        let asked = fx
+            .ctx
+            .store
+            .add_comment(&NewComment {
+                issue_id: id.clone(),
+                author,
+                kind: CommentType::Question,
+                to_lane: LANE_HUMAN.into(),
+                body: "install ffmpeg?".into(),
+                reply_to: None,
+            })
+            .unwrap();
+        let mut state = RemindState::new();
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(tick(&fx, &mut state, now).alerts.len(), 1);
+        fx.ctx
+            .store
+            .update_run(
+                &run,
+                &RunPatch {
+                    state: Some(RunState::Blocked),
+                    exit_reason: Some("install ffmpeg?".into()),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: klobuk_core::run::OWNER_WAIT.into(),
+                issue_id: Some(id.clone()),
+                run_id: Some(run),
+                actor: None,
+                payload: serde_json::json!({ "comment_id": asked.id }),
+            })
+            .unwrap();
+        let waits = collect(&fx.ctx, &EventIndex::default(), now).unwrap();
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert_eq!(waits[0].kind, WaitKind::RunBlocked);
+        assert_eq!(
+            tick(&fx, &mut state, now).alerts.len(),
+            0,
+            "announced as the comment already"
+        );
+        assert_eq!(tick(&fx, &mut state, later(60)).reminders.len(), 1);
     }
 }
