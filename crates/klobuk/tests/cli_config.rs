@@ -606,6 +606,18 @@ fn the_commands_of_the_hint_commit_the_change_in_the_shell() {
     assert_ne!(head(&r), before);
     let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
     assert_eq!(res["uncommitted"], Value::Null, "{res}");
+
+    // the Config view of the TUI puts both on one line when they fit
+    let before = head(&r);
+    let res = r.ok(&["config", "set", "scheduler.max_parallel", "5"]);
+    let commands: Vec<&str> = res["uncommitted"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    in_shell(r.path(), &commands.join("; "));
+    assert_ne!(head(&r), before);
 }
 
 #[test]
