@@ -582,6 +582,12 @@ brief of the worker that later picks it up.
 ## Configuration
 
 `klobuk repo init` writes this template to `.factory/config.toml`. Unknown sections are ignored.
+
+Git tracks that file, so commit it after you change it (by hand, with `klobuk config set` or in the
+TUI). Klobuk never commits for you, and with the `local` merge target a branch that changes a file
+you left uncommitted in the main checkout is not merged until you commit or restore it.
+`config set`, `repo doctor`, `run start`, `serve` and the TUI say so and name the commands.
+
 Change the common settings without opening the file:
 
 ```bash

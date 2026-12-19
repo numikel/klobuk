@@ -11,6 +11,7 @@ use klobuk_core::Config;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::repo::{uncommitted, Uncommitted};
 use crate::cli::{Cli, ConfigCmd};
 use crate::ctx::{start_dir, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
@@ -23,7 +24,7 @@ pub fn run(cli: &Cli, cmd: &ConfigCmd) -> Result<Rendered, AppError> {
     }
 }
 
-/// The config file and its text with the BOM dropped and line endings normalised to LF.
+/// The repository root and the config file's text with the BOM dropped and line endings normalised to LF.
 fn read_config(cli: &Cli) -> Result<(PathBuf, String), AppError> {
     let root = git::locate_root(&start_dir(cli)?)?;
     let path = root.join(FACTORY_DIR).join(CONFIG_FILE);
@@ -35,7 +36,7 @@ fn read_config(cli: &Cli) -> Result<(PathBuf, String), AppError> {
     }
     let raw = std::fs::read_to_string(&path)?;
     let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    Ok((path, text))
+    Ok((root, text))
 }
 
 /// The value of the dotted `key` in `config`; `null` for an unset optional such as `worker.model`.
@@ -85,23 +86,41 @@ struct SetView {
     old: Value,
     new: Value,
     note: &'static str,
+    /// Set when git tracks the config file and it differs from the last commit.
+    uncommitted: Option<Uncommitted>,
 }
 
 fn set(cli: &Cli, key: &str, value: &str) -> Result<Rendered, AppError> {
-    let (path, text) = read_config(cli)?;
+    let (root, text) = read_config(cli)?;
     let old = value_of(&Config::from_toml(&text)?, key)?;
     let edited = set_key(&text, key, value)?;
-    let new = value_of(&Config::from_toml(&edited)?, key)?;
-    std::fs::write(&path, edited.as_bytes())?;
+    let config = Config::from_toml(&edited)?;
+    let new = value_of(&config, key)?;
+    let file = format!("{FACTORY_DIR}/{CONFIG_FILE}");
+    std::fs::write(root.join(&file), edited.as_bytes())?;
+    // the file is written: a failed check is said, it does not fail the command
+    let uncommitted = match uncommitted(&root, &config, &[]) {
+        Ok(found) => found
+            .filter(|u| u.files.contains(&file))
+            .and_then(|_| Uncommitted::new(vec![file.clone()])),
+        Err(e) => {
+            eprintln!("klobuk: cannot check whether {file} is committed: {}", e.message);
+            None
+        }
+    };
     // The same sentence the TUI Config view shows, so the two cannot disagree.
     let note = apply_note(key);
-    let human = format!("{key}: {} -> {}\n{note}", display(&old), display(&new));
+    let mut human = format!("{key}: {} -> {}\n{note}", display(&old), display(&new));
+    if let Some(u) = &uncommitted {
+        human.push_str(&format!("\n{}", u.message));
+    }
     Rendered::new(
         &SetView {
             key: key.to_string(),
             old,
             new,
             note,
+            uncommitted,
         },
         human,
     )

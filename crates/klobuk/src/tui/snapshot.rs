@@ -20,6 +20,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::app::Action;
 use super::overlays::InputTarget;
 use super::theme::Mark;
+use crate::commands::repo::{uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
@@ -168,6 +169,9 @@ pub struct Snapshot {
     /// The newest verdict (a DECISION of a review issue's lane) on each live issue: what the review
     /// step of a queue item shows.
     pub verdicts: BTreeMap<IssueId, Comment>,
+    /// Tracked files of the main checkout with uncommitted changes; `None` when a merge cannot trip
+    /// over any.
+    pub uncommitted: Option<Uncommitted>,
 }
 
 /// The loop as [`serve_pulse::liveness`] sees it, with the mode its restart command is shown in and what
@@ -292,6 +296,17 @@ impl Snapshot {
             parts.push(format!("the gate run of {issue} finishes first"));
         }
         (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Whether a task runs, waits in the merge queue or is ready to start: what an uncommitted file can
+    /// still get in the way of.
+    pub fn work_pending(&self) -> bool {
+        !self.runs.is_empty()
+            || !self.queue.is_empty()
+            || self
+                .issues
+                .iter()
+                .any(|i| i.kind == IssueType::Task && i.status == Status::Ready)
     }
 
     /// Recomputes the fields that are a pure function of the others (today: `needs_you`).
@@ -939,6 +954,9 @@ pub fn load_snapshot(
     let utc_offset_secs = UtcOffset::current_local_offset().map_or(0, |o| o.whole_seconds());
     let now = now_rfc3339();
     let gate_live = read_gate_live(&ctx.root).filter(|l| l.is_fresh(&now));
+    // shortcut: one `git status` per refresh; cache it when a large repository makes the refresh lag.
+    // A failed check shows no warning: `klobuk repo doctor` says why.
+    let uncommitted = uncommitted(&ctx.root, cfg, &issues).ok().flatten();
     let mut snap = Snapshot {
         repo_name: ctx
             .root
@@ -996,6 +1014,7 @@ pub fn load_snapshot(
             })
             .collect(),
         verdicts,
+        uncommitted,
     };
     // the lock of the loop, or for a pulse without it the age only: a process lookup is a child process on
     // Windows and the snapshot refreshes every few seconds

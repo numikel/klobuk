@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
 
-use klobuk_core::IssueStore;
+use klobuk_core::{IssueFilter, IssueStore};
 use klobuk_store::serve_pulse;
 use serde::Serialize;
 
-use super::repo::IGNORE_LINES;
+use super::repo::{uncommitted, Uncommitted, IGNORE_LINES};
 use crate::cli::Cli;
 use crate::ctx::{Ctx, Private, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
@@ -170,6 +170,40 @@ fn gitignore_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// Factory files git tracks (the config, the issue export) that differ from the last commit: a branch
+/// that changes one of them will not be merged. Advisory; the owner's other work is not doctor's matter.
+fn checkout_check(ctx: &Ctx) -> Check {
+    if ctx.config.merge.target == "github" {
+        return Check {
+            name: "checkout",
+            ok: true,
+            required: false,
+            detail: "skipped: [merge] target is github, the main checkout is not merged into".into(),
+        };
+    }
+    let found = ctx
+        .store
+        .list_issues(&IssueFilter::default())
+        .map_err(AppError::from)
+        .and_then(|issues| uncommitted(&ctx.root, &ctx.config, &issues));
+    let factory = |u: Uncommitted| {
+        let prefix = format!("{FACTORY_DIR}/");
+        Uncommitted::new(u.files.into_iter().filter(|f| f.starts_with(&prefix)).collect())
+    };
+    let (ok, detail) = match found.map(|u| u.and_then(factory)) {
+        Ok(None) => (true, "no uncommitted factory files".to_string()),
+        // the continuation lines sit under the detail column
+        Ok(Some(u)) => (false, u.message.replace('\n', "\n                ")),
+        Err(e) => (false, format!("cannot check the main checkout: {}", e.message)),
+    };
+    Check {
+        name: "checkout",
+        ok,
+        required: false,
+        detail,
+    }
+}
+
 /// The private file of watched words and allowed e-mail addresses: its path and how many entries each
 /// list holds, never an entry. Advisory (`required: false`): the export works without the file, but a
 /// file that cannot be read stops it, and a file inside a git work tree can be committed by accident.
@@ -304,6 +338,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(tool("claude", "claude", &["--version"], false));
     checks.push(github_check(&ctx));
     checks.push(gitignore_check(&ctx));
+    checks.push(checkout_check(&ctx));
     checks.push(private_check());
     checks.push(loop_check(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);

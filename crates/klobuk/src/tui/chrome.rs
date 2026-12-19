@@ -22,6 +22,8 @@ use super::bindings::{footer_hints, Binding};
 use super::overlays::{self, Mode, Screen};
 use super::snapshot::{trunc, LoopInfo, Need, NeedSource, Snapshot};
 use super::theme::{Mark, Theme};
+use crate::commands::repo::Uncommitted;
+use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 
 /// Smallest terminal the views are laid out for; below it one centred line says so.
 pub const MIN_WIDTH: u16 = 80;
@@ -274,7 +276,9 @@ struct Rows {
     limits: Option<Rect>,
     tabs: Rect,
     banner: Option<Rect>,
-    /// The rule that closes the top chrome (under the banner, or under the tabs without one).
+    /// The banner about uncommitted files of the main checkout, a row of its own.
+    uncommitted: Option<Rect>,
+    /// The rule that closes the top chrome (under the banners, or under the tabs without one).
     top_rule: Rect,
     body: Rect,
     /// The rule above the key hints.
@@ -282,8 +286,9 @@ struct Rows {
     footer: Rect,
 }
 
-fn split(area: Rect, limits: bool, banner: bool) -> Rows {
-    let mut constraints = vec![Constraint::Length(1); 2 + usize::from(limits) + usize::from(banner)];
+fn split(area: Rect, limits: bool, banner: bool, uncommitted: bool) -> Rows {
+    let mut constraints =
+        vec![Constraint::Length(1); 2 + usize::from(limits) + usize::from(banner) + usize::from(uncommitted)];
     constraints.extend([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -298,6 +303,7 @@ fn split(area: Rect, limits: bool, banner: bool) -> Rows {
         limits: limits.then(|| rows[1]),
         tabs: rows[tabs],
         banner: banner.then(|| rows[tabs + 1]),
+        uncommitted: uncommitted.then(|| rows[tabs + 1 + usize::from(banner)]),
         top_rule: rows[n - 4],
         body: rows[n - 3],
         rule: rows[n - 2],
@@ -322,6 +328,26 @@ fn banner(snap: &Snapshot, width: usize, theme: &Theme) -> Line<'static> {
     }
 }
 
+/// The banner that stays while tracked files of the main checkout are uncommitted. It never gives way
+/// to the other banner, and it points at the view that shows the commands.
+fn uncommitted_banner(found: &Uncommitted, width: usize, theme: &Theme) -> Line<'static> {
+    let first = found.files.first().map_or("", String::as_str);
+    let (files, which) = match found.files.len() {
+        0 | 1 => (first.to_string(), "it"),
+        n => (format!("{first} (+{} more)", n - 1), "them"),
+    };
+    let head = format!("{} uncommitted: {files}", Mark::Needs.glyph());
+    let long = format!("{head} · a branch changing {which} will not be merged · [1] Now");
+    let line = if super::snapshot::text_width(&long) <= width {
+        long
+    } else {
+        let tail = " · will not be merged · [1] Now";
+        let room = width.saturating_sub(super::snapshot::text_width(tail));
+        format!("{}{tail}", trunc(&head, room))
+    };
+    Line::styled(line, theme.warn())
+}
+
 /// Draws one frame: below [`MIN_WIDTH`]x[`MIN_HEIGHT`] only the too-small line, otherwise the chrome,
 /// the active view and the open window.
 pub fn render(frame: &mut Frame, app: &App) {
@@ -341,7 +367,18 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     // one column of it is the leading blank
     let second = limits_row(&app.snap, &app.theme, usize::from(area.width) - 1);
-    let rows = split(area, second.is_some(), has_banner(&app.snap, app.view));
+    // the Now view says it itself, with the commands; so does the Config view about its own file
+    let uncommitted = app.snap.uncommitted.as_ref().filter(|u| match app.view {
+        View::Now => false,
+        View::Config => u.files != [format!("{FACTORY_DIR}/{CONFIG_FILE}")],
+        _ => true,
+    });
+    let rows = split(
+        area,
+        second.is_some(),
+        has_banner(&app.snap, app.view),
+        uncommitted.is_some(),
+    );
     frame.render_widget(
         Paragraph::new(header_line(app, usize::from(area.width))),
         rows.header,
@@ -354,6 +391,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     if let Some(r) = rows.banner {
         frame.render_widget(
             Paragraph::new(banner(&app.snap, area.width as usize, &app.theme)),
+            r,
+        );
+    }
+    if let (Some(found), Some(r)) = (uncommitted, rows.uncommitted) {
+        frame.render_widget(
+            Paragraph::new(uncommitted_banner(found, area.width as usize, &app.theme)),
             r,
         );
     }

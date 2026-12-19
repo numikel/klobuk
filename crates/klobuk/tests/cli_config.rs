@@ -514,3 +514,114 @@ fn set_changes_clean_after_as_a_list_and_refuses_an_unknown_kind() {
         assert_eq!(config_bytes(&r), before, "{bad} changed the file");
     }
 }
+
+// ---- the hint about an uncommitted configuration (asf-244) -----------------------------------------
+
+fn commit_all(r: &Repo) {
+    common::git(r.path(), &["add", "."]);
+    common::git(r.path(), &["commit", "-q", "-m", "factory"]);
+}
+
+fn head(r: &Repo) -> String {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(r.path())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Types `command` into the shell of the platform, in `dir`: Windows PowerShell 5.1 or `sh`.
+fn in_shell(dir: &std::path::Path, command: &str) {
+    use std::io::Write;
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", "-"]);
+        c
+    } else {
+        std::process::Command::new("sh")
+    };
+    let mut child = c
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{command}").unwrap();
+    assert!(child.wait().unwrap().success(), "the shell refused: {command}");
+}
+
+#[test]
+fn set_on_a_tracked_config_says_it_is_uncommitted_and_commits_nothing() {
+    let r = Repo::initialised();
+    commit_all(&r);
+    let before = head(&r);
+
+    let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    let hint = &res["uncommitted"];
+    assert_eq!(
+        hint["files"],
+        serde_json::json!([".factory/config.toml"]),
+        "{res}"
+    );
+    assert_eq!(
+        hint["commands"],
+        serde_json::json!([
+            "git add .factory/config.toml",
+            "git commit -m \"chore: commit local changes\" -- .factory/config.toml",
+        ]),
+        "{res}"
+    );
+    let message = hint["message"].as_str().unwrap();
+    assert!(message.contains("will not be merged"), "{message}");
+    assert_eq!(head(&r), before, "nothing is committed");
+
+    let out = r
+        .klobuk()
+        .args(["config", "set", "scheduler.max_parallel", "5"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("scheduler.max_parallel: 4 -> 5\n"), "{text}");
+    for command in hint["commands"].as_array().unwrap() {
+        let command = command.as_str().unwrap();
+        assert!(
+            text.lines().any(|l| l.trim() == command),
+            "each command has its own line: {text}"
+        );
+    }
+    assert!(!text.contains("&&"), "{text}");
+    assert_eq!(head(&r), before, "nothing is committed");
+}
+
+#[test]
+fn the_commands_of_the_hint_commit_the_change_in_the_shell() {
+    let r = Repo::initialised();
+    commit_all(&r);
+    let before = head(&r);
+    let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    for command in res["uncommitted"]["commands"].as_array().unwrap() {
+        in_shell(r.path(), command.as_str().unwrap());
+    }
+    assert_ne!(head(&r), before);
+    let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+}
+
+#[test]
+fn set_gives_no_hint_when_no_merge_could_trip_over_the_config() {
+    // git does not track the file yet
+    let r = Repo::initialised();
+    let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+
+    // the change goes back to the committed value
+    commit_all(&r);
+    r.ok(&["config", "set", "scheduler.max_parallel", "6"]);
+    let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+
+    // the github target never fast-forwards the main checkout
+    let res = r.ok(&["config", "set", "merge.target", "github"]);
+    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+}

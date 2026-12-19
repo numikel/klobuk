@@ -20,12 +20,13 @@ use time::OffsetDateTime;
 use klobuk_store::serve_pulse::{self, LoopState};
 
 use super::steps::run_gate_text;
+use crate::commands::repo::Uncommitted;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
-    age, first_line, fit, money, move_selection, offset_of, parse_time, trunc, LoopInfo, Need, NeedSource,
-    Snapshot,
+    age, first_line, fit, money, move_selection, offset_of, parse_time, trunc, wrap_text, LoopInfo, Need,
+    NeedSource, Snapshot,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -436,6 +437,29 @@ fn loop_line(info: &LoopInfo) -> Option<String> {
     Some(parts.join(" · "))
 }
 
+/// The warning about uncommitted files and the commands that commit them. Wrapped, never cut: the
+/// commands are there to be typed.
+fn uncommitted_lines(found: &Uncommitted, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let which = if found.files.len() == 1 { "it" } else { "them" };
+    let head = format!("uncommitted: {}", found.files.join(", "));
+    let why = format!("a branch that changes {which} will not be merged; commit in the repository root:");
+    let mut lines = Vec::new();
+    for (i, part) in wrap_text(&head, width.saturating_sub(6)).into_iter().enumerate() {
+        let lead = if i == 0 {
+            Span::styled(format!("   {} ", Mark::Needs.glyph()), theme.mark(Mark::Needs))
+        } else {
+            Span::raw("     ")
+        };
+        lines.push(Line::from(vec![lead, Span::styled(part, theme.warn())]));
+    }
+    for (indent, text) in [(5, &why), (7, &found.commands[0]), (7, &found.commands[1])] {
+        for part in wrap_text(text, width.saturating_sub(indent + 1)) {
+            lines.push(Line::raw(format!("{}{part}", " ".repeat(indent))));
+        }
+    }
+    lines
+}
+
 fn title(text: String, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(format!(" {text}"), theme.bold()))
 }
@@ -478,8 +502,17 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         .saturating_sub(1 + 2 + 2 + id_w + 2 + 15 + 2 + AGE_W + 13)
         .max(8);
 
-    lines.push(title(format!("NEEDS YOU ({})", lead + needs.len()), theme));
-    if needs.is_empty() && lead == 0 {
+    // While work runs or waits, an uncommitted file is something to resolve now, before a merge; with
+    // nothing to block it is only said above the list.
+    let pending = snap.work_pending();
+    let uncommitted = snap.uncommitted.as_ref();
+    let to_resolve = uncommitted.filter(|_| pending);
+    if let Some(found) = uncommitted.filter(|_| !pending) {
+        lines.extend(uncommitted_lines(found, width, theme));
+    }
+    let count = lead + needs.len() + usize::from(to_resolve.is_some());
+    lines.push(title(format!("NEEDS YOU ({count})"), theme));
+    if count == 0 {
         lines.push(Line::from(Span::styled("   Nothing needs you.", theme.dim())));
     }
     if let Some(notice) = &notice {
@@ -502,6 +535,9 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
             ])
             .style(row_style(0)),
         );
+    }
+    if let Some(found) = to_resolve {
+        lines.extend(uncommitted_lines(found, width, theme));
     }
     for (j, n) in needs.iter().enumerate() {
         let i = lead + j;

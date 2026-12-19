@@ -742,3 +742,184 @@ fn repo_status_names_where_the_usage_reading_came_from() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("usage limits: no reading (probe failed "), "{text}");
 }
+
+// ---- uncommitted tracked files of the main checkout (asf-244) --------------------------------------
+
+fn commit_all(r: &Repo) {
+    common::git(r.path(), &["add", "."]);
+    common::git(r.path(), &["commit", "-q", "-m", "factory"]);
+}
+
+/// An initialised repository on the fake runtime, everything committed.
+fn committed_fake_repo() -> Repo {
+    let r = Repo::initialised();
+    let cfg = r.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("runtime = \"herdr\"", "runtime = \"fake\"");
+    std::fs::write(&cfg, s).unwrap();
+    commit_all(&r);
+    r
+}
+
+/// `README.txt` (tracked) changed, plus an untracked and an ignored file that must not warn.
+fn dirty_readme(r: &Repo) {
+    std::fs::write(r.path().join("README.txt"), "changed\n").unwrap();
+    std::fs::write(r.path().join("scratch.txt"), "untracked\n").unwrap();
+    let exclude = r.path().join(".git/info/exclude");
+    let s = std::fs::read_to_string(&exclude).unwrap();
+    std::fs::write(&exclude, format!("{s}*.log\n")).unwrap();
+    std::fs::write(r.path().join("noise.log"), "ignored\n").unwrap();
+}
+
+fn human(r: &Repo, args: &[&str]) -> (String, String) {
+    let out = r.klobuk().args(args).output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).replace('\r', "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    (text(&out.stdout), text(&out.stderr))
+}
+
+#[test]
+fn doctor_warns_about_uncommitted_factory_files_and_not_about_the_owners_work() {
+    let r = committed_fake_repo();
+    assert_eq!(check(&r.ok(&["repo", "doctor"]), "checkout")["ok"], true);
+
+    std::fs::write(r.path().join("README.txt"), "the owner's work\n").unwrap();
+    assert_eq!(check(&r.ok(&["repo", "doctor"]), "checkout")["ok"], true);
+
+    r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    let report = r.ok(&["repo", "doctor"]);
+    let found = check(&report, "checkout");
+    assert_eq!(
+        (&found["ok"], &found["required"]),
+        (&serde_json::json!(false), &serde_json::json!(false)),
+        "a warning, never a failure: {found}"
+    );
+    let detail = found["detail"].as_str().unwrap();
+    for part in [
+        "will not be merged",
+        "git add .factory/config.toml",
+        "git commit -m \"chore: commit local changes\" -- .factory/config.toml",
+    ] {
+        assert!(detail.contains(part), "{part:?} missing in {detail}");
+    }
+    assert!(
+        !detail.contains("README.txt") && !detail.contains("&&"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn the_issue_export_warns_only_when_an_open_scope_names_it() {
+    let r = committed_fake_repo();
+    let export = r.path().join(".factory/issues.jsonl");
+    std::fs::write(&export, "{}\n").unwrap();
+    commit_all(&r);
+    r.create_issue("code", &["--scope", "src/**"]);
+    std::fs::write(&export, "{\"n\":1}\n").unwrap();
+    assert_eq!(check(&r.ok(&["repo", "doctor"]), "checkout")["ok"], true);
+
+    r.create_issue("factory data", &["--scope", ".factory/**"]);
+    let report = r.ok(&["repo", "doctor"]);
+    let found = check(&report, "checkout");
+    assert_eq!(found["ok"], false, "{found}");
+    assert!(found["detail"]
+        .as_str()
+        .unwrap()
+        .contains(".factory/issues.jsonl"));
+}
+
+#[test]
+fn run_start_names_the_task_whose_scope_holds_an_uncommitted_file() {
+    let r = committed_fake_repo();
+    let id = r.create_issue("docs", &["--ready", "--scope", "README.txt"]);
+    dirty_readme(&r);
+
+    let res = r.ok(&["run", "start", &id]);
+    assert_eq!(res["run"]["issue_id"], id.as_str(), "it warns and starts: {res}");
+    assert_eq!(
+        res["uncommitted"]["files"],
+        serde_json::json!(["README.txt"]),
+        "untracked and ignored files do not warn: {res}"
+    );
+    assert_eq!(res["blocked_merges"][0]["issue"], id.as_str(), "{res}");
+    assert_eq!(
+        res["blocked_merges"][0]["files"],
+        serde_json::json!(["README.txt"]),
+        "{res}"
+    );
+}
+
+#[test]
+fn run_start_with_a_scope_that_misses_the_file_warns_without_naming_the_task() {
+    let r = committed_fake_repo();
+    let id = r.create_issue("code", &["--ready", "--scope", "src/**"]);
+    dirty_readme(&r);
+
+    let (text, _) = human(&r, &["run", "start", &id]);
+    for part in [
+        "WARNING",
+        "README.txt",
+        "will not be merged",
+        "git add README.txt",
+        "git commit -m \"chore: commit local changes\" -- README.txt",
+    ] {
+        assert!(text.contains(part), "{part:?} missing in {text}");
+    }
+    assert!(!text.contains("its file scope"), "{text}");
+    assert!(!text.contains("&&") && !text.contains("noise.log"), "{text}");
+}
+
+#[test]
+fn run_start_in_a_clean_checkout_says_nothing_about_it() {
+    let r = committed_fake_repo();
+    let id = r.create_issue("code", &["--ready", "--scope", "src/**"]);
+    let res = r.ok(&["run", "start", &id]);
+    assert_eq!(res["uncommitted"], serde_json::Value::Null, "{res}");
+    assert_eq!(res["blocked_merges"], serde_json::json!([]), "{res}");
+}
+
+#[test]
+fn a_dispatch_names_the_started_task_only_when_its_scope_matches() {
+    for (scope, named) in [("README.txt", true), ("src/**", false)] {
+        let r = committed_fake_repo();
+        let id = r.create_issue("task", &["--ready", "--scope", scope]);
+        dirty_readme(&r);
+
+        let res = r.ok(&["serve", "--once", "--dispatch"]);
+        assert_eq!(res["started"], serde_json::json!([id]), "{res}");
+        assert_eq!(
+            res["uncommitted"]["files"],
+            serde_json::json!(["README.txt"]),
+            "{res}"
+        );
+        let blocked = res["blocked_merges"].as_array().unwrap();
+        assert_eq!(blocked.len(), usize::from(named), "{scope}: {res}");
+        if named {
+            assert_eq!(blocked[0]["issue"], id.as_str(), "{res}");
+            let message = blocked[0]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&id) && message.contains("README.txt"),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn serve_warns_at_start_up_and_in_its_ticks() {
+    let r = committed_fake_repo();
+    dirty_readme(&r);
+
+    let (_, err) = human(&r, &["serve", "--until-done"]);
+    for part in [
+        "WARNING",
+        "README.txt",
+        "will not be merged",
+        "git add README.txt",
+    ] {
+        assert!(err.contains(part), "{part:?} missing in {err}");
+    }
+    let (out, _) = human(&r, &["serve", "--once"]);
+    assert!(out.contains("WARNING") && out.contains("README.txt"), "{out}");
+}

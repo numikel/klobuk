@@ -17,10 +17,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::commands::repo::Uncommitted;
+use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
-use crate::tui::snapshot::{move_selection, text_width, trunc, Snapshot};
+use crate::tui::snapshot::{move_selection, text_width, trunc, wrap_text, Snapshot};
 use crate::tui::theme::Theme;
 
 #[derive(Debug, Clone, Default)]
@@ -370,16 +372,43 @@ fn listing(snap: &Snapshot, state: &State, width: usize, theme: &Theme) -> Listi
     Listing { lines, keep }
 }
 
+/// The hint of `klobuk config set` about an uncommitted config file, in as few rows as the list can
+/// spare: what it blocks and the two commands. Empty while the file is committed (or untracked).
+fn commit_hint(snap: &Snapshot, width: usize) -> Vec<String> {
+    let file = format!("{FACTORY_DIR}/{CONFIG_FILE}");
+    let found = snap.uncommitted.as_ref().filter(|u| u.files.contains(&file));
+    let Some(own) = found.and_then(|_| Uncommitted::new(vec![file])) else {
+        return Vec::new();
+    };
+    let head =
+        "uncommitted: a branch that changes config.toml will not be merged; commit in the repository root:";
+    let mut lines = wrap_text(head, width);
+    // `;` runs in PowerShell 5.1 and in bash; a line that would wrap is two lines instead
+    let joined = format!("  {}", own.commands.join("; "));
+    if text_width(&joined) <= width {
+        lines.push(joined);
+    } else {
+        for command in &own.commands {
+            lines.extend(wrap_text(&format!("  {command}"), width));
+        }
+    }
+    lines
+}
+
 pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let width = area.width as usize;
     let height = area.height as usize;
     let Listing { lines, keep } = listing(snap, state, width, theme);
-    // The note follows the list after a blank line; when the list is taller it keeps the last row.
-    let fits = lines.len() + 2 <= height;
+    // The note and the commit hint follow the list after a blank line; when the list is taller they
+    // keep the last rows, and leave the list at least three.
+    let mut hint = commit_hint(snap, width.saturating_sub(2));
+    hint.truncate(height.saturating_sub(5));
+    let below = 1 + hint.len();
+    let fits = lines.len() + 1 + below <= height;
     let list_h = if fits {
         lines.len()
     } else {
-        height.saturating_sub(2)
+        height.saturating_sub(1 + below)
     };
     let mut top = state.top.get().min(lines.len().saturating_sub(list_h));
     if keep.0 < top {
@@ -399,7 +428,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
     let note_row = if fits {
         list_h + 1
     } else {
-        height.saturating_sub(1)
+        height.saturating_sub(below)
     };
     if note_row < height {
         let key = fields()[selected(snap, state)].key;
@@ -414,6 +443,19 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
                 ..area
             },
         );
+    }
+    for (i, line) in hint.into_iter().enumerate() {
+        let row = note_row + 1 + i;
+        if row < height {
+            frame.render_widget(
+                Paragraph::new(Line::styled(format!(" {line}"), theme.warn())),
+                Rect {
+                    y: area.y + row as u16,
+                    height: 1,
+                    ..area
+                },
+            );
+        }
     }
 }
 

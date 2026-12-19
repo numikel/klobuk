@@ -97,6 +97,7 @@ mod render;
 mod snapshot;
 mod state;
 mod status;
+mod uncommitted;
 mod waiting;
 
 fn id(s: &str) -> IssueId {

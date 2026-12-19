@@ -4,6 +4,7 @@ use klobuk_core::scheduler::{self, AllocationPlan, RunCounts, SchedulerInput};
 use klobuk_core::{IssueFilter, IssueId, IssueStore, RunState};
 use serde::Serialize;
 
+use super::repo::{blocked_merge, check_uncommitted, warning_text};
 use crate::cli::{Cli, RunCmd};
 use crate::ctx::Ctx;
 use crate::git;
@@ -30,8 +31,16 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
         RunCmd::Plan => plan(&ctx),
         RunCmd::Start { id, approve } => {
             let w = Worker::new(&ctx)?;
+            // looked at before the start, so the start itself cannot change the answer
+            let uncommitted = check_uncommitted(&ctx);
             let res = w.start(id, approve.as_deref())?;
-            let text = format!(
+            let blocked: Vec<_> = ctx
+                .store
+                .get_issue(id)?
+                .and_then(|issue| blocked_merge(uncommitted.as_ref(), &issue))
+                .into_iter()
+                .collect();
+            let mut text = format!(
                 "{} started: run {} in {} (workspace {}, pane {}){}",
                 res.run.issue_id,
                 res.run.id,
@@ -44,7 +53,13 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
                     ""
                 }
             );
-            Rendered::new(&worker::start_json(&res), text)
+            if let Some(u) = &uncommitted {
+                text.push_str(&format!("\n{}", warning_text(u, &blocked)));
+            }
+            let mut out = worker::start_json(&res);
+            out["uncommitted"] = serde_json::json!(uncommitted);
+            out["blocked_merges"] = serde_json::json!(blocked);
+            Rendered::new(&out, text)
         }
         RunCmd::List => {
             let runs = Worker::new(&ctx)?.list()?;

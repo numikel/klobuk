@@ -71,6 +71,7 @@ use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition
 
 use super::merge::{self, tick_all, TickResult};
 use super::remind::{self, RemindState};
+use super::repo::{blocked_merge, check_uncommitted, warning_text, BlockedMerge, Uncommitted};
 
 /// The reason of a `klobuk serve --stop` that names none.
 pub const CLI_STOP_REASON: &str = "stopped with `klobuk serve --stop`";
@@ -107,6 +108,26 @@ pub struct TickReport {
     pub reading_age_s: Option<i64>,
     /// The notification sent in this tick about a pause or its end.
     pub limit_notice: Option<String>,
+    /// Tracked files of the main checkout with uncommitted changes; `null` when a merge cannot trip
+    /// over any.
+    pub uncommitted: Option<Uncommitted>,
+    /// The tasks started in this tick whose file scope holds one of those files.
+    pub blocked_merges: Vec<BlockedMerge>,
+}
+
+/// The `uncommitted` and `blocked_merges` of a tick that has started `started`.
+fn uncommitted_news(
+    ctx: &Ctx,
+    started: &[IssueId],
+) -> Result<(Option<Uncommitted>, Vec<BlockedMerge>), AppError> {
+    let found = check_uncommitted(ctx);
+    let mut blocked = Vec::new();
+    for id in started {
+        if let Some(issue) = ctx.store.get_issue(id)? {
+            blocked.extend(blocked_merge(found.as_ref(), &issue));
+        }
+    }
+    Ok((found, blocked))
 }
 
 fn blocked_runs(states: impl IntoIterator<Item = RunState>) -> usize {
@@ -287,6 +308,7 @@ fn tick_inline(
     // Last, so the notifications see the state this tick has just produced.
     let remind::Notices { alerts, reminders } =
         remind::send_due(ctx, &*worker.rt, reminders, time::OffsetDateTime::now_utc())?;
+    let (uncommitted, blocked_merges) = uncommitted_news(ctx, &done.started)?;
     Ok(TickReport {
         promoted: done.promoted,
         closed_epics: done.closed_epics,
@@ -302,6 +324,8 @@ fn tick_inline(
         paused: limits.paused,
         reading_age_s: limits.reading_age_s,
         limit_notice: limits.notice,
+        uncommitted,
+        blocked_merges,
     })
 }
 
@@ -384,6 +408,7 @@ fn tick_background(
     let limits = limits_news(ctx, &worker, reminders)?;
     let remind::Notices { alerts, reminders } =
         remind::send_due(ctx, &*worker.rt, reminders, time::OffsetDateTime::now_utc())?;
+    let (uncommitted, blocked_merges) = uncommitted_news(ctx, &done.started)?;
     Ok(TickReport {
         promoted: done.promoted,
         closed_epics: done.closed_epics,
@@ -403,6 +428,8 @@ fn tick_background(
         paused: limits.paused,
         reading_age_s: limits.reading_age_s,
         limit_notice: limits.notice,
+        uncommitted,
+        blocked_merges,
     })
 }
 
@@ -488,6 +515,10 @@ fn text(t: &TickReport) -> String {
         }
     }
     s.push_str(&waiting_line(t.questions_waiting));
+    // repeated with every report that is printed, for as long as the files stay uncommitted
+    if let Some(u) = &t.uncommitted {
+        s.push_str(&format!("\n{}", warning_text(u, &t.blocked_merges)));
+    }
     s
 }
 
@@ -1110,8 +1141,13 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
             return Err(e);
         }
     }
+    // the big warning before any work starts; the ticks repeat it
+    let uncommitted = check_uncommitted(&ctx);
+    if let Some(u) = &uncommitted {
+        eprintln!("klobuk serve: {}", warning_text(u, &[]));
+    }
     let mut gate = GateSlot::reporting_to(&ctx.root);
-    let result = serve_loop(cli, a, &mut ctx, &mut reminders, &mut gate, &mut hb);
+    let result = serve_loop(cli, a, &mut ctx, &mut reminders, &mut gate, &mut hb, uncommitted);
     if let Err(e) = &result {
         if hb.pulse.stopped_at.is_none() {
             hb.stop(format!("error: {}", e.message));
@@ -1134,6 +1170,8 @@ fn serve_loop(
     reminders: &mut RemindState,
     gate: &mut GateSlot,
     hb: &mut Heartbeat,
+    // what the warning before the first tick listed
+    mut warned: Option<Uncommitted>,
 ) -> Result<Rendered, AppError> {
     let mut watch = ConfigWatch::new(ctx);
     let mut ticks: u64 = 0;
@@ -1165,6 +1203,9 @@ fn serve_loop(
                 hb.set_paused(t.paused.as_deref());
                 let pause_changed = t.paused.is_some() != was_paused;
                 was_paused = t.paused.is_some();
+                // a file that turns uncommitted while the loop runs is said at once
+                let checkout_changed = t.uncommitted.is_some() && t.uncommitted != warned;
+                warned = t.uncommitted.clone();
                 if pause_changed
                     || t.limit_notice.is_some()
                     || !t.promoted.is_empty()
@@ -1178,6 +1219,9 @@ fn serve_loop(
                     || t.gate_event
                 {
                     print_ok(cli.json, cli.quiet, &Rendered::new(&t, text(&t))?);
+                } else if let Some(u) = t.uncommitted.as_ref().filter(|_| checkout_changed) {
+                    // no report to carry it: on stderr, as the warning at start-up
+                    eprintln!("klobuk serve: {}", warning_text(u, &[]));
                 }
                 true
             }

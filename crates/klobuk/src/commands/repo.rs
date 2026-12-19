@@ -7,16 +7,18 @@ use std::path::Path;
 
 use klobuk_core::config::LimitsCfg;
 use klobuk_core::limits::{countdown, local_time, Source, WindowKind};
-use klobuk_core::{is_valid_prefix, Config, IssueFilter, IssueStore, Status};
+use klobuk_core::{is_valid_prefix, Config, Issue, IssueFilter, IssueId, IssueStore, Status};
 use klobuk_store::serve_pulse::fmt_age;
 use klobuk_store::SqliteStore;
 use serde::Serialize;
 
 use crate::cli::{Cli, InitArgs, RepoCmd};
+use crate::commands::export::EXPORT_FILE;
 use crate::ctx::{self, Ctx, CONFIG_FILE, DB_FILE, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, Rendered};
 use crate::usage_probe::last_failure;
+use crate::worker::files_outside_scope;
 
 /// Lines `klobuk repo init` guarantees in `.gitignore` and `.git/info/exclude`.
 pub const IGNORE_LINES: &[&str] = &[
@@ -36,6 +38,143 @@ pub fn run(cli: &Cli, cmd: &RepoCmd) -> Result<Rendered, AppError> {
         RepoCmd::Status => status(&Ctx::load(cli)?),
         RepoCmd::Doctor => super::doctor::run(cli),
     }
+}
+
+/// Tracked files of the main checkout with uncommitted changes. The merge queue blocks a branch that
+/// changes one of them (`commands/merge.rs`, step 2b), so klobuk says it before a worker has finished.
+/// It only warns: nothing is committed and nothing is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Uncommitted {
+    pub files: Vec<String>,
+    /// `git add` and `git commit`, one command each: PowerShell 5.1 has no `&&`.
+    pub commands: [String; 2],
+    /// What it means, then the commands, one per line.
+    pub message: String,
+}
+
+impl Uncommitted {
+    /// `None` when `files` is empty.
+    pub fn new(files: Vec<String>) -> Option<Uncommitted> {
+        if files.is_empty() {
+            return None;
+        }
+        let paths = files.iter().map(|f| quoted(f)).collect::<Vec<_>>().join(" ");
+        let commands = [
+            format!("git add {paths}"),
+            format!("git commit -m \"chore: commit local changes\" -- {paths}"),
+        ];
+        let (which, until) = if files.len() == 1 {
+            ("this file", "it is")
+        } else {
+            ("one of these files", "they are")
+        };
+        let message = format!(
+            "uncommitted changes to tracked files in the main checkout: {}\nA branch that changes {which} \
+             will not be merged until {until} committed. Commit in the repository root:\n  {}\n  {}",
+            files.join(", "),
+            commands[0],
+            commands[1]
+        );
+        Some(Uncommitted {
+            files,
+            commands,
+            message,
+        })
+    }
+}
+
+/// `path` as an argument that PowerShell and bash read the same way.
+fn quoted(path: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "._/-".contains(c);
+    if path.chars().all(plain) {
+        path.to_string()
+    } else if path.contains('\'') && !path.contains(['$', '`', '"']) {
+        format!("\"{path}\"")
+    } else {
+        // single quotes are literal in both shells
+        format!("'{path}'")
+    }
+}
+
+/// The files a merge can trip over: every uncommitted tracked file of `root`, but the issue export only
+/// when the scope of an open issue names it (klobuk rewrites it on its own). None with the `github`
+/// target, which never fast-forwards the main checkout.
+pub fn uncommitted(root: &Path, config: &Config, issues: &[Issue]) -> Result<Option<Uncommitted>, AppError> {
+    if config.merge.target == "github" {
+        return Ok(None);
+    }
+    let export = format!("{FACTORY_DIR}/{EXPORT_FILE}");
+    let mut files = git::uncommitted_tracked(root)?;
+    files.retain(|f| {
+        *f != export
+            || issues
+                .iter()
+                .filter(|i| !i.status.is_terminal())
+                .any(|i| !scope_matches(std::slice::from_ref(f), &i.file_scope).is_empty())
+    });
+    Ok(Uncommitted::new(files))
+}
+
+/// Those of `files` the file scope names. An empty scope names none.
+fn scope_matches(files: &[String], scope: &[String]) -> Vec<String> {
+    if scope.is_empty() {
+        return Vec::new();
+    }
+    let outside = files_outside_scope(files, scope);
+    files.iter().filter(|f| !outside.contains(f)).cloned().collect()
+}
+
+/// A dispatched task whose file scope holds an uncommitted file: its merge is heading for a block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BlockedMerge {
+    pub issue: IssueId,
+    pub files: Vec<String>,
+    pub message: String,
+}
+
+/// What [`uncommitted`] means for the task `issue`; `None` when its scope names none of the files.
+pub fn blocked_merge(found: Option<&Uncommitted>, issue: &Issue) -> Option<BlockedMerge> {
+    let files = scope_matches(&found?.files, &issue.file_scope);
+    if files.is_empty() {
+        return None;
+    }
+    let message = format!(
+        "{}: its file scope holds the uncommitted {}; its merge will be blocked unless you commit first",
+        issue.id,
+        files.join(", ")
+    );
+    Some(BlockedMerge {
+        issue: issue.id.clone(),
+        files,
+        message,
+    })
+}
+
+/// [`uncommitted`] for a command that starts work. A check that fails is said on stderr and never
+/// stops the command.
+pub fn check_uncommitted(ctx: &Ctx) -> Option<Uncommitted> {
+    let found = ctx
+        .store
+        .list_issues(&IssueFilter::default())
+        .map_err(AppError::from)
+        .and_then(|issues| uncommitted(&ctx.root, &ctx.config, &issues));
+    found.unwrap_or_else(|e| {
+        eprintln!(
+            "klobuk: cannot check the main checkout for uncommitted files: {}",
+            e.message
+        );
+        None
+    })
+}
+
+/// The warning as `run start` and `serve` print it: the named merges first, then the files and commands.
+pub fn warning_text(found: &Uncommitted, blocked: &[BlockedMerge]) -> String {
+    let mut text = String::from("WARNING: ");
+    for b in blocked {
+        text.push_str(&format!("{}\nWARNING: ", b.message));
+    }
+    text.push_str(&found.message);
+    text
 }
 
 #[derive(Serialize)]
@@ -278,4 +417,22 @@ fn status(ctx: &Ctx) -> Result<Rendered, AppError> {
         res.claims, res.lane
     ));
     Rendered::new(&res, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_commands_quote_a_path_so_that_powershell_and_bash_read_it_the_same_way() {
+        for (path, argument) in [
+            ("src/lib.rs", "src/lib.rs"),
+            ("docs/a b.md", "'docs/a b.md'"),
+            ("notes/$draft.md", "'notes/$draft.md'"),
+            ("notes/owner's.md", "\"notes/owner's.md\""),
+        ] {
+            let found = Uncommitted::new(vec![path.to_string()]).unwrap();
+            assert_eq!(found.commands[0], format!("git add {argument}"));
+        }
+    }
 }

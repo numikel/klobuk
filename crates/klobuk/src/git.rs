@@ -95,6 +95,40 @@ pub fn locate_root(start: &Path) -> Result<PathBuf, AppError> {
     Ok(root.to_path_buf())
 }
 
+/// Tracked files of `root` with uncommitted changes, staged or not, sorted. Untracked and ignored
+/// files are never listed. It runs in the background (the TUI refresh, the loop), so it must not take
+/// `index.lock` from the owner's own git: `--no-optional-locks`.
+pub fn uncommitted_tracked(root: &Path) -> Result<Vec<String>, AppError> {
+    let out = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| AppError::io(format!("cannot run git: {e}")))?;
+    if !out.status.success() {
+        return Err(AppError::io(format!(
+            "git status failed in {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    // `XY path` per NUL-terminated entry; X may be a blank, so the output is not trimmed
+    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|entry| entry.get(3..))
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
 /// Tracked files relative to the root, forward slashes (as `git ls-files` prints them).
 pub fn tracked_files(root: &Path) -> Result<Vec<String>, AppError> {
     let s = run(root, &["ls-files", "-z"])?;
