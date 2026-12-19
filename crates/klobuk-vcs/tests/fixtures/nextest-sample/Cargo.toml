@@ -1,0 +1,8 @@
+# Not a member of the workspace: it only produces the nextest output in `../nextest-*.txt`.
+[package]
+name = "notes"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]

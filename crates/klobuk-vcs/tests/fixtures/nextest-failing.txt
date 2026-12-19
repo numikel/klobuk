@@ -1,0 +1,130 @@
+   Compiling notes v0.1.0 (C:\work\notes)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.83s
+────────────
+ Nextest run ID 13ec994b-90af-458e-8fa2-ab8ed158d30e with nextest profile: default
+    Starting 6 tests across 2 binaries
+        FAIL [   0.031s] (1/6) notes::search prints_a_report_that_looks_like_output
+  stdout ───
+
+    running 1 test
+    failures:
+        not_a_test
+            FAIL [   0.001s] notes::search not_a_test_either
+    test prints_a_report_that_looks_like_output ... FAILED
+
+    failures:
+
+    failures:
+        prints_a_report_that_looks_like_output
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'prints_a_report_that_looks_like_output' (20576) panicked at tests\search.rs:23:5:
+    the report does not match
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.049s] (2/6) notes tests::trims_the_title
+        FAIL [   0.105s] (3/6) notes tests::rejects_an_empty_title
+  stdout ───
+
+    running 1 test
+    test tests::rejects_an_empty_title ... FAILED
+
+    failures:
+
+    failures:
+        tests::rejects_an_empty_title
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::rejects_an_empty_title' (4312) panicked at src\lib.rs:25:9:
+    assertion `left == right` failed
+      left: ""
+     right: "untitled"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.133s] (4/6) notes::search finds_by_word
+       ABORT [   0.307s] (5/6) notes::search crashes_on_a_broken_index
+           - with code 0xc0000409: The system detected an overrun of a stack-based buffer in this application. (os error 1282)
+  stdout ───
+
+    running 1 test
+
+    (test aborted)
+
+        SLOW [>  1.000s] (───) notes::search waits_for_the_index
+ TERMINATING [>  2.000s] (───) notes::search waits_for_the_index
+     TIMEOUT [   2.088s] (6/6) notes::search waits_for_the_index
+  stdout ───
+
+    running 1 test
+    waiting for the index
+
+    (test timed out)
+
+────────────
+     Summary [   2.089s] 6 tests run: 2 passed, 3 failed, 1 timed out, 0 skipped
+        FAIL [   0.031s] (1/6) notes::search prints_a_report_that_looks_like_output
+  stdout ───
+
+    running 1 test
+    failures:
+        not_a_test
+            FAIL [   0.001s] notes::search not_a_test_either
+    test prints_a_report_that_looks_like_output ... FAILED
+
+    failures:
+
+    failures:
+        prints_a_report_that_looks_like_output
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'prints_a_report_that_looks_like_output' (20576) panicked at tests\search.rs:23:5:
+    the report does not match
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.105s] (3/6) notes tests::rejects_an_empty_title
+  stdout ───
+
+    running 1 test
+    test tests::rejects_an_empty_title ... FAILED
+
+    failures:
+
+    failures:
+        tests::rejects_an_empty_title
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'tests::rejects_an_empty_title' (4312) panicked at src\lib.rs:25:9:
+    assertion `left == right` failed
+      left: ""
+     right: "untitled"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+       ABORT [   0.307s] (5/6) notes::search crashes_on_a_broken_index
+           - with code 0xc0000409: The system detected an overrun of a stack-based buffer in this application. (os error 1282)
+  stdout ───
+
+    running 1 test
+
+    (test aborted)
+
+     TIMEOUT [   2.088s] (6/6) notes::search waits_for_the_index
+  stdout ───
+
+    running 1 test
+    waiting for the index
+
+    (test timed out)
+
+error: test run failed

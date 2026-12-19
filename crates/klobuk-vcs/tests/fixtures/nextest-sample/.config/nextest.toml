@@ -1,0 +1,4 @@
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "1s", terminate-after = 2 }
+failure-output = "immediate-final"

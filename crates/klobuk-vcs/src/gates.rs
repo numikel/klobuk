@@ -1,5 +1,6 @@
 //! Gate runner: runs configured commands in a directory with a timeout, stopping at the first failure.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -51,6 +52,11 @@ const SLOW_MARKER: &str = " has been running for over ";
 const SLOW_DEFAULT_SECS: u64 = 60;
 /// How many slow tests the header of a stopped gate names before it says `... and N more`.
 const SLOW_MAX_LISTED: usize = 50;
+/// nextest right-aligns the status word of a line in this many columns: `{:>12} [`. What a test
+/// printed is indented by four more, so it does not read as a status line.
+/// shortcut: a test that prints a status line indented by exactly four columns less than nextest's
+/// own is still read as one; follow the `stdout` blocks if a suite ever does that.
+const NEXTEST_STATUS_WIDTH: usize = 12;
 /// How often the poll loop looks at the process and at the new output.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -175,11 +181,109 @@ fn slow_test_line(line: &str) -> Option<(&str, u64)> {
     (!name.is_empty() && !name.contains(char::is_whitespace)).then_some((name, secs))
 }
 
+/// A line without the ANSI colour codes cargo and nextest add under `CARGO_TERM_COLOR=always`.
+fn uncolored(line: &str) -> Cow<'_, str> {
+    if !line.contains('\x1b') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // `ESC [ ... <letter>`
+            chars.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// `(status, time, rest)` of a nextest status line, `rest` being `<binary id> <test name>`.
+fn nextest_line(line: &str) -> Option<(&str, &str, &str)> {
+    let status = line.get(..NEXTEST_STATUS_WIDTH)?;
+    if status.ends_with(' ') {
+        return None;
+    }
+    let (time, rest) = line
+        .get(NEXTEST_STATUS_WIDTH..)?
+        .strip_prefix(" [")?
+        .split_once(']')?;
+    let rest = rest.trim_start();
+    // the progress counter `( 3/12)`, `(───)` while the test runs; some lines have none
+    let rest = match rest.strip_prefix('(') {
+        Some(counter) => counter.split_once(')')?.1.trim_start(),
+        None => rest,
+    };
+    Some((status.trim_start(), time, rest.trim_end()))
+}
+
+/// The binary and the name of a test from `<binary id> <test name>`. A binary id is the package
+/// alone for its library, `package::bin/x`, `::example/x`, `::bench/x`, or `package::x` for the
+/// integration test `tests/x.rs`.
+fn nextest_test(rest: &str) -> Option<(TestBinary, &str)> {
+    let (id, name) = rest.split_once(' ')?;
+    let unit = |package: &str| TestBinary::Unit {
+        krate: package.to_string(),
+    };
+    let binary = match id.split_once("::") {
+        None => unit(id),
+        Some((package, target)) => {
+            let file = match target.split_once('/') {
+                Some(("bin", _)) => return Some((unit(package), name.trim())),
+                Some(("example", x)) => format!("examples/{x}.rs"),
+                Some(("bench", x)) => format!("benches/{x}.rs"),
+                _ => format!("tests/{target}.rs"),
+            };
+            TestBinary::Integration { file }
+        }
+    };
+    Some((binary, name.trim()))
+}
+
+/// Whether a status word of nextest reports a failed test (`Some(true)`), a passed one
+/// (`Some(false)`, which takes back an earlier failed try) or neither.
+fn nextest_failed(status: &str) -> Option<bool> {
+    if let Some(retry) = status.strip_prefix("TRY ") {
+        // `TRY 2 PASS`, `TRY 2 FAIL`, `TRY 2 TMT`, `TRY 2 SEGV`, ...
+        return match retry.split_once(' ')?.1 {
+            "PASS" | "LEAK" => Some(false),
+            "SLOW" | "TRMNTG" => None,
+            _ => Some(true),
+        };
+    }
+    match status {
+        "FAIL" | "FAIL + LEAK" | "XFAIL" | "LEAK-FAIL" | "TIMEOUT" | "ABORT" => Some(true),
+        // a Unix signal (`SIGSEGV`, `ABORT SIG 40`) or a flaky test the config counts as failed
+        s if s.starts_with("SIG") || s.starts_with("ABORT SIG") || s.starts_with("FLKY-FL ") => Some(true),
+        s if s.starts_with("FLAKY ") => Some(false),
+        _ => None,
+    }
+}
+
+/// `(failed, binary, name)` of a nextest line that reports how a test ended.
+fn nextest_result(line: &str) -> Option<(bool, TestBinary, &str)> {
+    let (status, _, rest) = nextest_line(line)?;
+    let failed = nextest_failed(status)?;
+    let (binary, name) = nextest_test(rest)?;
+    Some((failed, binary, name))
+}
+
+/// `(test name, seconds)` of a nextest `SLOW [> 60.000s]` line (`TRY 2 SLOW` on a retry).
+fn nextest_slow_line(line: &str) -> Option<(&str, u64)> {
+    let (status, time, rest) = nextest_line(line)?;
+    if status != "SLOW" && !(status.starts_with("TRY ") && status.ends_with(" SLOW")) {
+        return None;
+    }
+    let secs: f64 = time.strip_prefix('>')?.trim().strip_suffix('s')?.parse().ok()?;
+    Some((nextest_test(rest)?.1, secs as u64))
+}
+
 /// The tests a gate has reported as slow so far, in the order first seen, each once.
 #[derive(Default)]
 struct SlowTests {
     names: Vec<String>,
-    /// The threshold the first warning named (libtest says 60).
+    /// The threshold the first warning named (libtest says 60, nextest its `slow-timeout`).
     secs: Option<u64>,
     /// When this runner first saw a warning; `slow_after_s` counts from here.
     first_seen: Option<Instant>,
@@ -187,7 +291,8 @@ struct SlowTests {
 
 impl SlowTests {
     fn feed(&mut self, line: &str) {
-        let Some((name, secs)) = slow_test_line(line) else {
+        let line = uncolored(line);
+        let Some((name, secs)) = slow_test_line(&line).or_else(|| nextest_slow_line(&line)) else {
             return;
         };
         if !self.names.iter().any(|n| n == name) {
@@ -663,7 +768,8 @@ pub fn stage_specs(gates: &[GateCfg], stage: GateWhen) -> Vec<GateSpec> {
         .collect()
 }
 
-/// The test binary a `cargo test` run printed in its `Running ...` line.
+/// The test binary of a failing test: the `Running ...` line of `cargo test`, or the binary id of
+/// nextest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TestBinary {
     /// `Running unittests <root> (...<exe>)`: `krate` is the directory name under `crates/` (the exe
@@ -675,7 +781,7 @@ pub enum TestBinary {
     Doc,
 }
 
-/// One failing test of a `cargo test` tail. `binary` is `None` when the tail does not say which
+/// One failing test of a `cargo test` or nextest tail. `binary` is `None` when the tail does not say which
 /// binary it ran in (the `Running` line was cut off).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedTest {
@@ -716,8 +822,10 @@ fn binary_of(line: &str) -> Option<Option<TestBinary>> {
     }))
 }
 
-/// The tests a `cargo test` tail reports as failed: the `---- <name> stdout ----` headers and the
-/// indented `failures:` list, each name once, in the order first seen.
+/// The tests a gate tail reports as failed, each once per binary, in the order first seen: the
+/// status lines of nextest (`FAIL`, `TIMEOUT`, `ABORT`, ...), and the `---- <name> stdout ----`
+/// headers and `failures:` lists of `cargo test`. The latter two count at the start of a line only:
+/// nextest indents what a test printed, its libtest report included.
 ///
 /// A name belongs to the nearest `Running` line above it. The gate output is stdout followed by
 /// stderr and cargo prints `Running` on stderr, so a name with none above it takes the last binary
@@ -733,7 +841,10 @@ pub fn failed_tests(tail: &str) -> Vec<FailedTest> {
         if name.is_empty() {
             return;
         }
-        match found.iter_mut().find(|f| f.name == name) {
+        let same = |f: &&mut FailedTest| {
+            f.name == name && (f.binary.is_none() || binary.is_none() || f.binary == *binary)
+        };
+        match found.iter_mut().find(same) {
             // seen before its binary was known (stdout comes first): a later sighting names it
             Some(f) => {
                 if f.binary.is_none() {
@@ -747,6 +858,18 @@ pub fn failed_tests(tail: &str) -> Vec<FailedTest> {
         }
     }
     for line in tail.lines() {
+        let line = uncolored(line);
+        let line = line.as_ref();
+        if let Some((failed, binary, name)) = nextest_result(line) {
+            in_list = false;
+            let binary = Some(binary);
+            if failed {
+                add(name, &binary, &mut found);
+            } else {
+                found.retain(|f| f.name != name || f.binary != binary);
+            }
+            continue;
+        }
         if let Some(binary) = binary_of(line) {
             current = binary;
             last = current.clone();
@@ -754,7 +877,7 @@ pub fn failed_tests(tail: &str) -> Vec<FailedTest> {
             continue;
         }
         let t = line.trim();
-        if t == "failures:" {
+        if line.trim_end() == "failures:" {
             (in_list, listed) = (true, false);
             continue;
         }
@@ -769,7 +892,8 @@ pub fn failed_tests(tail: &str) -> Vec<FailedTest> {
             }
             in_list = false;
         }
-        if let Some(name) = t
+        if let Some(name) = line
+            .trim_end()
             .strip_prefix("---- ")
             .and_then(|r| r.strip_suffix(" stdout ----"))
         {
@@ -800,7 +924,8 @@ fn running_line(binary: Option<&TestBinary>) -> String {
 }
 
 /// A short block for the end of a gate tail that lists the failing tests of `full`, when the cut
-/// `cut` no longer tells the same story. The tail is the last [`TAIL_LINES`] lines of stdout followed
+/// `cut` no longer tells the same story, and always after a nextest run: the Queue and Inbox views
+/// read `failures:` lists, not status lines. The tail is the last [`TAIL_LINES`] lines of stdout followed
 /// by stderr, and cargo writes a stderr line for every crate it builds and every binary it runs, so in
 /// a workspace run the failures list is pushed out by the lines after it. The block is in the format
 /// [`failed_tests`] reads: the `Running` line of the binary, `failures:`, the indented names.
@@ -809,12 +934,18 @@ fn running_line(binary: Option<&TestBinary>) -> String {
 /// that maps to no file, so it never counts as foreign: that many failures are not a flake.
 fn failed_summary(full: &str, cut: &str) -> Option<String> {
     let all = failed_tests(full);
-    if all.is_empty() || failed_tests(cut) == all {
+    let nextest = full
+        .lines()
+        .any(|l| matches!(nextest_result(&uncolored(l)), Some((true, ..))));
+    if all.is_empty() || (!nextest && failed_tests(cut) == all) {
         return None;
     }
-    let mut out = String::from("[klobuk] failed tests, read from the output before the tail cut it:");
+    let mut out = String::from("[klobuk] failed tests of this run:");
     let mut group: Option<&Option<TestBinary>> = None;
-    for t in all.iter().take(SUMMARY_MAX_TESTS) {
+    // one `Running` line per binary: nextest reports the binaries interleaved
+    let mut listed: Vec<&FailedTest> = all.iter().take(SUMMARY_MAX_TESTS).collect();
+    listed.sort_by_key(|t| all.iter().position(|first| first.binary == t.binary));
+    for t in listed {
         if group != Some(&t.binary) {
             out.push_str(&format!("\n{}\nfailures:", running_line(t.binary.as_ref())));
             group = Some(&t.binary);

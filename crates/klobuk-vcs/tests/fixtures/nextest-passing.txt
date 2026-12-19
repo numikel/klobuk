@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+────────────
+ Nextest run ID 5f2a8cd9-df13-4d2a-8233-07393e4e0b8b with nextest profile: default
+    Starting 2 tests across 2 binaries (4 tests skipped)
+        PASS [   0.021s] (1/2) notes tests::trims_the_title
+        PASS [   0.034s] (2/2) notes::search finds_by_word
+────────────
+     Summary [   0.034s] 2 tests run: 2 passed, 4 skipped
