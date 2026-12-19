@@ -340,7 +340,12 @@ fn status(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
     };
     let cost_now = cost.unwrap_or(run.cost_usd);
     let over = run.budget_usd.map(|b| cost_now > b).unwrap_or(false);
-    let trip = over && run.state != RunState::OverBudget;
+    // the first status line past this budget: one BLOCKER for each such crossing, whatever the state did
+    // in between. A raise lifts the budget to the stored cost or above, so the next crossing counts again.
+    let crossed = over && run.budget_usd.is_some_and(|b| run.cost_usd <= b);
+    // after the crossing only a `working` run is stopped again: one that is finishing, verifying or over
+    // stays where it is
+    let trip = run.state != RunState::OverBudget && (crossed || (over && run.state == RunState::Working));
     if trip {
         patch.state = Some(RunState::OverBudget);
         patch.exit_reason = Some(format!(
@@ -349,7 +354,7 @@ fn status(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         ));
     }
     ctx.store.update_run(&run.id, &patch)?;
-    if trip {
+    if crossed {
         blocker(
             ctx,
             run,

@@ -3001,3 +3001,37 @@ fn a_stop_waits_for_the_gate_run_in_flight_and_records_its_result() {
     assert_eq!(queue_states(&g), [MergeState::Merged], "{stderr}");
     assert_eq!(g.runs().len(), 1, "the gate ran once and its result counted");
 }
+
+/// The status line of the worker's session, as Claude Code calls it.
+fn status_line(repo: &Repo, issue: &str, cost: f64) {
+    use std::io::Write;
+    let mut child = repo
+        .klobuk()
+        .args(["hook", "status"])
+        .env("KLOBUK_ISSUE", issue)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({ "cost": { "total_cost_usd": cost } }).to_string();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn the_loop_keeps_an_over_budget_run_over_budget_while_its_agent_works() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/**"]);
+    repo.ok(&["run", "start", &a]);
+    // over the default budget of $5, while a command the budget does not deny still runs
+    status_line(&repo, &a, 6.0);
+    fake_runtime(&repo)
+        .script(serde_json::json!({ "info": [{"state": "working"}] }))
+        .unwrap();
+
+    let mut live = LiveServe::start(&repo, &LOOP);
+    live.wait_until(|_| pulse_now(&repo)["ticks"].as_u64().unwrap_or(0) >= 3);
+    assert_eq!(repo.ok(&["run", "list"])[0]["state"], "over_budget");
+    live.stop();
+}

@@ -556,3 +556,100 @@ fn a_status_line_refresh_that_spent_nothing_is_no_sign_of_life() {
     hook(&f.wt, "status", &env, &status(0.6));
     assert_ne!(seen(None).as_deref(), Some(long_ago));
 }
+
+// ---- one BLOCKER per budget crossing (asf-287); every number below is invented ----
+
+fn status_of_cost(f: &Fixture, cost: f64) -> String {
+    let payload = serde_json::json!({
+        "session_id": "sess-1", "transcript_path": "C:/x.jsonl",
+        "cost": { "total_cost_usd": cost, "total_duration_ms": 1000 },
+        "context_window": { "total_input_tokens": 1200, "total_output_tokens": 300 }
+    });
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    let (code, out, _) = hook(&f.wt, "status", &env, &payload);
+    assert_eq!(code, 0);
+    out
+}
+
+fn blockers(f: &Fixture) -> usize {
+    store(f)
+        .comments(&f.issue)
+        .unwrap()
+        .iter()
+        .filter(|c| c.kind == CommentType::Blocker)
+        .count()
+}
+
+fn run_of(f: &Fixture) -> Run {
+    store(f).get_run(&f.run_id).unwrap().unwrap()
+}
+
+fn set_state(f: &Fixture, state: RunState) {
+    let patch = RunPatch {
+        state: Some(state),
+        ..RunPatch::default()
+    };
+    store(f).update_run(&f.run_id, &patch).unwrap();
+}
+
+#[test]
+fn a_run_moved_back_to_working_while_over_budget_is_stopped_again_without_a_second_blocker() {
+    let f = fixture(None);
+    status_of_cost(&f, 1.5);
+    assert_eq!((run_of(&f).state, blockers(&f)), (RunState::OverBudget, 1));
+
+    // something else moved the state (a send-back reopens a run): the crossing is the same one
+    set_state(&f, RunState::Working);
+    assert!(status_of_cost(&f, 1.6).contains("OVER BUDGET"));
+    assert_eq!((run_of(&f).state, blockers(&f)), (RunState::OverBudget, 1));
+}
+
+#[test]
+fn crossing_a_raised_budget_files_a_new_blocker() {
+    let f = fixture(None);
+    status_of_cost(&f, 1.5);
+    status_of_cost(&f, 1.7);
+    assert_eq!(blockers(&f), 1);
+
+    f.repo.ok(&["run", "budget", f.issue.as_str(), "3"]);
+    status_of_cost(&f, 2.5);
+    assert_eq!((run_of(&f).state, blockers(&f)), (RunState::Working, 1));
+
+    status_of_cost(&f, 3.5);
+    assert_eq!((run_of(&f).state, blockers(&f)), (RunState::OverBudget, 2));
+    status_of_cost(&f, 3.6);
+    assert_eq!(blockers(&f), 2);
+}
+
+#[test]
+fn a_cap_stopped_run_that_then_crosses_its_budget_files_the_budget_blocker() {
+    let f = fixture(None);
+    set_state(&f, RunState::OverBudget);
+    status_of_cost(&f, 1.5);
+    status_of_cost(&f, 1.6);
+    assert_eq!((run_of(&f).state, blockers(&f)), (RunState::OverBudget, 1));
+}
+
+#[test]
+fn a_status_line_over_budget_does_not_take_back_a_run_that_has_moved_on() {
+    let f = fixture(None);
+    status_of_cost(&f, 1.5);
+    for state in [
+        RunState::Finishing,
+        RunState::Verifying,
+        RunState::Succeeded,
+        RunState::Aborted,
+    ] {
+        set_state(&f, state);
+        status_of_cost(&f, 1.6);
+        assert_eq!((run_of(&f).state, blockers(&f)), (state, 1));
+    }
+}
+
+#[test]
+fn a_run_waiting_on_a_dialog_is_stopped_when_it_crosses_its_budget() {
+    let f = fixture(None);
+    set_state(&f, RunState::Blocked);
+    status_of_cost(&f, 1.5);
+    assert_eq!((run_of(&f).state, blockers(&f)), (RunState::OverBudget, 1));
+}

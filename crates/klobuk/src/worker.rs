@@ -3081,8 +3081,10 @@ impl<'a> Worker<'a> {
                     ..RunPatch::default()
                 },
             )?;
+            // only a raised budget or an abort ends `over_budget`: neither a command the stopped worker
+            // still runs nor a dialog it sits on may move the run out of it
             match info.state {
-                AgentState::Blocked if run.state != RunState::Blocked => {
+                AgentState::Blocked if !matches!(run.state, RunState::Blocked | RunState::OverBudget) => {
                     let screen = self.rt.read(&handle, 40).unwrap_or_default();
                     self.set_state(run, RunState::Blocked, None)?;
                     self.blocker(
@@ -3104,7 +3106,7 @@ impl<'a> Worker<'a> {
                         detail: "agent blocked on a prompt".into(),
                     });
                 }
-                AgentState::Working if run.state != RunState::Working => {
+                AgentState::Working if !matches!(run.state, RunState::Working | RunState::OverBudget) => {
                     self.set_state(run, RunState::Working, None)?;
                     transitions.push(Transition {
                         run_id: run.id.clone(),

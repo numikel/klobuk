@@ -2883,3 +2883,70 @@ fn the_continue_message_is_not_typed_over_what_stands_in_the_input_box() {
     watch_once(&f);
     assert_eq!(prompts(&f).len(), 1);
 }
+
+// ---- `watch` leaves an over_budget run alone (asf-287) ----
+
+fn agent_reports(f: &F, state: &str) {
+    fake(f)
+        .script(serde_json::json!({ "info": [{ "state": state }] }))
+        .unwrap();
+}
+
+#[test]
+fn watch_leaves_an_over_budget_run_alone_until_the_budget_is_raised() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    status_line(&f, 6.0);
+    let reason = active_run(&f).exit_reason;
+    for state in ["working", "blocked", "working"] {
+        agent_reports(&f, state);
+        let res = watch_once(&f);
+        assert!(
+            res["transitions"].as_array().unwrap().is_empty(),
+            "{state}: {res}"
+        );
+        let run = active_run(&f);
+        assert_eq!(
+            (run.state, run.exit_reason),
+            (RunState::OverBudget, reason.clone()),
+            "{state}"
+        );
+    }
+
+    // once raised, the run is watched like any other: a dialog that is still open is noticed
+    f.repo.ok(&["run", "budget", &f.issue, "14"]);
+    agent_reports(&f, "blocked");
+    let res = watch_once(&f);
+    assert_eq!(res["transitions"][0]["to"], "blocked", "{res}");
+}
+
+#[test]
+fn a_run_stopped_by_the_tool_call_cap_stays_stopped_while_its_agent_keeps_working() {
+    let f = setup();
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        s.contains("max_tool_calls = 1000"),
+        "config template lacks the cap"
+    );
+    std::fs::write(&cfg, s.replace("max_tool_calls = 1000", "max_tool_calls = 2")).unwrap();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let post_tool = serde_json::json!({
+        "session_id": "s", "transcript_path": "C:/x.jsonl", "hook_event_name": "PostToolUse",
+        "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": ""},
+        "tool_use_id": "t", "duration_ms": 1
+    });
+    for _ in 0..3 {
+        hook_call(&f, "post-tool", &post_tool);
+    }
+    assert_eq!(active_run(&f).state, RunState::OverBudget);
+
+    agent_reports(&f, "working");
+    for _ in 0..3 {
+        watch_once(&f);
+        // right after the pass, before any hook could put the state back
+        assert_eq!(active_run(&f).state, RunState::OverBudget);
+        assert!(!edit_allowed(&f));
+        hook_call(&f, "post-tool", &post_tool);
+    }
+}
