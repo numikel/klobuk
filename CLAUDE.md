@@ -24,7 +24,8 @@ from memory. Herdr facts verified for 0.9.5 / protocol 22 are in project memory 
 ```
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo nextest run --workspace
+cargo test --workspace --doc
 ```
 Locally run `cargo fmt --all` first, then clippy, then tests.
 
