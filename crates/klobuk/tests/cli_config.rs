@@ -632,10 +632,27 @@ fn set_gives_no_hint_when_no_merge_could_trip_over_the_config() {
     r.ok(&["config", "set", "scheduler.max_parallel", "6"]);
     let res = r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
     assert_eq!(res["uncommitted"], Value::Null, "{res}");
+}
 
-    // the github target never fast-forwards the main checkout
+/// The queue pulls the main checkout with the github target, and git refuses the pull over an
+/// uncommitted file that the merged branch changed.
+#[test]
+fn a_github_target_repository_warns_too() {
+    let r = Repo::initialised();
+    commit_all(&r);
     let res = r.ok(&["config", "set", "merge.target", "github"]);
-    assert_eq!(res["uncommitted"], Value::Null, "{res}");
+    let hint = &res["uncommitted"];
+    assert_eq!(
+        hint["files"],
+        serde_json::json!([".factory/config.toml"]),
+        "{res}"
+    );
+    let message = hint["message"].as_str().unwrap();
+    assert!(
+        message.contains("cannot pull a merged branch that changes this file"),
+        "{message}"
+    );
+    assert!(!message.contains("will not be merged"), "{message}");
 }
 
 #[test]

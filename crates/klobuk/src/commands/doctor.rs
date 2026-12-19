@@ -171,16 +171,9 @@ fn gitignore_check(ctx: &Ctx) -> Check {
 }
 
 /// Factory files git tracks (the config, the issue export) that differ from the last commit: a branch
-/// that changes one of them will not be merged. Advisory; the owner's other work is not doctor's matter.
+/// that changes one of them is not merged, or not pulled. Advisory; the owner's other work is not doctor's
+/// matter.
 fn checkout_check(ctx: &Ctx) -> Check {
-    if ctx.config.merge.target == "github" {
-        return Check {
-            name: "checkout",
-            ok: true,
-            required: false,
-            detail: "skipped: [merge] target is github, the main checkout is not merged into".into(),
-        };
-    }
     let found = ctx
         .store
         .list_issues(&IssueFilter::default())

@@ -22,7 +22,7 @@ use super::bindings::{footer_hints, Binding};
 use super::overlays::{self, Mode, Screen};
 use super::snapshot::{trunc, LoopInfo, Need, NeedSource, Snapshot};
 use super::theme::{Mark, Theme};
-use crate::commands::repo::{listed_first, Uncommitted};
+use crate::commands::repo::{listed_first, Blocks, Uncommitted};
 use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 
 /// Smallest terminal the views are laid out for; below it one centred line says so.
@@ -334,16 +334,19 @@ fn uncommitted_banner(found: &Uncommitted, width: usize, theme: &Theme) -> Line<
     let files = listed_first(&found.files, 1);
     let which = if found.files.len() > 1 { "them" } else { "it" };
     let head = format!("{} uncommitted: {files}", Mark::Needs.glyph());
-    let (long, tail) = if found.blocks_every_branch() {
-        (
+    let (long, tail) = match found.blocks() {
+        Blocks::Everything => (
             format!("{head} · no branch will be merged until committed · [1] Now"),
             " · no branch will be merged · [1] Now",
-        )
-    } else {
-        (
+        ),
+        Blocks::Merge => (
             format!("{head} · a branch changing {which} will not be merged · [1] Now"),
             " · will not be merged · [1] Now",
-        )
+        ),
+        Blocks::Pull => (
+            format!("{head} · main cannot pull a branch that changes {which} · [1] Now"),
+            " · blocks the pull of main · [1] Now",
+        ),
     };
     let line = if super::snapshot::text_width(&long) <= width {
         long

@@ -962,3 +962,49 @@ fn serve_once_warns_before_the_tick_even_when_the_tick_fails() {
         "{err}"
     );
 }
+
+/// A committed repository on the fake runtime that merges through GitHub.
+fn committed_github_repo() -> Repo {
+    let r = committed_fake_repo();
+    let cfg = r.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    assert!(s.contains("target = \"local\""), "{s}");
+    std::fs::write(&cfg, s.replace("target = \"local\"", "target = \"github\"")).unwrap();
+    commit_all(&r);
+    // doctor requires an authenticated `gh` and a remote with this target
+    common::git(
+        r.path(),
+        &["remote", "add", "origin", "https://example.com/sample.git"],
+    );
+    r
+}
+
+#[test]
+fn a_github_target_warns_that_the_owners_file_blocks_every_branch() {
+    let r = committed_github_repo();
+    let id = r.create_issue("code", &["--ready", "--scope", "src/**"]);
+    dirty_readme(&r);
+
+    let (_, err) = human(&r, &["run", "start", &id]);
+    for part in ["WARNING", "README.txt", "No branch will be merged"] {
+        assert!(err.contains(part), "{part:?} missing in {err}");
+    }
+}
+
+#[test]
+fn a_github_target_says_a_factory_file_stops_the_pull_not_the_merge() {
+    let r = committed_github_repo();
+    let id = r.create_issue("factory", &["--ready", "--scope", ".factory/**"]);
+    r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+
+    let (report, code) = doctor_with_fake_gh(&r, true);
+    assert_eq!(code, 0, "{report}");
+    let found = check(&report["result"], "checkout");
+    assert_eq!(found["ok"], false, "{found}");
+    let detail = found["detail"].as_str().unwrap();
+    assert!(detail.contains("cannot pull a merged branch"), "{detail}");
+
+    let res = r.ok(&["run", "start", &id]);
+    let named = res["blocked_merges"][0]["message"].as_str().unwrap();
+    assert!(named.contains("cannot pull its merged branch"), "{named}");
+}

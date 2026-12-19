@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::commands::repo::Blocks;
 use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
@@ -379,9 +380,13 @@ fn commit_hint(snap: &Snapshot, width: usize) -> Vec<String> {
     let Some(own) = own else {
         return Vec::new();
     };
-    let head =
-        "uncommitted: a branch that changes config.toml will not be merged; commit in the repository root:";
-    let mut lines = wrap_text(head, width);
+    let consequence = match own.blocks() {
+        Blocks::Pull => "main cannot pull a merged branch that changes config.toml",
+        // the config file alone is a factory file, so `Everything` does not happen here
+        Blocks::Everything | Blocks::Merge => "a branch that changes config.toml will not be merged",
+    };
+    let head = format!("uncommitted: {consequence}; commit in the repository root:");
+    let mut lines = wrap_text(&head, width);
     // `;` runs in PowerShell 5.1 and in bash; a line that would wrap is two lines instead
     let joined = format!("  {}", own.commands.join("; "));
     if text_width(&joined) <= width {

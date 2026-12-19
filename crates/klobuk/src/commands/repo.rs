@@ -41,9 +41,9 @@ pub fn run(cli: &Cli, cmd: &RepoCmd) -> Result<Rendered, AppError> {
 }
 
 /// Tracked files of the main checkout with uncommitted changes. The merge queue blocks a branch that
-/// changes one of them (`commands/merge.rs`, step 2b), and with one outside `.factory/` the
-/// fast-forward refuses every branch, so klobuk says it before a worker has finished. It only warns:
-/// nothing is committed and nothing is refused.
+/// changes one of them, or with the `github` target cannot pull it once merged, and one outside
+/// `.factory/` stops every branch ([`Blocks`]), so klobuk says it before a worker has finished. It only
+/// warns: nothing is committed and nothing is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Uncommitted {
     pub files: Vec<String>,
@@ -55,6 +55,20 @@ pub struct Uncommitted {
     /// The `files` `git add` cannot be given ([`git::Change::gone`]).
     #[serde(skip)]
     gone: Vec<String>,
+    /// `[merge] target = "github"`: the branch is merged on GitHub and the main checkout only pulls.
+    #[serde(skip)]
+    github: bool,
+}
+
+/// What the queue cannot do while the files stay uncommitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocks {
+    /// A file outside `.factory/`: no fast-forward and no pull of main (`blocking_dirty`).
+    Everything,
+    /// Factory files, `local` target: a branch that changes one is not merged.
+    Merge,
+    /// Factory files, `github` target: the pull request is merged, but main cannot pull it.
+    Pull,
 }
 
 /// The commit of the suggested commands, and the two that take every tracked change.
@@ -69,21 +83,34 @@ impl Uncommitted {
     /// `None` when `files` is empty. All of them are taken to be addable by name.
     #[cfg(test)]
     pub fn new(files: Vec<String>) -> Option<Uncommitted> {
-        Uncommitted::build(files, Vec::new())
+        Uncommitted::build(files, Vec::new(), false)
     }
 
-    /// Whether no branch at all is merged while these files stay uncommitted.
-    pub fn blocks_every_branch(&self) -> bool {
-        outside_factory(&self.files)
+    pub fn blocks(&self) -> Blocks {
+        blocks(&self.files, self.github)
+    }
+
+    /// The warning that names a task and the uncommitted files its file scope holds.
+    pub fn blocked_message(&self, issue: &IssueId, files: &str) -> String {
+        let consequence = match self.blocks() {
+            Blocks::Pull => "the main checkout cannot pull its merged branch unless you commit first",
+            Blocks::Everything | Blocks::Merge => "its merge will be blocked unless you commit first",
+        };
+        format!("{issue}: its file scope holds the uncommitted {files}; {consequence}")
+    }
+
+    #[cfg(test)]
+    pub fn on_github(self) -> Uncommitted {
+        Uncommitted::build(self.files, self.gone, true).expect("it holds files")
     }
 
     /// The same about those files `keep` accepts.
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Option<Uncommitted> {
         let kept = |list: &[String]| list.iter().filter(|f| keep(f)).cloned().collect();
-        Uncommitted::build(kept(&self.files), kept(&self.gone))
+        Uncommitted::build(kept(&self.files), kept(&self.gone), self.github)
     }
 
-    fn build(files: Vec<String>, gone: Vec<String>) -> Option<Uncommitted> {
+    fn build(files: Vec<String>, gone: Vec<String>, github: bool) -> Option<Uncommitted> {
         if files.is_empty() {
             return None;
         }
@@ -102,10 +129,16 @@ impl Uncommitted {
         } else {
             ("one of these files", "they are")
         };
-        let consequence = if outside_factory(&files) {
-            format!("No branch will be merged into the main checkout until {until} committed.")
-        } else {
-            format!("A branch that changes {which} will not be merged until {until} committed.")
+        let consequence = match blocks(&files, github) {
+            Blocks::Everything => {
+                format!("No branch will be merged into the main checkout until {until} committed.")
+            }
+            Blocks::Merge => {
+                format!("A branch that changes {which} will not be merged until {until} committed.")
+            }
+            Blocks::Pull => format!(
+                "The main checkout cannot pull a merged branch that changes {which} until {until} committed."
+            ),
         };
         let message = format!(
             "uncommitted changes to tracked files in the main checkout: {}\n{consequence} Commit in the \
@@ -119,15 +152,22 @@ impl Uncommitted {
             commands,
             message,
             gone,
+            github,
         })
     }
 }
 
-/// The factory's own files do not stop a fast-forward; any other modified tracked file does
+/// The factory's own files do not stop a fast-forward or a pull; any other modified tracked file does
 /// (`blocking_dirty` in `klobuk-vcs`).
-fn outside_factory(files: &[String]) -> bool {
+fn blocks(files: &[String], github: bool) -> Blocks {
     let factory = format!("{FACTORY_DIR}/");
-    files.iter().any(|f| !f.starts_with(&factory))
+    if files.iter().any(|f| !f.starts_with(&factory)) {
+        Blocks::Everything
+    } else if github {
+        Blocks::Pull
+    } else {
+        Blocks::Merge
+    }
 }
 
 /// `path` as an argument that PowerShell and bash read the same way; `None` when no spelling is safe
@@ -163,12 +203,8 @@ pub fn listed_first(files: &[String], max: usize) -> String {
 }
 
 /// The files a merge can trip over: every uncommitted tracked file of `root`, but the issue export only
-/// when the scope of an open issue names it (klobuk rewrites it on its own). None with the `github`
-/// target, which never fast-forwards the main checkout.
+/// when the scope of an open issue names it (klobuk rewrites it on its own).
 pub fn uncommitted(root: &Path, config: &Config, issues: &[Issue]) -> Result<Option<Uncommitted>, AppError> {
-    if config.merge.target == "github" {
-        return Ok(None);
-    }
     let export = format!("{FACTORY_DIR}/{EXPORT_FILE}");
     let mut changes = git::uncommitted_tracked(root)?;
     changes.retain(|c| {
@@ -186,6 +222,7 @@ pub fn uncommitted(root: &Path, config: &Config, issues: &[Issue]) -> Result<Opt
     Ok(Uncommitted::build(
         changes.into_iter().map(|c| c.path).collect(),
         gone,
+        config.merge.target == "github",
     ))
 }
 
@@ -206,20 +243,14 @@ pub struct BlockedMerge {
     pub message: String,
 }
 
-/// The warning that names a task and the uncommitted files its file scope holds.
-pub fn blocked_message(issue: &IssueId, files: &str) -> String {
-    format!(
-        "{issue}: its file scope holds the uncommitted {files}; its merge will be blocked unless you commit first"
-    )
-}
-
 /// What [`uncommitted`] means for the task `issue`; `None` when its scope names none of the files.
 pub fn blocked_merge(found: Option<&Uncommitted>, issue: &Issue) -> Option<BlockedMerge> {
-    let files = scope_matches(&found?.files, &issue.file_scope);
+    let found = found?;
+    let files = scope_matches(&found.files, &issue.file_scope);
     if files.is_empty() {
         return None;
     }
-    let message = blocked_message(&issue.id, &listed(&files));
+    let message = found.blocked_message(&issue.id, &listed(&files));
     Some(BlockedMerge {
         issue: issue.id.clone(),
         files,

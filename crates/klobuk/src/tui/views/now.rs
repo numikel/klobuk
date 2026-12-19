@@ -21,7 +21,7 @@ use klobuk_store::serve_pulse::{self, LoopState};
 
 use super::steps::run_gate_text;
 use crate::commands::repo::{
-    all_changes_commands, blocked_merge, blocked_message, listed, listed_first, BlockedMerge, Uncommitted,
+    all_changes_commands, blocked_merge, listed, listed_first, BlockedMerge, Blocks, Uncommitted,
 };
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
@@ -489,11 +489,17 @@ fn uncommitted_lines(
     } else {
         all_changes_commands()
     };
-    let why = if found.blocks_every_branch() {
-        let until = if count == 1 { "it is" } else { "they are" };
-        format!("no branch will be merged until {until} committed; in the repository root:")
-    } else {
-        format!("a branch that changes {which} will not be merged; commit in the repository root:")
+    let why = match found.blocks() {
+        Blocks::Everything => {
+            let until = if count == 1 { "it is" } else { "they are" };
+            format!("no branch will be merged until {until} committed; in the repository root:")
+        }
+        Blocks::Merge => {
+            format!("a branch that changes {which} will not be merged; commit in the repository root:")
+        }
+        Blocks::Pull => {
+            format!("main cannot pull a merged branch that changes {which}; commit in the repository root:")
+        }
     };
     let mut lines = Vec::new();
     for (i, part) in wrap_text(&head, width.saturating_sub(6)).into_iter().enumerate() {
@@ -512,7 +518,7 @@ fn uncommitted_lines(
     push(5, &why);
     // one line a task, cut at the edge: the task and its file lead the sentence
     for b in blocked.iter().take(SHOWN) {
-        let message = blocked_message(&b.issue, &listed_first(&b.files, 1));
+        let message = found.blocked_message(&b.issue, &listed_first(&b.files, 1));
         push(5, &trunc(&message, width.saturating_sub(6)));
     }
     if blocked.len() > SHOWN {

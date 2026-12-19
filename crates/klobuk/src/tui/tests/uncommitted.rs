@@ -172,6 +172,11 @@ fn the_loader_reads_the_uncommitted_files_of_the_main_checkout() {
         load().uncommitted,
         Uncommitted::new(vec![CONFIG_PATH.to_string()])
     );
+
+    let github = Config::default_toml().replace("target = \"local\"", "target = \"github\"");
+    assert_ne!(github, Config::default_toml());
+    std::fs::write(root.join(CONFIG_PATH), github).unwrap();
+    assert!(load().uncommitted.is_some(), "the github target pulls main");
 }
 
 #[test]
@@ -295,4 +300,42 @@ fn now_never_breaks_a_command_across_two_lines() {
     let t = screen(View::Now, s, 120, 30);
     let named = format!("{commit} -- {}", long(1));
     assert!(t.lines().any(|l| l.trim() == named), "{t}");
+}
+
+#[test]
+fn a_github_target_says_a_factory_file_stops_the_pull_of_main() {
+    let on_github = |mut s: Snapshot| {
+        s.uncommitted = dirty(Snapshot::default(), CONFIG_PATH)
+            .uncommitted
+            .map(Uncommitted::on_github);
+        s
+    };
+    let mut task = busy(Status::InProgress, true);
+    task.issues[0].file_scope = vec![".factory/**".into()];
+    for (view, s, said) in [
+        (
+            View::Now,
+            task,
+            "asf-1: its file scope holds the uncommitted .factory/config.toml; the main checkout cannot",
+        ),
+        (
+            View::Now,
+            desk(vec![]),
+            "main cannot pull a merged branch that changes it",
+        ),
+        (
+            View::Board,
+            desk(vec![]),
+            "main cannot pull a branch that changes it",
+        ),
+        (
+            View::Config,
+            desk(vec![]),
+            "main cannot pull a merged branch that changes config.toml",
+        ),
+    ] {
+        let t = screen(view, on_github(s), 120, 30);
+        assert!(t.contains(said), "{view:?}: {said:?} missing:\n{t}");
+        assert!(!t.contains("will not be merged"), "{view:?}:\n{t}");
+    }
 }

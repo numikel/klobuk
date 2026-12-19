@@ -584,9 +584,10 @@ brief of the worker that later picks it up.
 `klobuk repo init` writes this template to `.factory/config.toml`. Unknown sections are ignored.
 
 Git tracks that file, so commit it after you change it (by hand, with `klobuk config set` or in the
-TUI). Klobuk never commits for you. With the `local` merge target an uncommitted file under
-`.factory/`, this one included, keeps a branch that changes it from being merged; an uncommitted
-change to any other tracked file of the main checkout stops every merge. Commit or restore it.
+TUI). Klobuk never commits for you. An uncommitted change to a tracked file of the main checkout
+outside `.factory/` stops every merge. One under `.factory/`, this file included, stops a branch that
+changes the same file: the `local` merge target does not merge it, and with `github` the main checkout
+cannot pull it once the pull request is merged. Commit or restore it.
 `config set`, `repo doctor`, `run start`, `serve` and the TUI warn and name the commands.
 
 Change the common settings without opening the file:
