@@ -1120,7 +1120,7 @@ pub fn load_snapshot(
     }
     let silent: Vec<IssueId> = runs
         .iter()
-        .filter(|r| is_marked_silent(&ctx.root, &r.issue_id))
+        .filter(|r| is_marked_silent(&ctx.root, r))
         .map(|r| r.issue_id.clone())
         .collect();
     // a `finishing` worker has handed over its report and waits for the gate slot: it reports nothing

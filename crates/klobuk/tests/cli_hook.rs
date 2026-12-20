@@ -952,3 +952,42 @@ fn the_unanswered_question_of_a_two_question_dialog_is_closed() {
     assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
     assert_eq!(closed_and_unread(&f), (vec![asked[1].id], vec![asked[1].id]));
 }
+
+#[test]
+fn two_dialogs_pending_at_once_are_each_answered() {
+    let f = fixture(None);
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        ("KLOBUK_ISSUE", f.issue.as_str()),
+    ];
+    let of_call = |id: &str, q: serde_json::Value, answers: Option<serde_json::Value>| {
+        let mut v = dialog(&[q], answers.map(|a| serde_json::json!({ "answers": a })));
+        v["tool_use_id"] = id.into();
+        v
+    };
+    hook(&f.wt, "pre-tool", &env, &of_call("a", scope_question(), None));
+    hook(&f.wt, "pre-tool", &env, &of_call("b", drink(), None));
+    let q = "SCOPE: docs/a.md because the page is there";
+    let granted = serde_json::json!({ q: "Grant docs/a.md" });
+    hook(
+        &f.wt,
+        "post-tool",
+        &env,
+        &of_call("a", scope_question(), Some(granted)),
+    );
+    assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
+    assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
+    // the second dialog is still pending: its question stays unread for the human
+    let unread = store(&f).inbox("human", true, false).unwrap();
+    assert!(
+        unread.iter().any(|c| c.body.starts_with("Which drink?")),
+        "{unread:?}"
+    );
+    let tea = serde_json::json!({ "Which drink?": "Tea" });
+    hook(&f.wt, "post-tool", &env, &of_call("b", drink(), Some(tea)));
+    let answered: Vec<_> = of_kind(&f, CommentType::Answer)
+        .into_iter()
+        .map(|c| c.body)
+        .collect();
+    assert_eq!(answered, ["scope extended: docs/a.md", "Tea"]);
+}

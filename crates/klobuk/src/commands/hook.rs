@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use crate::cli::{Cli, HookCmd};
 use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
-use crate::worker::{dialog_grant, note_alive};
+use crate::tui::snapshot::unanswered_questions;
+use crate::worker::{dialog_call, dialog_grant, dialog_ids, note_alive};
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
 
@@ -301,12 +302,9 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
 /// text, however it was given. A granted `SCOPE:` request extends the scope as the human lane. A
 /// question the dialog left without a choice stays open.
 fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
-    let Some(asked) = ctx.store.last_run_event(&run.id, DIALOG_ASKED)? else {
+    let Some(asked) = dialog_call(ctx, run, &input["tool_use_id"])? else {
         return Ok(());
     };
-    if asked.payload["tool_use_id"] != input["tool_use_id"] {
-        return Ok(());
-    }
     let response = &input["tool_response"];
     let typed = response["response"].as_str().filter(|s| !s.trim().is_empty());
     let mut unanswered = Vec::new();
@@ -361,10 +359,7 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
         // the dialog has returned it to the session
         note_sent(ctx, run, answer.id)?;
     }
-    if unanswered.is_empty() {
-        ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
-    } else {
-        // not marked read: the cursor is per issue, and these still wait for the human
+    if !unanswered.is_empty() {
         ctx.store.append_event(&NewEvent {
             kind: DIALOG_CLOSED.into(),
             issue_id: Some(run.issue_id.clone()),
@@ -372,6 +367,15 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             actor: Some("hook".into()),
             payload: json!({ "ids": unanswered }),
         })?;
+    }
+    // the read cursor is per issue: it moves only when no dialog question, of this call or of another
+    // one still pending, waits for the human
+    let open = unanswered_questions(&ctx.store.comments(&run.issue_id)?);
+    if dialog_ids(ctx, &run.issue_id)?
+        .iter()
+        .all(|id| !open.contains(id))
+    {
+        ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
     }
     Ok(())
 }

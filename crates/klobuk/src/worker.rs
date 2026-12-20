@@ -211,10 +211,14 @@ pub const VERIFY_RERUN: &str = "run.verify_rerun";
 // error and once per verification stopped by the infrastructure, and in `auto_finish` only for a run
 // that was reopened by a send-back.
 fn events_of(ctx: &Ctx, id: &IssueId, kinds: &[&str]) -> Result<Vec<Event>, AppError> {
+    events_in(&ctx.store, id, kinds)
+}
+
+fn events_in(store: &impl IssueStore, id: &IssueId, kinds: &[&str]) -> Result<Vec<Event>, AppError> {
     let mut found = Vec::new();
     let mut seq = 0;
     loop {
-        let page = ctx.store.events_since(seq, 500)?;
+        let page = store.events_since(seq, 500)?;
         let Some(last) = page.last() else { break };
         seq = last.seq;
         found.extend(
@@ -247,22 +251,35 @@ pub(crate) fn owner_wait_of(store: &impl IssueStore, run: &Run) -> Result<Option
 /// The recorded questions of the dialog `run` shows: asked, not closed, not answered. The hook records
 /// them before the next tick marks the run `blocked`, so the run state is not asked.
 pub(crate) fn open_dialog_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<i64>, AppError> {
-    let Some(asked) = store.last_run_event(&run.id, DIALOG_ASKED)? else {
-        return Ok(Vec::new());
-    };
-    if store
-        .last_run_event(&run.id, DIALOG_CLOSED)?
-        .is_some_and(|closed| closed.seq > asked.seq)
-    {
-        return Ok(Vec::new());
-    }
+    // several dialogs can be pending at once: each question is judged by itself
+    let events = events_in(store, &run.issue_id, &[DIALOG_ASKED, DIALOG_CLOSED])?;
+    let closed: BTreeSet<i64> = events
+        .iter()
+        .filter(|e| e.kind == DIALOG_CLOSED)
+        .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_i64)
+        .collect();
     let comments = store.comments(&run.issue_id)?;
     let open = crate::tui::snapshot::unanswered_questions(&comments);
-    let ids = asked.payload["questions"].as_array().into_iter().flatten();
-    Ok(ids
+    Ok(events
+        .iter()
+        .filter(|e| e.kind == DIALOG_ASKED && e.run_id.as_ref() == Some(&run.id))
+        .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
         .filter_map(|q| q["id"].as_i64())
-        .filter(|id| open.contains(id))
+        .filter(|id| open.contains(id) && !closed.contains(id))
         .collect())
+}
+
+/// The record of one AskUserQuestion call of `run`, by its `tool_use_id`: a newer call may be pending.
+pub(crate) fn dialog_call(
+    ctx: &Ctx,
+    run: &Run,
+    tool_use_id: &serde_json::Value,
+) -> Result<Option<Event>, AppError> {
+    Ok(events_of(ctx, &run.issue_id, &[DIALOG_ASKED])?
+        .into_iter()
+        .rev()
+        .find(|e| e.run_id.as_ref() == Some(&run.id) && &e.payload["tool_use_id"] == tool_use_id))
 }
 
 /// The QUESTION comments the hook recorded from AskUserQuestion dialogs of `id`: the hook answers them.
@@ -297,8 +314,11 @@ fn reply_to_ask(comments: &[Comment], id: i64) -> Option<&Comment> {
 
 /// A session whose hooks and status line have said nothing for this long is checked again.
 const SILENT_AFTER_S: i64 = 300;
-/// ... and failed when it still says nothing this much later (a slept machine reports again first).
-const SILENT_CONFIRM_S: i64 = 60;
+/// ... and failed when it still says nothing this much later: a healthy idle session reports once per
+/// refresh, so a slept machine gets several of them first.
+const SILENT_CONFIRM_S: i64 = 3 * STATUS_REFRESH_S as i64;
+/// A silence is shown to the owner only past the refreshes a healthy session needs after a sleep.
+const SILENT_SHOWN_S: i64 = 2 * STATUS_REFRESH_S as i64;
 
 fn report_dir(root: &Path, id: &IssueId) -> PathBuf {
     root.join(FACTORY_DIR).join(RUNS_DIR).join(id.as_str())
@@ -337,18 +357,27 @@ fn session_silent(root: &Path, run: &Run) -> bool {
     if id != run.id || age_s(at).is_none_or(|a| a <= SILENT_AFTER_S) {
         return false;
     }
-    match std::fs::read_to_string(dir.join("silent")) {
-        Ok(first) => age_s(&first).is_some_and(|a| a >= SILENT_CONFIRM_S),
-        Err(_) => {
-            let _ = std::fs::write(dir.join("silent"), now_rfc3339());
+    match silent_for(root, run) {
+        Some(age) => age >= SILENT_CONFIRM_S,
+        None => {
+            let mark = format!("{}\n{}", run.id, now_rfc3339());
+            let _ = std::fs::write(dir.join("silent"), mark);
             false
         }
     }
 }
 
+/// How long ago the silence of `run` was first seen; `None` without a mark of this run (the file
+/// outlives the run that left it).
+fn silent_for(root: &Path, run: &Run) -> Option<i64> {
+    let mark = std::fs::read_to_string(report_dir(root, &run.issue_id).join("silent")).ok()?;
+    let (id, at) = mark.split_once('\n')?;
+    (id == run.id).then(|| age_s(at)).flatten()
+}
+
 /// The session of `id` was found silent and is not yet given up on.
-pub(crate) fn is_marked_silent(root: &Path, id: &IssueId) -> bool {
-    report_dir(root, id).join("silent").exists()
+pub(crate) fn is_marked_silent(root: &Path, run: &Run) -> bool {
+    silent_for(root, run).is_some_and(|age| age >= SILENT_SHOWN_S)
 }
 
 /// What a command says when the pane it would send to is not there.
@@ -3544,8 +3573,10 @@ impl<'a> Worker<'a> {
         if self.ctx.pause().is_some() {
             return Ok(false);
         }
-        let unsent = self.ctx.store.last_run_event(&run.id, ANSWER_UNSENT)?;
-        if unsent.is_some_and(|e| e.payload["comment_id"].as_i64() == Some(reply.id)) {
+        if events_of(self.ctx, &run.issue_id, &[ANSWER_UNSENT])?
+            .iter()
+            .any(|e| e.payload["comment_id"].as_i64() == Some(reply.id))
+        {
             return Ok(false);
         }
         let body = reply.body.lines().collect::<Vec<_>>().join(" ");
@@ -3605,7 +3636,8 @@ impl<'a> Worker<'a> {
             .iter()
             .map(|c| c.id)
             .collect();
-        let sent: BTreeSet<i64> = events_of(self.ctx, &run.issue_id, &[ANSWER_SENT])?
+        // a failed send is left to the owner; it must not stand in front of an older answer
+        let sent: BTreeSet<i64> = events_of(self.ctx, &run.issue_id, &[ANSWER_SENT, ANSWER_UNSENT])?
             .iter()
             .filter_map(|e| e.payload["comment_id"].as_i64())
             .collect();
@@ -6319,7 +6351,7 @@ mod tests {
             RunState::Working,
             "one look is not enough (the machine may have slept)"
         );
-        std::fs::write(dir.join("silent"), "2020-01-01T00:00:00Z").unwrap();
+        std::fs::write(dir.join("silent"), format!("{}\n2020-01-01T00:00:00Z", run.id)).unwrap();
         FakeRuntime::new(fake_path(&fx))
             .script(json!({ "info": [{ "state": "idle" }] }))
             .unwrap();
@@ -6682,6 +6714,110 @@ mod tests {
                 .starts_with("dialog closed without a choice: Which drink?"),
             "{rows:?}"
         );
+    }
+    fn asked_dialog(fx: &Fx, call: &str, question: &Comment) {
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: DIALOG_ASKED.into(),
+                issue_id: Some(fx.issue.id.clone()),
+                run_id: Some(fx.run.id.clone()),
+                actor: None,
+                payload: json!({ "tool_use_id": call, "questions": [{ "id": question.id, "text": question.body }] }),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn open_and_closed_are_judged_for_each_question_of_every_dialog() {
+        let fx = fixture();
+        let run = run_in(&fx, RunState::Blocked);
+        let first = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+        let second = say(&fx, "agent:asf-1", CommentType::Question, "Which size?");
+        asked_dialog(&fx, "a", &first);
+        asked_dialog(&fx, "b", &second);
+        assert_eq!(
+            open_dialog_questions(&fx.ctx.store, &run).unwrap(),
+            [first.id, second.id]
+        );
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: DIALOG_CLOSED.into(),
+                issue_id: Some(fx.issue.id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: None,
+                payload: json!({ "ids": [first.id] }),
+            })
+            .unwrap();
+        assert_eq!(open_dialog_questions(&fx.ctx.store, &run).unwrap(), [second.id]);
+    }
+
+    fn silent_dir(fx: &Fx) -> PathBuf {
+        let dir = fx.ctx.root.join(FACTORY_DIR).join(RUNS_DIR).join("asf-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seconds_ago(s: i64) -> String {
+        (OffsetDateTime::now_utc() - time::Duration::seconds(s))
+            .format(&Rfc3339)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_second_look_waits_several_status_line_refreshes() {
+        assert!(SILENT_CONFIRM_S >= 3 * STATUS_REFRESH_S as i64);
+        let fx = fixture();
+        parked(&fx, "idle");
+        let dir = silent_dir(&fx);
+        std::fs::write(dir.join("alive"), format!("{}\n2020-01-01T00:00:00Z", fx.run.id)).unwrap();
+        // a little over one refresh after the first look: a healthy session may only report now
+        let first = seconds_ago(STATUS_REFRESH_S as i64 + 30);
+        std::fs::write(dir.join("silent"), format!("{}\n{first}", fx.run.id)).unwrap();
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+    }
+
+    #[test]
+    fn a_silent_mark_of_an_earlier_run_says_nothing_about_a_new_one() {
+        let fx = fixture();
+        let run = run_in(&fx, RunState::Working);
+        let dir = silent_dir(&fx);
+        std::fs::write(
+            dir.join("silent"),
+            format!("an-earlier-run\n{}", seconds_ago(3_600)),
+        )
+        .unwrap();
+        assert!(!is_marked_silent(&fx.ctx.root, &run));
+        std::fs::write(dir.join("silent"), format!("{}\n{}", run.id, seconds_ago(3_600))).unwrap();
+        assert!(is_marked_silent(&fx.ctx.root, &run));
+        // just marked: the session may simply not have had its turn to report yet
+        std::fs::write(dir.join("silent"), format!("{}\n{}", run.id, seconds_ago(5))).unwrap();
+        assert!(!is_marked_silent(&fx.ctx.root, &run));
+    }
+
+    #[test]
+    fn an_answer_that_could_not_be_sent_is_not_tried_again_after_a_later_failure() {
+        let fx = fixture();
+        let run = parked(&fx, "idle");
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "install ffmpeg?");
+        human_says(&fx, CommentType::Answer, "installed it", Some(asked.id));
+        let reply = fx.ctx.store.comments(&fx.issue.id).unwrap().pop().unwrap();
+        for comment in [reply.id, reply.id + 100] {
+            fx.ctx
+                .store
+                .append_event(&NewEvent {
+                    kind: ANSWER_UNSENT.into(),
+                    issue_id: Some(fx.issue.id.clone()),
+                    run_id: Some(run.id.clone()),
+                    actor: None,
+                    payload: json!({ "comment_id": comment }),
+                })
+                .unwrap();
+        }
+        assert!(!worker(&fx).send_answer(&run, &reply).unwrap());
+        assert!(prompts(&fx).is_empty(), "{:?}", prompts(&fx));
     }
 }
 
