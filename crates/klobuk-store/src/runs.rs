@@ -353,3 +353,94 @@ pub(crate) fn update_merge(store: &SqliteStore, id: i64, p: &MergePatch) -> Resu
         merge_by_id(tx, id)?.ok_or_else(|| StoreError::Backend("merge item vanished".into()))
     })
 }
+
+const VALIDATION_COLS: &str =
+    "id, issue_id, run_id, kind, attempt, head, started_at, finished_at, ok, note, gates";
+
+fn validation_row(r: &Row<'_>) -> rusqlite::Result<Validation> {
+    let issue: String = r.get(1)?;
+    let kind: String = r.get(3)?;
+    let gates: String = r.get(10)?;
+    Ok(Validation {
+        id: r.get(0)?,
+        issue_id: issue.parse().map_err(|e| conv(1, e))?,
+        run_id: r.get(2)?,
+        kind: kind.parse().map_err(|e| conv(3, e))?,
+        attempt: r.get(4)?,
+        head: r.get(5)?,
+        started_at: r.get(6)?,
+        finished_at: r.get(7)?,
+        ok: r.get(8)?,
+        note: r.get(9)?,
+        gates: serde_json::from_str(&gates).map_err(|e| conv(10, e))?,
+    })
+}
+
+pub(crate) fn record_validation(store: &SqliteStore, v: &NewValidation) -> Result<Validation, StoreError> {
+    store.with_tx(|tx| {
+        row::issue_by_id(tx, &v.issue_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("issue {}", v.issue_id)))?;
+        let attempt = match v.attempt {
+            Some(n) => n,
+            None => tx
+                .query_row(
+                    "SELECT count(*) + 1 FROM validations WHERE issue_id = ?1 AND kind = ?2",
+                    params![v.issue_id.as_str(), v.kind.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(backend)?,
+        };
+        let gates = serde_json::to_string(&v.gates).map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO validations (issue_id, run_id, kind, attempt, head, started_at, finished_at, ok, note, gates)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                v.issue_id.as_str(),
+                v.run_id,
+                v.kind.as_str(),
+                attempt,
+                v.head,
+                v.started_at,
+                now_rfc3339(),
+                v.ok,
+                v.note,
+                gates,
+            ],
+        )
+        .map_err(backend)?;
+        let id = tx.last_insert_rowid();
+        append_event_tx(
+            tx,
+            &NewEvent {
+                kind: "validation.recorded".into(),
+                issue_id: Some(v.issue_id.clone()),
+                run_id: v.run_id.clone(),
+                actor: None,
+                payload: serde_json::json!({ "id": id, "kind": v.kind.as_str(), "attempt": attempt, "ok": v.ok }),
+            },
+        )?;
+        tx.query_row(
+            &format!("SELECT {VALIDATION_COLS} FROM validations WHERE id = ?1"),
+            params![id],
+            validation_row,
+        )
+        .map_err(backend)
+    })
+}
+
+pub(crate) fn validations(
+    store: &SqliteStore,
+    issue: Option<&IssueId>,
+) -> Result<Vec<Validation>, StoreError> {
+    store.read(|c| {
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {VALIDATION_COLS} FROM validations WHERE ?1 IS NULL OR issue_id = ?1 ORDER BY id DESC"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map(params![issue.map(IssueId::as_str)], validation_row)
+            .map_err(backend)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+    })
+}

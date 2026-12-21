@@ -1,4 +1,5 @@
-//! v1 -> v2 schema migration: `issues.status` gains `validating` via an in-place table rebuild.
+//! Migration from schema v1: `issues.status` gains `validating` via an in-place table rebuild, then the
+//! later steps run.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -75,7 +76,7 @@ fn id(s: &str) -> IssueId {
 }
 
 #[test]
-fn v1_database_is_migrated_to_v2_and_keeps_rows() {
+fn v1_database_is_migrated_and_keeps_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.db");
     seed_v1(&path);
@@ -86,8 +87,7 @@ fn v1_database_is_migrated_to_v2_and_keeps_rows() {
 
     let store = SqliteStore::open(&path).unwrap();
 
-    assert_eq!(SCHEMA_VERSION, 2);
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(row_counts(&path), before, "migration must not add or drop rows");
 
     // Data survives intact and is reachable through the port.
@@ -151,7 +151,7 @@ fn migration_is_idempotent_on_reopen() {
     drop(SqliteStore::open(&path).unwrap());
     let migrated = row_counts(&path);
     let again = SqliteStore::open(&path).unwrap();
-    assert_eq!(again.schema_version().unwrap(), 2);
+    assert_eq!(again.schema_version().unwrap(), SCHEMA_VERSION);
     assert_eq!(
         row_counts(&path),
         migrated,
@@ -160,7 +160,7 @@ fn migration_is_idempotent_on_reopen() {
 }
 
 #[test]
-fn fresh_database_is_created_at_v2() {
+fn fresh_database_is_created_at_the_current_version() {
     let store = SqliteStore::open_in_memory().unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
 }

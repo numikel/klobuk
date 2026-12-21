@@ -402,6 +402,8 @@ pub enum MergeCmd {
     Retry { id: IssueId },
     /// Drop a pending item (the issue can be enqueued again later).
     Skip { id: IssueId },
+    /// Every recorded validation of an issue (worker verification, queue gates, main gates), newest first.
+    History { id: IssueId },
 }
 
 #[derive(Subcommand, Debug)]

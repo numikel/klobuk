@@ -530,6 +530,8 @@ pub struct VerifyJob {
     pub changed: usize,
     /// The commit the worktree was on when the gates started (`None` when git could not say).
     pub head: Option<String>,
+    /// When the verification began, for its record.
+    pub started_at: String,
 }
 
 /// A rebased merge-queue item waiting for its gates (`GateWhen::Merge`, in its worktree).
@@ -537,6 +539,11 @@ pub struct MergeJob {
     pub item: MergeItem,
     pub run: Option<Run>,
     pub wt: PathBuf,
+    /// The commit the rebase left, which the gates run on.
+    pub head: Option<String>,
+    pub started_at: String,
+    /// The results are the verification's: no gate ran, so there is no run to record.
+    pub reused: bool,
 }
 
 /// The check of the default branch after `item` was merged (`GateWhen::Main`, in the repository root).
@@ -545,6 +552,7 @@ pub struct MainJob {
     pub item: MergeItem,
     pub head: String,
     pub covered: Vec<IssueId>,
+    pub started_at: String,
 }
 
 /// What a gate run is for, with what the tick needs to conclude it once the gates are done.
@@ -3995,6 +4003,8 @@ impl<'a> Worker<'a> {
             .get_run(&job.run.id)?
             .is_some_and(|r| r.state == RunState::Verifying);
         if !still_verifying {
+            // the gates did run: the result belongs to no run state, but it is history
+            record_verification(self.ctx, &job, &results);
             return Ok(None);
         }
         self.verify_conclude(job, results).map(Some)
@@ -4104,6 +4114,7 @@ impl<'a> Worker<'a> {
     fn verify_prepare(&self, run: &Run, issue: &Issue) -> Result<VerifyJob, AppError> {
         let wt_abs = self.ctx.root.join(&run.worktree);
         let mut problems: Vec<String> = Vec::new();
+        let started_at = now_rfc3339();
         self.set_state(run, RunState::Verifying, None)?;
         // The report first: whatever else fails, the human gets the worker's own account of the run.
         match self.archive_report(run, &wt_abs) {
@@ -4148,12 +4159,14 @@ impl<'a> Worker<'a> {
             problems,
             changed: changed.len(),
             head,
+            started_at,
         })
     }
 
     /// The end of a verification: the gates' verdict joins the problems of the cheap checks, and the
     /// run is `succeeded` (and queued for merge) or `failed` (with a BLOCKER).
     fn verify_conclude(&self, job: VerifyJob, results: Vec<GateResult>) -> Result<Transition, AppError> {
+        record_verification(self.ctx, &job, &results);
         let VerifyJob {
             run,
             issue,
@@ -4326,6 +4339,45 @@ impl<'a> Worker<'a> {
             })
         }
     }
+}
+
+/// Writes a finished validation run to the history. Best effort: a run that cannot be recorded is
+/// reported on stderr and never changes what happens to the task.
+pub fn record_validation(ctx: &Ctx, v: NewValidation) {
+    if let Err(e) = ctx.store.record_validation(&v) {
+        eprintln!("klobuk: cannot record the {} run of {}: {e}", v.kind, v.issue_id);
+    }
+}
+
+/// The verdict of a gate run for its record: the first reason it is not green.
+pub fn gate_note(results: &[GateResult]) -> Option<String> {
+    results
+        .iter()
+        .find(|r| !r.ok)
+        .map(|r| format!("gate `{}` failed", r.name))
+}
+
+fn record_verification(ctx: &Ctx, job: &VerifyJob, results: &[GateResult]) {
+    let note = job
+        .problems
+        .first()
+        .and_then(|p| p.lines().next())
+        .map(str::to_string)
+        .or_else(|| gate_note(results));
+    record_validation(
+        ctx,
+        NewValidation {
+            issue_id: job.run.issue_id.clone(),
+            run_id: Some(job.run.id.clone()),
+            kind: ValidationKind::Verify,
+            attempt: None,
+            head: job.head.clone(),
+            started_at: job.started_at.clone(),
+            ok: note.is_none(),
+            note,
+            gates: results.to_vec(),
+        },
+    );
 }
 
 pub fn transitions_text(w: &WatchResult) -> String {
@@ -6855,6 +6907,9 @@ mod gate_slot_tests {
             },
             run: None,
             wt: PathBuf::new(),
+            head: None,
+            started_at: String::new(),
+            reused: false,
         })
     }
 

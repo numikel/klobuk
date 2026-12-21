@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ClaimError, StoreError};
 use crate::ids::IssueId;
 use crate::model::*;
-use crate::run::{MergeItem, MergePatch, NewRun, Run, RunPatch};
+use crate::run::{MergeItem, MergePatch, NewRun, NewValidation, Run, RunPatch, Validation};
 use crate::runtime::{AgentRuntime, RuntimeError};
 
 /// How `import_jsonl` treats existing rows.
@@ -130,6 +130,12 @@ pub trait IssueStore: Send + Sync {
     /// FIFO by id.
     fn merge_queue(&self) -> Result<Vec<MergeItem>, StoreError>;
     fn update_merge(&self, id: i64, p: &MergePatch) -> Result<MergeItem, StoreError>;
+
+    // ---- validation history ----
+    /// Appends one finished validation run; `finished_at` is now. Nothing is ever pruned.
+    fn record_validation(&self, v: &NewValidation) -> Result<Validation, StoreError>;
+    /// Newest first; of one issue, or of all.
+    fn validations(&self, issue: Option<&IssueId>) -> Result<Vec<Validation>, StoreError>;
 }
 
 /// A runtime that can also run the loop of `klobuk serve` in a terminal of its own, outside the process

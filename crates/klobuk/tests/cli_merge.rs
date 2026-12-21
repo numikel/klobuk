@@ -3596,3 +3596,84 @@ fn a_reviewer_whose_pane_is_gone_is_replaced_by_a_fresh_one() {
     assert_ne!(fresh[0].id, lost.id);
     assert_eq!(item_state(&f), MergeState::Reviewing);
 }
+
+/// A repo with one gate per stage that prints its name and passes, main checks on.
+fn staged_gates(reuse: bool) -> F {
+    let f = setup();
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("verify_main_after = false", "verify_main_after = true");
+    if !reuse {
+        s = s.replace("reuse_verification = true", "reuse_verification = false");
+    }
+    s.push_str(
+        "\n[[gate]]\nname = \"hello\"\nwhen = [\"verify\", \"merge\", \"main\"]\ncmd = ['python', '-c', 'print(\"hello from the gate\")']\n",
+    );
+    std::fs::write(&cfg, s).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "gates"]);
+    f
+}
+
+fn kinds(history: &serde_json::Value) -> Vec<String> {
+    history
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn history_holds_the_verification_the_queue_gates_and_the_main_gates_newest_first() {
+    let f = staged_gates(false);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+
+    let h = f.repo.ok(&["merge", "history", &f.issue]);
+    assert_eq!(kinds(&h), ["main", "merge", "verify"], "{h}");
+    for v in h.as_array().unwrap() {
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["attempt"], 1, "{v}");
+        assert_eq!(v["issue_id"], f.issue.as_str(), "{v}");
+        assert_eq!(v["head"].as_str().unwrap().len(), 40, "{v}");
+        assert!(v["started_at"].as_str().unwrap() <= v["finished_at"].as_str().unwrap());
+        let gate = &v["gates"][0];
+        assert_eq!(gate["name"], "hello");
+        assert_eq!(gate["ok"], true);
+        assert_eq!(gate["exit_code"], 0);
+        assert_eq!(gate["reruns"], 0);
+        assert!(gate["duration_ms"].is_u64(), "{gate}");
+        assert!(gate["tail"].as_str().unwrap().contains("hello from the gate"));
+    }
+    let text = printed(&f, &["merge", "history", &f.issue]);
+    for needle in ["main", "merge", "verify", "hello", "hello from the gate"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+}
+
+#[test]
+fn gates_taken_over_from_the_verification_are_not_recorded_as_a_second_run() {
+    let f = staged_gates(true);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let h = f.repo.ok(&["merge", "history", &f.issue]);
+    assert_eq!(kinds(&h), ["main", "verify"], "{h}");
+}
+
+#[test]
+fn history_of_an_issue_without_validations_is_empty_and_an_unknown_issue_is_not_found() {
+    let f = setup();
+    assert_eq!(f.repo.ok(&["merge", "history", &f.issue]), serde_json::json!([]));
+    assert!(printed(&f, &["merge", "history", &f.issue]).contains("no validation recorded"));
+    let (code, ecode, _) = f.repo.err(&["merge", "history", "kb-99"]);
+    assert_eq!((code, ecode.as_str()), (1, "not_found"));
+}
+
+/// What `klobuk <args>` prints for a human.
+fn printed(f: &F, args: &[&str]) -> String {
+    let out = f.repo.klobuk().args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}

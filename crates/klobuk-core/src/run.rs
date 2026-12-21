@@ -150,6 +150,56 @@ pub struct MergePatch {
     pub last_error: Option<Option<String>>,
 }
 
+/// Which gate run a [`Validation`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationKind {
+    /// The verification of a worker's finish, in its worktree.
+    Verify,
+    /// The merge queue's gate run, after the rebase.
+    Merge,
+    /// The gates on the default branch after a merge.
+    Main,
+}
+str_enum!(ValidationKind, "validation kind", {
+    Verify => "verify", Merge => "merge", Main => "main",
+});
+
+/// One finished validation run, kept for good. Gate reruns are `GateResult::attempts - 1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Validation {
+    pub id: i64,
+    pub issue_id: IssueId,
+    pub run_id: Option<String>,
+    pub kind: ValidationKind,
+    /// Verification: the n-th of the issue. Merge and main: the attempt of the queue item.
+    pub attempt: i64,
+    /// The commit the gates ran on.
+    pub head: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+    /// The verdict of the run: the gates and, for a verification, the checks in front of them.
+    pub ok: bool,
+    /// The first line of why it failed.
+    pub note: Option<String>,
+    pub gates: Vec<GateResult>,
+}
+
+/// What a caller knows of a run that just ended; the store adds the id and the end time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewValidation {
+    pub issue_id: IssueId,
+    pub run_id: Option<String>,
+    pub kind: ValidationKind,
+    /// `None`: the store counts the issue's validations of this kind.
+    pub attempt: Option<i64>,
+    pub head: Option<String>,
+    pub started_at: String,
+    pub ok: bool,
+    pub note: Option<String>,
+    pub gates: Vec<GateResult>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

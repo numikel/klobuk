@@ -18,8 +18,8 @@ use crate::cli::{Cli, MergeCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 use crate::worker::{
-    fix_check_step, is_environmental, klobuk_cmd, recheck, Failure, Finished, Fix, GateMode, GateSlot, Job,
-    MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
+    fix_check_step, gate_note, is_environmental, klobuk_cmd, recheck, record_validation, Failure, Finished,
+    Fix, GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
 };
 
 use super::lane;
@@ -192,6 +192,18 @@ pub fn run(cli: &Cli, cmd: &MergeCmd) -> Result<Rendered, AppError> {
                 ctx.store.set_status(id, Status::Validating, LANE_ORCHESTRATOR)?;
             }
             Rendered::new(&updated, format!("#{} {} re-queued", updated.id, id))
+        }
+        MergeCmd::History { id } => {
+            if ctx.store.get_issue(id)?.is_none() {
+                return Err(AppError::not_found(format!("issue {id} not found")));
+            }
+            let history = ctx.store.validations(Some(id))?;
+            let text = if history.is_empty() {
+                format!("{id}: no validation recorded")
+            } else {
+                history.iter().map(validation_text).collect::<Vec<_>>().join("\n")
+            };
+            Rendered::new(&history.iter().map(history_json).collect::<Vec<_>>(), text)
         }
         MergeCmd::Skip { id } => {
             let item = find(&ctx, id)?;
@@ -375,6 +387,7 @@ pub fn conclude_merge(
     results: Vec<GateResult>,
 ) -> Result<Option<MergeItem>, AppError> {
     if !still_gating(ctx, job.item.id)? {
+        record_merge(ctx, &job, &results);
         return Ok(None);
     }
     let item = job.item.clone();
@@ -397,11 +410,71 @@ fn still_gating(ctx: &Ctx, id: i64) -> Result<bool, AppError> {
         .any(|m| m.id == id && m.state == MergeState::Gating))
 }
 
+/// Records the queue's gate run of `job`; nothing when its results were taken over.
+fn record_merge(ctx: &Ctx, job: &MergeJob, results: &[GateResult]) {
+    if job.reused || results.is_empty() {
+        return;
+    }
+    let note = gate_note(results);
+    record_validation(
+        ctx,
+        NewValidation {
+            issue_id: job.item.issue_id.clone(),
+            run_id: job.item.run_id.clone(),
+            kind: ValidationKind::Merge,
+            // `job.item` is the item as it was before this attempt
+            attempt: Some(job.item.attempts + 1),
+            head: job.head.clone(),
+            started_at: job.started_at.clone(),
+            ok: note.is_none(),
+            note,
+            gates: results.to_vec(),
+        },
+    );
+}
+
+/// Records the gates on the default branch as they answer for `issue`, the subject or a covered one.
+fn record_main(
+    ctx: &Ctx,
+    item: &MergeItem,
+    issue: &IssueId,
+    head: &str,
+    started_at: &str,
+    results: &[GateResult],
+) {
+    if results.is_empty() {
+        return;
+    }
+    let note = gate_note(results);
+    record_validation(
+        ctx,
+        NewValidation {
+            issue_id: issue.clone(),
+            run_id: (issue == &item.issue_id).then(|| item.run_id.clone()).flatten(),
+            kind: ValidationKind::Main,
+            attempt: None,
+            head: Some(head.to_string()),
+            started_at: started_at.to_string(),
+            ok: note.is_none(),
+            note,
+            gates: results.to_vec(),
+        },
+    );
+}
+
 /// The end of a check of the default branch that ran on the slot (see `verify_main`). It answers for
 /// the item and for every other merged item whose check was pending; a red verdict is reported on the item.
 pub fn conclude_main(ctx: &Ctx, job: MainJob, results: Vec<GateResult>) -> Result<MergeItem, AppError> {
-    let MainJob { item, head, covered } = job;
+    let MainJob {
+        item,
+        head,
+        covered,
+        started_at,
+    } = job;
     let green = results.iter().all(|r| r.ok);
+    for id in std::iter::once(&item.issue_id).chain(&covered) {
+        record_main(ctx, &item, id, &head, &started_at, &results);
+    }
     let verdict = main_verdict(ctx, item.clone(), &head, &results)?;
     if green {
         // a green main is what the clean-up waits for: the item and every merged item this run answered for
@@ -563,7 +636,12 @@ fn next_main_check(ctx: &Ctx) -> Result<Option<MainJob>, AppError> {
     let head = GitCli
         .head(&ctx.root)
         .unwrap_or_else(|_| item.head_sha.clone().unwrap_or_default());
-    Ok(Some(MainJob { item, head, covered }))
+    Ok(Some(MainJob {
+        item,
+        head,
+        covered,
+        started_at: now_rfc3339(),
+    }))
 }
 
 fn find(ctx: &Ctx, id: &IssueId) -> Result<MergeItem, AppError> {
@@ -587,6 +665,58 @@ fn item_line(m: &MergeItem) -> String {
             .map(|e| e.lines().next().unwrap_or(""))
             .unwrap_or("")
     )
+}
+
+/// One validation as `merge history --json` prints it: each gate with `reruns` instead of attempts.
+fn history_json(v: &Validation) -> serde_json::Value {
+    let gates: Vec<serde_json::Value> = v
+        .gates
+        .iter()
+        .map(|g| {
+            serde_json::json!({
+                "name": g.name,
+                "ok": g.ok,
+                "exit_code": g.exit_code,
+                "duration_ms": g.duration_ms,
+                "reruns": reruns(g),
+                "tail": g.tail,
+            })
+        })
+        .collect();
+    let mut out = serde_json::json!(v);
+    out["gates"] = gates.into();
+    out
+}
+
+/// How often a gate was run again; a gate that never started has no attempt at all.
+pub fn reruns(g: &GateResult) -> u32 {
+    g.attempts.saturating_sub(1)
+}
+
+fn validation_text(v: &Validation) -> String {
+    let verdict = if v.ok { "ok" } else { "FAILED" };
+    let head: String = v.head.as_deref().unwrap_or("-").chars().take(7).collect();
+    let mut out = format!(
+        "{} · attempt {} · {verdict} · {head} · {} .. {}",
+        v.kind, v.attempt, v.started_at, v.finished_at
+    );
+    if let Some(note) = &v.note {
+        out.push_str(&format!("\n  {note}"));
+    }
+    for g in &v.gates {
+        let exit = g.exit_code.map_or_else(|| "none".to_string(), |c| c.to_string());
+        out.push_str(&format!(
+            "\n  {} {} · exit {exit} · {:.1} s · reruns {}",
+            if g.ok { "ok    " } else { "FAILED" },
+            g.name,
+            g.duration_ms as f64 / 1000.0,
+            reruns(g)
+        ));
+        for line in g.tail.trim_end().lines() {
+            out.push_str(&format!("\n      {line}"));
+        }
+    }
+    out
 }
 
 fn set(ctx: &Ctx, id: i64, patch: MergePatch) -> Result<MergeItem, AppError> {
@@ -752,11 +882,13 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
     // The branch head after a rebase that changed nothing (the branch already sat on `default_branch`).
     // A rebase that moves the branch replays its commits under new ids, so equal heads mean no-op.
     let mut unchanged_head: Option<String> = None;
+    let rebased_head: Option<String>;
     match vcs.rebase(&wt, &default_branch) {
         Ok(RebaseOutcome::Clean { head }) => {
             if head_before.as_deref() == Some(head.as_str()) {
                 unchanged_head = Some(head.clone());
             }
+            rebased_head = Some(head.clone());
             set(
                 ctx,
                 item.id,
@@ -873,10 +1005,13 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
             ..MergePatch::default()
         },
     )?;
-    let job = Box::new(MergeJob {
+    let mut job = Box::new(MergeJob {
         item: item.clone(),
         run,
         wt,
+        head: rebased_head,
+        started_at: now_rfc3339(),
+        reused: false,
     });
     // 3b. the verification may have gated this very tree already
     if let Some(head) = unchanged_head {
@@ -893,6 +1028,7 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
                     "gates": results.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
                 }),
             })?;
+            job.reused = true;
             return Ok(Prepared::Reused(job, results));
         }
     }
@@ -939,11 +1075,14 @@ fn conclude(
     results: Vec<GateResult>,
     mode: GateMode,
 ) -> Result<Option<MergeItem>, AppError> {
-    let MergeJob { item, run, wt } = job;
-    let item = &item;
-    let Some(results) = rerun_foreign(ctx, item, &wt, results)? else {
+    let Some(rerun) = rerun_foreign(ctx, &job.item, &job.wt, results.clone())? else {
+        record_merge(ctx, &job, &results);
         return Ok(None);
     };
+    record_merge(ctx, &job, &rerun);
+    let results = rerun;
+    let MergeJob { item, run, wt, .. } = job;
+    let item = &item;
     if let Some(bad) = results.iter().find(|r| !r.ok) {
         let msg = format!(
             "gate `{}` failed (exit {:?}) after rebase:\n{}",
@@ -1059,6 +1198,8 @@ fn rerun_foreign(
     })?;
     let mut rerun = run_gates(&specs[from..], wt);
     if let Some(first) = rerun.first_mut() {
+        // the run it repeats counts as one more attempt of this gate
+        first.attempts += results[at].attempts;
         first.tail.push_str(&format!(
             "\n[klobuk] gate `{gate}` failed on {} outside the branch ({}); reran once, not counted as an attempt",
             if names.len() == 1 { "a test" } else { "tests" },
@@ -1978,7 +2119,9 @@ fn defer_main_check(ctx: &Ctx, merged: MergeItem) -> Result<MergeItem, AppError>
 /// Runs the gates in the repository root once the merge landed (local fast-forward or `pull_ff` after
 /// a merged PR), regardless of `require_clean_main`, and judges them (see `main_verdict`).
 fn verify_main(ctx: &Ctx, merged: MergeItem, head: &str) -> Result<MergeItem, AppError> {
+    let started_at = now_rfc3339();
     let results = run_gates(&gate_specs(ctx, GateWhen::Main), &ctx.root);
+    record_main(ctx, &merged, &merged.issue_id, head, &started_at, &results);
     main_verdict(ctx, merged, head, &results)
 }
 

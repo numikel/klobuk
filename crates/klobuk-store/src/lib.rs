@@ -20,7 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Schema version written by `schema.sql` and produced by the migration; `klobuk doctor` expects it.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct SqliteStore {
@@ -101,7 +101,8 @@ impl SqliteStore {
         }
         match read_schema_version(&conn)? {
             SCHEMA_VERSION => Ok(()),
-            1 => migrate_v1_to_v2(&conn),
+            1 => migrate_v1_to_v2(&conn).and_then(|()| migrate_v2_to_v3(&conn)),
+            2 => migrate_v2_to_v3(&conn),
             v => Err(StoreError::Backend(format!(
                 "unsupported schema version {v} (this build supports 1..={SCHEMA_VERSION})"
             ))),
@@ -231,6 +232,35 @@ fn rebuild_issues_v2(conn: &Connection) -> Result<(), StoreError> {
             "schema migration 1 -> 2 would leave {dangling} dangling foreign key reference(s)"
         )));
     }
+    tx.commit().map_err(backend)
+}
+
+/// v2 -> v3 only adds the `validations` table; what ran before it is absent from the history.
+const MIGRATE_V2_TO_V3_SQL: &str = "
+CREATE TABLE validations (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  issue_id    TEXT NOT NULL REFERENCES issues(id),
+  run_id      TEXT,
+  kind        TEXT NOT NULL CHECK (kind IN ('verify','merge','main')),
+  attempt     INTEGER NOT NULL,
+  head        TEXT,
+  started_at  TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  ok          INTEGER NOT NULL,
+  note        TEXT,
+  gates       TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX validations_issue ON validations (issue_id, id);
+UPDATE meta SET value = '3' WHERE key = 'schema_version';
+";
+
+fn migrate_v2_to_v3(conn: &Connection) -> Result<(), StoreError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(backend)?;
+    // Another process may have finished the migration while this one waited for the write lock.
+    if read_schema_version(&tx)? != 2 {
+        return Ok(());
+    }
+    tx.execute_batch(MIGRATE_V2_TO_V3_SQL).map_err(backend)?;
     tx.commit().map_err(backend)
 }
 
@@ -801,6 +831,14 @@ impl IssueStore for SqliteStore {
 
     fn update_merge(&self, id: i64, p: &MergePatch) -> Result<MergeItem, StoreError> {
         runs::update_merge(self, id, p)
+    }
+
+    fn record_validation(&self, v: &NewValidation) -> Result<Validation, StoreError> {
+        runs::record_validation(self, v)
+    }
+
+    fn validations(&self, issue: Option<&IssueId>) -> Result<Vec<Validation>, StoreError> {
+        runs::validations(self, issue)
     }
 }
 

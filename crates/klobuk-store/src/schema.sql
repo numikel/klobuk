@@ -1,5 +1,6 @@
--- klobuk store schema v2. Applied inside one transaction by SqliteStore::migrate on a fresh database.
--- v1 -> v2 (adds 'validating' to issues.status) is the in-place rebuild in SqliteStore::migrate.
+-- klobuk store schema v3. Applied inside one transaction by SqliteStore::migrate on a fresh database.
+-- v1 -> v2 (adds 'validating' to issues.status) is the in-place rebuild in SqliteStore::migrate;
+-- v2 -> v3 adds `validations`.
 
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
@@ -114,6 +115,21 @@ CREATE TABLE merge_queue (
   updated_at   TEXT NOT NULL
 );
 
+CREATE TABLE validations (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  issue_id    TEXT NOT NULL REFERENCES issues(id),
+  run_id      TEXT,
+  kind        TEXT NOT NULL CHECK (kind IN ('verify','merge','main')),
+  attempt     INTEGER NOT NULL,
+  head        TEXT,
+  started_at  TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  ok          INTEGER NOT NULL,
+  note        TEXT,
+  gates       TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX validations_issue ON validations (issue_id, id);
+
 CREATE TABLE events (
   seq      INTEGER PRIMARY KEY AUTOINCREMENT,
   ts       TEXT NOT NULL,
@@ -124,4 +140,4 @@ CREATE TABLE events (
   payload  TEXT NOT NULL DEFAULT '{}'
 );
 
-INSERT INTO meta (key, value) VALUES ('schema_version', '2');
+INSERT INTO meta (key, value) VALUES ('schema_version', '3');
