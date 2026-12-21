@@ -139,7 +139,8 @@ fn doctor_reports_checks() {
         .find(|c| c["name"] == "database")
         .unwrap();
     assert_eq!(db["ok"], true);
-    assert!(db["detail"].as_str().unwrap().contains("schema 2"));
+    let schema = format!("schema {}", klobuk_store::SCHEMA_VERSION);
+    assert!(db["detail"].as_str().unwrap().contains(&schema));
     let herdr = res["checks"]
         .as_array()
         .unwrap()
