@@ -78,5 +78,5 @@ budget_usd = 5
 max_turns = 25 # the planning prompts read the repository first (2026-12-18)
 
 [limits]
-weekly_reserve_pct = 20
+weekly_reserve_pct = 5
 five_hour_reserve_pct = 5
