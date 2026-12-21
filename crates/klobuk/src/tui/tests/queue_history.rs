@@ -19,7 +19,7 @@ fn gate(name: &str, ok: bool, tail: &str) -> GateResult {
 
 fn validation(i: &str, kind: ValidationKind, attempt: i64, ok: bool) -> Validation {
     Validation {
-        id: attempt,
+        id: attempt * 10 + kind as i64,
         issue_id: id(i),
         run_id: Some(format!("run-{i}")),
         kind,
@@ -238,7 +238,11 @@ fn changes_nobody_works_on_say_that_the_owner_must_act_and_how() {
         payload: serde_json::json!({ "round": 3 }),
     });
     let t = screen(&view(limit));
-    assert!(t.contains("you must act: review round limit 3 reached"), "{t}");
+    // r alone would only block the item again
+    assert!(
+        t.contains("you must act: raise review.max_rounds (limit 3 reached)"),
+        "{t}"
+    );
 
     let mut stopped = changes(Some(RunState::Working));
     stopped.serve = Some(LoopInfo::new(LoopState::NeverStarted, ServeMode::Dispatch));
@@ -451,4 +455,169 @@ fn keys_of_the_open_list_and_of_one_open_validation() {
     assert!(!screen(&a).contains("✓ gate test"));
     a.handle_key(key('h'));
     assert!(!screen(&a).contains("attempt 1"));
+}
+
+/// The review rounds of asf-2 are used up and the queue blocked the item.
+fn limit_blocked(max: u32) -> Snapshot {
+    let mut s = changes(None);
+    s.queue[0].state = MergeState::Blocked;
+    s.queue[0].last_error = Some(
+        "3 review round(s) ended in `changes` and [review] max_rounds is 3; no further reviewer is started"
+            .into(),
+    );
+    s.review_max_rounds = max;
+    s.events.push(Event {
+        seq: 1,
+        ts: NOW.into(),
+        kind: crate::tui::snapshot::REVIEW_STARTED.into(),
+        issue_id: Some(id("asf-2")),
+        run_id: None,
+        actor: None,
+        payload: serde_json::json!({ "round": 3 }),
+    });
+    s.derive();
+    s
+}
+
+#[test]
+fn an_item_blocked_at_the_round_limit_says_to_raise_it_first() {
+    let t = screen(&view(limit_blocked(3)));
+    assert!(
+        t.contains("you must act: raise review.max_rounds (limit 3 reached)"),
+        "{t}"
+    );
+    // once raised, the fix and r are what is left
+    let t = screen(&view(limit_blocked(4)));
+    assert!(t.contains("you must act: no worker is on it"), "{t}");
+}
+
+#[test]
+fn a_sent_back_verification_with_the_loop_stopped_asks_the_owner() {
+    let mut s = red(RunState::Working);
+    s.serve = Some(LoopInfo::new(LoopState::NeverStarted, ServeMode::Dispatch));
+    let t = screen(&view(s));
+    assert!(
+        t.contains("you must act: klobuk serve is not running; press S"),
+        "{t}"
+    );
+    assert!(!t.contains("you have nothing to do"), "{t}");
+}
+
+#[test]
+fn keys_of_a_sent_back_verification_row() {
+    let mut a = view(red(RunState::Working));
+    select(&mut a, "asf-1");
+    press(&mut a, KeyCode::Enter);
+    assert!(screen(&a).contains("gate fmt"));
+    press(&mut a, KeyCode::Esc);
+    assert!(!screen(&a).contains("gate fmt"));
+    a.handle_key(key('H'));
+    assert!(screen(&a).contains("verify · attempt 2"));
+    press(&mut a, KeyCode::Esc);
+    assert!(said(&mut a, 'r').contains("nothing to retry"));
+    assert!(said(&mut a, 'v').contains("fixing"));
+    a.handle_key(key('o'));
+    assert!(
+        matches!(a.mode(), Mode::Comment { .. }),
+        "the output of the red run"
+    );
+}
+
+#[test]
+fn enter_on_a_finished_gate_of_a_verification_in_flight_opens_its_output() {
+    let mut s = timeline();
+    s.gate_live.as_mut().unwrap().finished = vec![crate::worker::LiveGate {
+        name: "fmt".into(),
+        ok: true,
+        duration_ms: 2_000,
+        tail: "all formatted".into(),
+    }];
+    let mut a = view(s);
+    select(&mut a, "asf-1");
+    press(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Enter);
+    assert!(
+        matches!(a.mode(), Mode::Comment { .. }),
+        "the output window is open"
+    );
+    assert!(screen(&a).contains("all formatted"));
+}
+
+#[test]
+fn enter_closes_the_list_without_a_cursor_and_a_validation_on_its_own_line() {
+    let mut a = view(timeline());
+    select(&mut a, "asf-3");
+    a.handle_key(key('H'));
+    press(&mut a, KeyCode::Enter);
+    assert!(!screen(&a).contains("attempt 1"));
+    a.handle_key(key('H'));
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Enter);
+    assert!(screen(&a).contains("✓ gate test"));
+    press(&mut a, KeyCode::Enter);
+    let t = screen(&a);
+    assert!(
+        !t.contains("✓ gate test") && t.contains("merge · attempt 1"),
+        "{t}"
+    );
+}
+
+#[test]
+fn down_from_the_last_line_of_the_list_reaches_the_next_row() {
+    let mut s = timeline();
+    s.validations.insert(
+        id("asf-2"),
+        vec![validation("asf-2", ValidationKind::Verify, 1, true)],
+    );
+    let mut a = view(s);
+    a.handle_key(key('H'));
+    press(&mut a, KeyCode::Down);
+    assert_eq!(a.selected_issue().unwrap().as_str(), "asf-2");
+    press(&mut a, KeyCode::Down);
+    assert_eq!(a.selected_issue().unwrap().as_str(), "asf-1");
+}
+
+#[test]
+fn the_action_keys_work_as_on_the_row_while_the_history_is_open() {
+    let mut a = view(timeline());
+    select(&mut a, "asf-3");
+    a.handle_key(key('H'));
+    press(&mut a, KeyCode::Down);
+    for open in [false, true] {
+        if open {
+            press(&mut a, KeyCode::Enter);
+        }
+        assert!(said(&mut a, 'r').contains("merged"));
+        assert!(said(&mut a, 'v').contains("merged"));
+        assert!(said(&mut a, 'o').contains("no gate output"));
+        assert!(said(&mut a, 'f').contains("no reviewer"));
+        assert!(screen(&a).contains("merge · attempt 1"));
+    }
+    let mut a = view(red(RunState::Failed));
+    select(&mut a, "asf-1");
+    a.handle_key(key('H'));
+    assert_eq!(a.handle_key(key('v')), Action::Verify(id("asf-1")));
+}
+
+#[test]
+fn a_new_record_does_not_move_the_open_validation() {
+    let mut a = view(timeline());
+    select(&mut a, "asf-3");
+    a.handle_key(key('H'));
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Enter);
+    let mut next = timeline();
+    next.validations
+        .get_mut(&id("asf-3"))
+        .unwrap()
+        .insert(0, validation("asf-3", ValidationKind::Main, 1, true));
+    a.snap = next;
+    let t = screen(&a);
+    assert!(row(&t, "verify · attempt 1").contains('▾'), "{t}");
+    assert!(row(&t, "merge · attempt 1").contains('▸'), "{t}");
+    // the cursor is still on it: Enter closes it
+    press(&mut a, KeyCode::Enter);
+    assert!(!screen(&a).contains("✓ gate test"));
 }

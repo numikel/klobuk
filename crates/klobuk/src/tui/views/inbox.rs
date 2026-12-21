@@ -284,8 +284,8 @@ fn failed_tests(output: &[&str]) -> Vec<String> {
     names
 }
 
-/// The line klobuk wrote about why it stopped the gate: a kill (timeout, slow tests), else a linker
-/// lock. Without it a timeout would read as whatever cargo happened to print first.
+/// The line klobuk wrote about why it stopped the gate: a kill (timeout, slow tests), else giving up
+/// on a linker lock. A lock a rerun got past is not the reason. Without it a timeout would read as whatever cargo happened to print first.
 fn stop_line(output: &[&str]) -> Option<String> {
     let klobuk = |marks: &[&str]| {
         output
@@ -295,7 +295,12 @@ fn stop_line(output: &[&str]) -> Option<String> {
             .find(|l| l.starts_with("gate `") && marks.iter().any(|m| l.contains(m)))
             .map(str::to_string)
     };
-    klobuk(&["` killed: "]).or_else(|| klobuk(&["` gives up: ", "` hit a linker lock"]))
+    klobuk(&["` killed: "]).or_else(|| {
+        klobuk(&["` gives up: "]).map(|l| match l.contains("linker lock") {
+            true => l,
+            false => format!("{l} (linker lock)"),
+        })
+    })
 }
 
 /// The first line of `output` that looks like an error, else its first line.

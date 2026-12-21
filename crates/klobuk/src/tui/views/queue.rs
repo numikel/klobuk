@@ -38,8 +38,10 @@ pub struct State {
     pub opened: Vec<usize>,
     /// The selected row shows its validations instead of its steps.
     pub history: bool,
-    /// The validation of the history that shows its gates.
-    pub validation: Option<usize>,
+    /// Id of the validation of the history that shows its gates.
+    pub validation: Option<i64>,
+    /// The line of the open history the cursor is on. Ids, not indexes: a new record arrives on top.
+    past: Option<Past>,
 }
 
 impl State {
@@ -56,6 +58,7 @@ impl State {
         self.expanded = false;
         self.history = false;
         self.validation = None;
+        self.past = None;
         self.cursor = None;
         self.opened.clear();
     }
@@ -168,20 +171,20 @@ fn list(snap: &Snapshot) -> Vec<Row<'_>> {
 /// A line under the open history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Past {
-    Run(usize),
-    Gate(usize, usize),
+    Run(i64),
+    Gate(i64, usize),
 }
 
 fn history_of<'a>(snap: &'a Snapshot, id: &IssueId) -> &'a [Validation] {
     snap.validations.get(id).map_or(&[], Vec::as_slice)
 }
 
-fn past_lines(history: &[Validation], open: Option<usize>) -> Vec<Past> {
+fn past_lines(history: &[Validation], open: Option<i64>) -> Vec<Past> {
     let mut out = Vec::new();
-    for (i, v) in history.iter().enumerate() {
-        out.push(Past::Run(i));
-        if open == Some(i) {
-            out.extend((0..v.gates.len()).map(|g| Past::Gate(i, g)));
+    for v in history {
+        out.push(Past::Run(v.id));
+        if open == Some(v.id) {
+            out.extend((0..v.gates.len()).map(|g| Past::Gate(v.id, g)));
         }
     }
     out
@@ -830,14 +833,14 @@ enum Next {
 
 /// What happens next to a failed or blocked item; `None` when its own error and keys say it.
 fn next_step(snap: &Snapshot, item: &MergeItem) -> Option<Next> {
-    let changes = item
-        .last_error
-        .as_deref()
-        .is_some_and(|e| e.starts_with("review asks for changes"));
+    let error = item.last_error.as_deref().unwrap_or("");
+    // the two texts of the queue: changes asked, and no further reviewer at the round limit
+    let spent = error.contains("[review] max_rounds is");
+    let changes = spent || error.starts_with("review asks for changes");
     match snap.run_for(&item.issue_id).map(|r| r.state) {
         Some(RunState::Starting | RunState::Working | RunState::Finishing | RunState::Verifying) => {
-            Some(if snap.serve.as_ref().is_some_and(|s| !s.state.is_running()) {
-                Next::Owner("klobuk serve is not running; press S".into())
+            Some(if loop_stopped(snap) {
+                Next::Owner(LOOP_STOPPED.into())
             } else {
                 Next::Fixing
             })
@@ -848,15 +851,22 @@ fn next_step(snap: &Snapshot, item: &MergeItem) -> Option<Next> {
         _ if !changes => None,
         _ => {
             let max = snap.review_max_rounds;
-            let limit = max > 0 && review_round(snap, &item.issue_id).is_some_and(|r| r >= i64::from(max));
+            let limit = max > 0 && review_round(snap, &item.issue_id).map_or(spent, |r| r >= i64::from(max));
             Some(Next::Owner(if limit {
-                format!("review round limit {max} reached; fix in the worktree, then r")
+                // r alone would only block the item again
+                format!("raise review.max_rounds (limit {max} reached), fix, then r")
             } else {
                 "no worker is on it; fix in the worktree, then r".into()
             }))
         }
     }
 }
+
+fn loop_stopped(snap: &Snapshot) -> bool {
+    snap.serve.as_ref().is_some_and(|s| !s.state.is_running())
+}
+
+const LOOP_STOPPED: &str = "klobuk serve is not running; press S";
 
 const FIXING: &str = "the worker is fixing it; you have nothing to do";
 
@@ -895,6 +905,10 @@ fn verify_lines(
         Phase::SentBack => vec![
             format!("sent back to the worker · attempt {attempt} · {note}"),
             match v.run.state {
+                // nobody would verify the next finish
+                RunState::Working | RunState::Starting if loop_stopped(snap) => {
+                    format!("you must act: {LOOP_STOPPED}")
+                }
                 RunState::Working | RunState::Starting => FIXING.to_string(),
                 _ => "you must act: the worker waits for you; see the Inbox".to_string(),
             },
@@ -1202,14 +1216,15 @@ fn history_lines(
     }
     let mut out = Vec::new();
     let mut at = None;
-    for (i, past) in past_lines(history, state.validation).into_iter().enumerate() {
-        let on_cursor = state.cursor == Some(i);
+    let find = |id: i64| history.iter().find(|v| v.id == id);
+    for past in past_lines(history, state.validation) {
+        let on_cursor = state.past == Some(past);
         if on_cursor {
             at = Some(out.len());
         }
         match past {
             Past::Run(r) => {
-                let v = &history[r];
+                let Some(v) = find(r) else { continue };
                 let open = if state.validation == Some(r) { "▾" } else { "▸" };
                 let head: String = v.head.as_deref().unwrap_or("-").chars().take(7).collect();
                 let mut step = step_of(
@@ -1226,7 +1241,9 @@ fn history_lines(
                 }
             }
             Past::Gate(r, g) => {
-                let gate = &history[r].gates[g];
+                let Some(gate) = find(r).and_then(|v| v.gates.get(g)) else {
+                    continue;
+                };
                 let mut step = step_of(
                     format!("gate {}", gate.name),
                     gate.ok,
@@ -1482,27 +1499,19 @@ fn activate_past(snap: &Snapshot, id: &IssueId, past: Past, state: &mut State) -
     match past {
         Past::Run(r) => {
             state.validation = (state.validation != Some(r)).then_some(r);
-            // the gates of the one that was open above are gone, so the line has another number
-            state.cursor = past_lines(history, state.validation)
-                .iter()
-                .position(|p| *p == past);
             Action::None
         }
-        Past::Gate(r, g) => {
-            let v = &history[r];
-            window(v.id, id, &v.finished_at, gate_section(&v.gates[g]))
-        }
+        Past::Gate(r, g) => match history.iter().find(|v| v.id == r) {
+            Some(v) if g < v.gates.len() => window(v.id, id, &v.finished_at, gate_section(&v.gates[g])),
+            _ => Action::None,
+        },
     }
 }
 
 /// One level back in the history: the open validation, else the history itself.
-fn leave_history(snap: &Snapshot, id: &IssueId, state: &mut State) {
+fn leave_history(state: &mut State) {
     match state.validation.take() {
-        Some(r) => {
-            state.cursor = past_lines(history_of(snap, id), None)
-                .iter()
-                .position(|p| *p == Past::Run(r));
-        }
+        Some(r) => state.past = Some(Past::Run(r)),
         None => state.fold(),
     }
 }
@@ -1547,9 +1556,6 @@ fn activate_verification(snap: &Snapshot, v: &Verification, i: usize) -> Action 
 
 /// How many lines the cursor can walk under the selected row.
 fn walkable(snap: &Snapshot, row: &Row, state: &State) -> usize {
-    if state.history {
-        return past_lines(history_of(snap, row.issue()), state.validation).len();
-    }
     match row {
         _ if !state.expanded => 0,
         Row::Item(item) => cursor_lines(&item_steps(snap, item)).len(),
@@ -1564,7 +1570,25 @@ fn walkable(snap: &Snapshot, row: &Row, state: &State) -> usize {
 pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
     let rows = list(snap);
     let sel = selected(snap, state);
-    if let Some(row) = rows.get(sel) {
+    if let Some(row) = rows.get(sel).filter(|_| state.history) {
+        let lines = past_lines(history_of(snap, row.issue()), state.validation);
+        let at = state.past.and_then(|p| lines.iter().position(|l| *l == p));
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(next) = lines.get(at.map_or(0, |c| c + 1)) {
+                    state.past = Some(*next);
+                    return Action::None;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(c) = at {
+                    state.past = c.checked_sub(1).map(|c| lines[c]);
+                    return Action::None;
+                }
+            }
+            _ => {}
+        }
+    } else if let Some(row) = rows.get(sel) {
         let lines = walkable(snap, row, state);
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
@@ -1598,11 +1622,9 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
     };
     let id = row.issue().clone();
     let past = |state: &State| {
-        state.cursor.and_then(|c| {
-            past_lines(history_of(snap, &id), state.validation)
-                .get(c)
-                .copied()
-        })
+        state
+            .past
+            .filter(|p| past_lines(history_of(snap, &id), state.validation).contains(p))
     };
     match key.code {
         KeyCode::Char('H') => {
@@ -1613,14 +1635,14 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         }
         KeyCode::Esc => {
             if state.history {
-                leave_history(snap, &id, state);
+                leave_history(state);
             } else {
                 state.fold();
             }
             Action::None
         }
         KeyCode::Char('h') | KeyCode::Left if state.history => {
-            leave_history(snap, &id, state);
+            leave_history(state);
             Action::None
         }
         KeyCode::Char('l') | KeyCode::Right if state.history => match past(state) {

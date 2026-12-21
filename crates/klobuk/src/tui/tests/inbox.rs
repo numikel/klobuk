@@ -484,6 +484,25 @@ Fix and `klobuk merge retry asf-2`.";
 }
 
 #[test]
+fn a_linker_lock_is_the_reason_only_when_the_gate_gave_up_on_it() {
+    let lock =
+        "[klobuk] gate `test` hit a linker lock (LNK1104); moved aside [a.exe]; rerun attempt 1/3 (counts)";
+    let gave_up = format!(
+        "gate `test` failed (exit Some(101)):\nLINK : fatal error LNK1104\n{lock}\n[klobuk] gate `test` gives up: the cap of 6 reruns is used up\n"
+    );
+    assert_eq!(
+        inbox::gate_summary(&gave_up, true).unwrap().detail.as_deref(),
+        Some("gate `test` gives up: the cap of 6 reruns is used up (linker lock)")
+    );
+    // the rerun got past the lock and a test failed
+    let past = format!("gate `test` failed (exit Some(101)):\nfailures:\n    tests::a\n\n{lock}\n");
+    assert_eq!(
+        inbox::gate_summary(&past, true).unwrap().detail.as_deref(),
+        Some("1 test failed: tests::a")
+    );
+}
+
+#[test]
 fn a_blocker_that_is_not_a_gate_failure_gets_no_summary() {
     let rebase = "rebase of feat/asf-9 onto main conflicts in: src/a.rs\n\nThe rebase was aborted.";
     assert!(inbox::gate_summary(rebase, true).is_none());

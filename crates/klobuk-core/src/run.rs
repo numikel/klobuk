@@ -172,7 +172,7 @@ pub struct Validation {
     pub issue_id: IssueId,
     pub run_id: Option<String>,
     pub kind: ValidationKind,
-    /// Verification: the n-th of the issue. Merge and main: the attempt of the queue item.
+    /// Verification and main: the n-th of its kind for the issue. Merge: the attempt of the queue item.
     pub attempt: i64,
     /// The commit the gates ran on.
     pub head: Option<String>,
