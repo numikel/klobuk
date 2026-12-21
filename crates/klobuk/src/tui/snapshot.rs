@@ -175,6 +175,10 @@ pub struct Snapshot {
     pub gate_live: Option<GateLive>,
     /// Every `[[gate]]` of the config, in order, whatever stage it runs in.
     pub gates: Vec<GateInfo>,
+    /// The recorded validations, newest first, of the tasks the Queue view shows.
+    pub validations: BTreeMap<IssueId, Vec<Validation>>,
+    /// `[review] max_rounds`: after that many rounds the worker is not sent back any more.
+    pub review_max_rounds: u32,
     /// The newest verdict (a DECISION of a review issue's lane) on each live issue: what the review
     /// step of a queue item shows.
     pub verdicts: BTreeMap<IssueId, Comment>,
@@ -1197,6 +1201,8 @@ pub fn load_snapshot(
             .collect(),
         verdicts,
         uncommitted,
+        validations: BTreeMap::new(),
+        review_max_rounds: cfg.review.max_rounds,
     };
     // the lock of the loop, or for a pulse without it the age only: a process lookup is a child process on
     // Windows and the snapshot refreshes every few seconds
@@ -1213,6 +1219,26 @@ pub fn load_snapshot(
         }
     });
     snap.merged_today = merged_today(&snap, merge_all);
+    // only the tasks the Queue view can show: the history is never pruned, so not all of it is loaded
+    let shown: BTreeSet<IssueId> = snap
+        .queue
+        .iter()
+        .chain(&snap.merged_today)
+        .map(|m| m.issue_id.clone())
+        .chain(
+            snap.issues
+                .iter()
+                .filter(|i| !matches!(i.status, Status::Done | Status::Cancelled))
+                .filter(|i| snap.all_runs.iter().any(|r| r.issue_id == i.id))
+                .map(|i| i.id.clone()),
+        )
+        .collect();
+    for id in shown {
+        let history = store.validations(Some(&id))?;
+        if !history.is_empty() {
+            snap.validations.insert(id, history);
+        }
+    }
     snap.derive();
     Ok(snap)
 }

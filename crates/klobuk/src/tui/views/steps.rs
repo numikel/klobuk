@@ -428,6 +428,54 @@ fn review_was_skipped(snap: &Snapshot, item: &MergeItem, since: Option<OffsetDat
     })
 }
 
+/// The gates of a verification as steps: the run in flight as `klobuk serve` reports it, else the
+/// recorded run `last`.
+pub fn verification_steps(snap: &Snapshot, issue: &IssueId, last: Option<&Validation>) -> Vec<Step> {
+    let step = |name: &str, ok: bool, ms: u64| {
+        let s = Step::new(
+            StepKind::Gate(name.to_string()),
+            if ok { StepMark::Done } else { StepMark::Failed },
+            format!("gate {name}"),
+        )
+        .took(Some((ms / 1000) as i64));
+        if ok {
+            s
+        } else {
+            s.note("failed")
+        }
+    };
+    if let Some(live) = snap
+        .gate_live
+        .as_ref()
+        .filter(|l| l.kind == "verify" && &l.issue == issue)
+    {
+        return live
+            .gates
+            .iter()
+            .map(|name| match live.finished.iter().find(|g| &g.name == name) {
+                Some(g) => step(name, g.ok, g.duration_ms),
+                None => {
+                    let kind = StepKind::Gate(name.clone());
+                    let label = format!("gate {name}");
+                    if &live.gate == name {
+                        Step::new(kind, StepMark::Running, label)
+                            .note("running")
+                            .since(Some(live.gate_started_at.clone()))
+                    } else {
+                        Step::new(kind, StepMark::Waiting, label)
+                    }
+                }
+            })
+            .collect();
+    }
+    last.map_or_else(Vec::new, |v| {
+        v.gates
+            .iter()
+            .map(|g| step(&g.name, g.ok, g.duration_ms))
+            .collect()
+    })
+}
+
 /// The steps of `item`'s current attempt and a line for each earlier one.
 pub fn item_steps(snap: &Snapshot, item: &MergeItem) -> ItemSteps {
     let all = passes(snap, item);

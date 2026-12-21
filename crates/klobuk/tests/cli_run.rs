@@ -1694,6 +1694,30 @@ fn verify_succeeds_after_a_failed_gate_is_fixed_and_enqueues_the_branch() {
 }
 
 #[test]
+fn every_verification_is_recorded_red_and_green_with_its_attempt() {
+    let f = setup();
+    add_fixed_file_gate(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    f.repo.ok(&["run", "watch", "--once"]);
+    commit_in(&wt(&f), "src/fixed.rs", "\n");
+    f.repo.ok(&["run", "verify", &f.issue]);
+
+    let records = store(&f).validations(Some(&f.issue.parse().unwrap())).unwrap();
+    let got: Vec<(ValidationKind, i64, bool)> = records.iter().map(|v| (v.kind, v.attempt, v.ok)).collect();
+    assert_eq!(
+        got,
+        [
+            (ValidationKind::Verify, 2, true),
+            (ValidationKind::Verify, 1, false)
+        ]
+    );
+    let red = &records[1];
+    assert!(red.note.as_deref().unwrap().starts_with("gate `"), "{red:?}");
+    assert!(red.head.is_some() && !red.gates.is_empty(), "{red:?}");
+}
+
+#[test]
 fn verify_ignores_the_stored_base_sha_when_the_branch_was_rebased_onto_a_moved_main() {
     let f = setup();
     f.repo.ok(&["run", "start", &f.issue]);

@@ -453,6 +453,37 @@ test result: FAILED. 0 passed; 2 failed";
 }
 
 #[test]
+fn a_gate_klobuk_stopped_says_so_instead_of_the_first_line_of_its_output() {
+    // a timeout on a verification: the BLOCKER keeps the infrastructure note on the gate line
+    let timeout = "Verification of asf-3 failed:\n\
+gate `test` failed (exit None): It was stopped for an infrastructure reason, not for a code failure.\n\
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.49s\n\
+[klobuk] gate `test` killed: timeout after 2700s\n\
+\n\
+Fix in the worktree (.worktrees/asf-3).";
+    assert_eq!(
+        inbox::gate_summary(timeout, false).unwrap().detail.as_deref(),
+        Some("gate `test` killed: timeout after 2700s · It was stopped for an infrastructure reason, not for a code failure.")
+    );
+    // a slow-test stop wins over the failed tests the output also names
+    let slow = "gate `test` failed (exit None):\n\
+failures:\n    tests::a\n\n\
+[klobuk] gate `test` killed: stopped early on slow tests (tests::b ran over 60s)\n\
+[klobuk] failed tests of this run:\n\n\
+Fix and `klobuk merge retry asf-2`.";
+    assert_eq!(
+        inbox::gate_summary(slow, true).unwrap().detail.as_deref(),
+        Some("gate `test` killed: stopped early on slow tests (tests::b ran over 60s)")
+    );
+    // an ordinary failing test is summarised as before
+    let plain = "gate `test` failed (exit Some(101)):\n    Finished `test` profile in 2.49s\nfailures:\n    tests::a\n";
+    assert_eq!(
+        inbox::gate_summary(plain, false).unwrap().detail.as_deref(),
+        Some("1 test failed: tests::a")
+    );
+}
+
+#[test]
 fn a_blocker_that_is_not_a_gate_failure_gets_no_summary() {
     let rebase = "rebase of feat/asf-9 onto main conflicts in: src/a.rs\n\nThe rebase was aborted.";
     assert!(inbox::gate_summary(rebase, true).is_none());

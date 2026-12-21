@@ -20,21 +20,23 @@
 <text x="0" y="67" fill="#e5c07b" textLength="528" lengthAdjust="spacing" font-weight="700">■ nk-8 asks: Should note sync use a shared folder or a git remote?</text>
 <text x="0" y="85" fill="#8b8e94" textLength="880" lengthAdjust="spacing">──────────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
 <text x="8" y="103" fill="#d7dae0" textLength="128" lengthAdjust="spacing" font-weight="700">IN THE QUEUE (1)</text>
-<text x="208" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">rebase</text>
-<text x="304" y="103" fill="#8b8e94" textLength="40" lengthAdjust="spacing">gates</text>
-<text x="400" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">review</text>
-<text x="544" y="103" fill="#8b8e94" textLength="40" lengthAdjust="spacing">merge</text>
-<text x="640" y="103" fill="#8b8e94" textLength="80" lengthAdjust="spacing">main gates</text>
+<text x="208" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">verify</text>
+<text x="288" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">rebase</text>
+<text x="384" y="103" fill="#8b8e94" textLength="40" lengthAdjust="spacing">gates</text>
+<text x="480" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">review</text>
+<text x="624" y="103" fill="#8b8e94" textLength="40" lengthAdjust="spacing">merge</text>
+<text x="720" y="103" fill="#8b8e94" textLength="80" lengthAdjust="spacing">main gates</text>
 <text x="8" y="139" fill="#d7dae0">▾</text>
 <text x="24" y="139" fill="#e5c07b">◆</text>
 <text x="40" y="139" fill="#d7dae0" textLength="32" lengthAdjust="spacing" font-weight="700">nk-7</text>
 <text x="88" y="139" fill="#d7dae0" textLength="72" lengthAdjust="spacing">feat/nk-7</text>
 <text x="208" y="139" fill="#9c9ea1" textLength="48" lengthAdjust="spacing">✓ done</text>
-<text x="304" y="139" fill="#56b6c2" textLength="72" lengthAdjust="spacing">⠋ running</text>
-<text x="400" y="139" fill="#d7dae0">○</text>
-<text x="544" y="139" fill="#d7dae0">○</text>
-<text x="640" y="139" fill="#d7dae0">○</text>
-<text x="744" y="139" fill="#9c9ea1" textLength="40" lengthAdjust="spacing">5 min</text>
+<text x="288" y="139" fill="#9c9ea1" textLength="48" lengthAdjust="spacing">✓ done</text>
+<text x="384" y="139" fill="#56b6c2" textLength="72" lengthAdjust="spacing">⠋ running</text>
+<text x="480" y="139" fill="#d7dae0">○</text>
+<text x="624" y="139" fill="#d7dae0">○</text>
+<text x="720" y="139" fill="#d7dae0">○</text>
+<text x="824" y="139" fill="#9c9ea1" textLength="40" lengthAdjust="spacing">5 min</text>
 <text x="88" y="157" fill="#8b8e94" textLength="176" lengthAdjust="spacing">attempt 1 · 5 min 20 s</text>
 <text x="104" y="175" fill="#98c379">✓</text>
 <text x="120" y="175" fill="#d7dae0" textLength="208" lengthAdjust="spacing">rebase onto main (a07d3be)</text>
@@ -54,8 +56,8 @@
 <text x="8" y="319" fill="#d7dae0" textLength="128" lengthAdjust="spacing" font-weight="700">MERGED TODAY (1)</text>
 <text x="24" y="355" fill="#8b8e94">✓</text>
 <text x="40" y="355" fill="#d7dae0" textLength="32" lengthAdjust="spacing" font-weight="700">nk-4</text>
-<text x="88" y="355" fill="#d7dae0" textLength="360" lengthAdjust="spacing">7be0f42  review approve · gates on main green</text>
-<text x="704" y="355" fill="#8b8e94" textLength="80" lengthAdjust="spacing">32 min ago</text>
+<text x="88" y="355" fill="#d7dae0" textLength="368" lengthAdjust="spacing">7be0f42  review approved · gates on main green</text>
+<text x="784" y="355" fill="#8b8e94" textLength="80" lengthAdjust="spacing">32 min ago</text>
 <text x="0" y="391" fill="#8b8e94" textLength="880" lengthAdjust="spacing">──────────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
 <text x="8" y="409" fill="#56b6c2" textLength="40" lengthAdjust="spacing" font-weight="700">j / k</text>
 <text x="56" y="409" fill="#8b8e94" textLength="32" lengthAdjust="spacing">move</text>

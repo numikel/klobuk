@@ -284,6 +284,20 @@ fn failed_tests(output: &[&str]) -> Vec<String> {
     names
 }
 
+/// The line klobuk wrote about why it stopped the gate: a kill (timeout, slow tests), else a linker
+/// lock. Without it a timeout would read as whatever cargo happened to print first.
+fn stop_line(output: &[&str]) -> Option<String> {
+    let klobuk = |marks: &[&str]| {
+        output
+            .iter()
+            .rev()
+            .filter_map(|l| l.trim().strip_prefix("[klobuk] "))
+            .find(|l| l.starts_with("gate `") && marks.iter().any(|m| l.contains(m)))
+            .map(str::to_string)
+    };
+    klobuk(&["` killed: "]).or_else(|| klobuk(&["` gives up: ", "` hit a linker lock"]))
+}
+
 /// The first line of `output` that looks like an error, else its first line.
 fn first_error_line(output: &[&str]) -> Option<String> {
     let lines = || output.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
@@ -315,7 +329,14 @@ pub fn gate_summary(body: &str, merge: bool) -> Option<Summary> {
         })
         .collect();
     let tests = failed_tests(&output);
-    let detail = if tests.is_empty() {
+    let detail = if let Some(stop) = stop_line(&output) {
+        // the gate line carries the note that the stop says nothing about the code
+        let note = lines[at].split_once("):").map_or("", |(_, rest)| rest.trim());
+        Some(match note {
+            "" => stop,
+            note => format!("{stop} · {note}"),
+        })
+    } else if tests.is_empty() {
         first_error_line(&output)
     } else {
         let n = tests.len();

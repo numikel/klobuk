@@ -2,7 +2,7 @@
 //! constraints in `schema.sql`. The schema belongs to this crate, so the check lives here and
 //! `klobuk-core` never reads a file of a sibling crate.
 
-use klobuk_core::{MergeState, RunState};
+use klobuk_core::{MergeState, RunState, ValidationKind};
 
 const SCHEMA: &str = include_str!("../src/schema.sql");
 
@@ -28,4 +28,10 @@ fn run_state_strings_match_schema() {
 fn merge_state_strings_match_schema() {
     let ours: Vec<String> = MergeState::ALL.iter().map(|s| s.to_string()).collect();
     assert_eq!(ours, check_list("CREATE TABLE merge_queue"));
+}
+
+#[test]
+fn validation_kind_strings_match_schema() {
+    let ours: Vec<String> = ValidationKind::ALL.iter().map(|s| s.to_string()).collect();
+    assert_eq!(ours, check_list("CREATE TABLE validations"));
 }

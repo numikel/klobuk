@@ -507,6 +507,26 @@ scope re-check, gates again after the rebase, then `git merge --ff-only`. The is
 merge: a red default branch keeps the item `merged` (the commit is there), records the failing
 gate on it, posts a BLOCKER and stops the queue for that tick so nothing else lands on a red branch.
 
+### The validation timeline and its history
+
+A task enters the Queue view when its worker finishes. While the run is being verified its row shows a
+`verify` stage in front of rebase, gates, review and merge, with the gate in flight under it. A
+verification that fails, or is sent back to the worker, stays on the screen with its attempt number
+until the next attempt replaces it, and the row says who acts next. When the queue takes over the gate
+results of the verification (`merge.gates_reused`), the row says so.
+
+Every validation is recorded in the factory store, green ones included: the verification of a run, the
+gates of the queue and the gates on the default branch, with the attempt, the commit, the start and end
+times and, per gate, the result, exit code, duration, reruns and the last lines of its output. Records
+are not pruned and hold no full output. `H` on a row of the Queue view lists the validations of the
+task, newest first; `Enter` opens one to its gates, `Enter` on a gate shows its output tail, `Esc` goes
+one level back. The same history, also for tasks merged earlier, is on the command line:
+
+```
+klobuk merge history mp-3          # add --json for scripts
+```
+
+The store is migrated on first use; an older `klobuk` binary refuses a migrated store.
 With `[review] required = true` (or a label from `[review] on_labels`) the queue inserts a review
 stage after the gates: a second worker with a clean context, running on `[review] model` (default
 `opus`), gets a detached checkout of the branch in `.worktrees/<review-id>`, read-only tools and a
@@ -765,6 +785,7 @@ reported and never fatal.
 | `klobuk run watch` | One watch pass: BLOCKERs for waiting agents, verification, enqueue |
 | `klobuk run verify <id>` | Rerun the independent verification of the latest run |
 | `klobuk merge enqueue <id> [--force]` / `list` / `tick` / `retry <id>` / `skip <id>` | The merge queue |
+| `klobuk merge history <id>` | Every recorded validation of an issue, newest first |
 | `klobuk lane list` / `check` / `clean <id> [--dry-run]` | Claims and worktrees |
 | `klobuk method list` / `validate <dir>` | Methodologies |
 | `klobuk gh sync [--dry-run]` | Mirror issues to GitHub |

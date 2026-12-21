@@ -316,7 +316,7 @@ fn an_empty_queue_says_what_arrives_here_and_when() {
     let a = queue_app(desk(vec![]));
     let t = render_to_text(&a, 100, 30);
     assert!(
-        t.contains("Queue is empty. A branch arrives here after its worker's run is verified."),
+        t.contains("Queue is empty. A task arrives here when its worker finishes."),
         "{t}"
     );
     assert!(!t.contains("IN THE QUEUE") && !t.contains("MERGED TODAY"), "{t}");
@@ -374,9 +374,16 @@ fn the_selection_moves_with_j_and_k_and_the_window_scrolls_to_keep_it_on_screen(
     assert_eq!(a.selected_issue().unwrap().as_str(), "asf-28");
     a.handle_key(key('j'));
     assert_eq!(a.selected_issue().unwrap().as_str(), "asf-25");
+    // the rows of what merged today follow the queue; the last one holds the selection
+    for _ in 0..5 {
+        a.handle_key(key('j'));
+    }
+    let last = a.selected_issue().unwrap();
     a.handle_key(key('j'));
-    assert_eq!(a.selected_issue().unwrap().as_str(), "asf-25", "clamped");
-    a.handle_key(key('k'));
+    assert_eq!(a.selected_issue().unwrap(), last, "clamped");
+    for _ in 0..5 {
+        a.handle_key(key('k'));
+    }
     assert_eq!(a.selected_issue().unwrap().as_str(), "asf-28");
     // a screen too short for everything still shows the selected item with its detail lines
     a.handle_key(key('j'));
@@ -681,7 +688,7 @@ fn the_footer_and_the_help_page_list_the_queue_keys() {
         .find(|s| s.title == "QUEUE")
         .expect("a QUEUE heading");
     let keys: Vec<&str> = queue.items.iter().map(|(k, _)| *k).collect();
-    assert_eq!(keys, ["r", "v", "Enter", "l / h", "o", "f"]);
+    assert_eq!(keys, ["r", "v", "Enter", "l / h", "H", "o", "f"]);
 }
 
 #[test]

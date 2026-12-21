@@ -5,6 +5,8 @@
 //! The stages are a pure function of the merge item (its state, gate results, error) and of the review
 //! events in the snapshot: [`stages`]. The view does no IO.
 
+use std::collections::BTreeMap;
+
 use klobuk_core::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -13,12 +15,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use super::steps::{duration, item_steps, ItemSteps, Step, StepKind, StepMark};
+use super::steps::{
+    duration, item_steps, run_gate_text, verification_steps, ItemSteps, Step, StepKind, StepMark,
+};
 use crate::commands::merge::GATES_REUSED;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::snapshot::{
-    age, first_line, fit, move_selection, text_width, trunc, Snapshot, REVIEW_STARTED,
+    age, first_line, fit, move_selection, parse_time, text_width, trunc, Snapshot, REVIEW_STARTED,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -32,6 +36,10 @@ pub struct State {
     pub cursor: Option<usize>,
     /// Numbers of the earlier attempts of the selected item that are shown opened.
     pub opened: Vec<usize>,
+    /// The selected row shows its validations instead of its steps.
+    pub history: bool,
+    /// The validation of the history that shows its gates.
+    pub validation: Option<usize>,
 }
 
 impl State {
@@ -39,11 +47,144 @@ impl State {
     fn select(&mut self, i: usize) {
         if i != self.selected {
             self.selected = i;
-            self.expanded = false;
-            self.cursor = None;
-            self.opened.clear();
+            self.fold();
         }
     }
+
+    /// Closes everything under the selected row.
+    fn fold(&mut self) {
+        self.expanded = false;
+        self.history = false;
+        self.validation = None;
+        self.cursor = None;
+        self.opened.clear();
+    }
+}
+
+/// Where the verification of a worker's finish stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The worker finished; the gate slot is taken.
+    Waiting,
+    Running,
+    /// Red, and nobody works on it.
+    Failed,
+    /// Red, and the worker was sent back to fix it.
+    SentBack,
+}
+
+/// A task whose verification is the newest thing that happened to it.
+#[derive(Debug, Clone, Copy)]
+struct Verification<'a> {
+    run: &'a Run,
+    phase: Phase,
+    /// The recorded red run; `None` while a run waits or is in flight.
+    last: Option<&'a Validation>,
+    attempt: i64,
+}
+
+/// One row of the view.
+#[derive(Debug, Clone, Copy)]
+enum Row<'a> {
+    Item(&'a MergeItem),
+    Verify(Verification<'a>),
+    Merged(&'a MergeItem),
+}
+
+impl<'a> Row<'a> {
+    fn issue(&self) -> &'a IssueId {
+        match self {
+            Row::Item(m) | Row::Merged(m) => &m.issue_id,
+            Row::Verify(v) => &v.run.issue_id,
+        }
+    }
+}
+
+fn verification<'a>(snap: &'a Snapshot, run: &'a Run) -> Option<Verification<'a>> {
+    let records = snap.validations.get(&run.issue_id).map_or(&[][..], Vec::as_slice);
+    let verifies = || records.iter().filter(|v| v.kind == ValidationKind::Verify);
+    let in_flight = |phase| Verification {
+        run,
+        phase,
+        last: None,
+        attempt: verifies().count() as i64 + 1,
+    };
+    let phase = match run.state {
+        RunState::Finishing => return Some(in_flight(Phase::Waiting)),
+        RunState::Verifying => return Some(in_flight(Phase::Running)),
+        RunState::Succeeded | RunState::Aborted => return None,
+        RunState::Failed => Phase::Failed,
+        _ => Phase::SentBack,
+    };
+    let last = verifies()
+        .next()
+        .filter(|v| !v.ok && v.run_id.as_deref() == Some(run.id.as_str()))?;
+    Some(Verification {
+        run,
+        phase,
+        last: Some(last),
+        attempt: last.attempt,
+    })
+}
+
+/// The rows of the view: the merge queue, the verifications that are not in it, then what merged today.
+/// A verification that is newer than a failed queue item takes its place: a task has one row.
+fn list(snap: &Snapshot) -> Vec<Row<'_>> {
+    let mut newest: BTreeMap<&IssueId, &Run> = BTreeMap::new();
+    for run in snap.all_runs.iter().chain(&snap.runs) {
+        let kept = newest.entry(&run.issue_id).or_insert(run);
+        if run.attempt >= kept.attempt {
+            *kept = run;
+        }
+    }
+    let live = |id: &IssueId| {
+        snap.issue(id).is_some_and(|i| {
+            i.kind != IssueType::Review && !matches!(i.status, Status::Done | Status::Cancelled)
+        })
+    };
+    let verifications: Vec<Verification> = newest
+        .into_iter()
+        .filter(|(id, _)| live(id))
+        .filter_map(|(_, run)| verification(snap, run))
+        .filter(|v| {
+            let Some(item) = snap.queue.iter().find(|m| m.issue_id == v.run.issue_id) else {
+                return true;
+            };
+            match v.last {
+                None => true,
+                Some(last) => item.state == MergeState::Failed && last.finished_at > item.updated_at,
+            }
+        })
+        .collect();
+    snap.queue
+        .iter()
+        .filter(|m| !verifications.iter().any(|v| v.run.issue_id == m.issue_id))
+        .map(Row::Item)
+        .chain(verifications.iter().copied().map(Row::Verify))
+        .chain(snap.merged_today.iter().map(Row::Merged))
+        .collect()
+}
+
+/// A line under the open history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Past {
+    Run(usize),
+    Gate(usize, usize),
+}
+
+fn history_of<'a>(snap: &'a Snapshot, id: &IssueId) -> &'a [Validation] {
+    snap.validations.get(id).map_or(&[], Vec::as_slice)
+}
+
+fn past_lines(history: &[Validation], open: Option<usize>) -> Vec<Past> {
+    let mut out = Vec::new();
+    for (i, v) in history.iter().enumerate() {
+        out.push(Past::Run(i));
+        if open == Some(i) {
+            out.extend((0..v.gates.len()).map(|g| Past::Gate(i, g)));
+        }
+    }
+    out
 }
 
 /// A line the cursor can stand on under an open item.
@@ -113,6 +254,15 @@ pub const BINDINGS: &[Binding] = &[
         Slot::None,
     ),
     b(
+        "H",
+        "history",
+        "open or close the validations of the task;\nEnter opens one to its gates, a gate to its\noutput, Esc goes one level back",
+        Group::Queue,
+        QUEUE,
+        NORMAL,
+        Slot::None,
+    ),
+    b(
         "o",
         "gate output",
         "the full gate output of the item\nin a window",
@@ -135,7 +285,7 @@ pub const BINDINGS: &[Binding] = &[
 /// What the Queue view says of an item whose gates were not run again (the Log view says it too).
 pub const GATES_REUSED_TEXT: &str = "gates reused from verification";
 
-pub const EMPTY: &str = "Queue is empty. A branch arrives here after its worker's run is verified.";
+pub const EMPTY: &str = "Queue is empty. A task arrives here when its worker finishes.";
 
 /// The review events that say a reviewer was (or is) involved with an issue's branch.
 const REVIEW_EVENTS: [&str; 3] = [REVIEW_STARTED, "merge.review_approved", "merge.review_skipped"];
@@ -145,7 +295,7 @@ const REVIEW_EVENTS: [&str; 3] = [REVIEW_STARTED, "merge.review_approved", "merg
 const RUNNING: &str = "⠋";
 
 pub fn rows(snap: &Snapshot) -> usize {
-    snap.queue.len()
+    list(snap).len()
 }
 
 pub fn selected(snap: &Snapshot, state: &State) -> usize {
@@ -155,7 +305,7 @@ pub fn selected(snap: &Snapshot, state: &State) -> usize {
 /// The issue of the selected item; the tests' `App::selected_issue` reads it (the keys use the item).
 #[cfg(test)]
 pub fn selected_issue(snap: &Snapshot, state: &State) -> Option<IssueId> {
-    snap.queue.get(selected(snap, state)).map(|m| m.issue_id.clone())
+    list(snap).get(selected(snap, state)).map(|r| r.issue().clone())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -179,7 +329,9 @@ pub enum Stage {
     After,
 }
 
-const HEADERS: [&str; 5] = ["rebase", "gates", "review", "merge", "main gates"];
+const HEADERS: [&str; COLUMNS] = ["verify", "rebase", "gates", "review", "merge", "main gates"];
+/// `verify` and the five stages of the queue.
+const COLUMNS: usize = 6;
 
 /// Whether a reviewer was involved with the branch of `id`: a review issue or a review event.
 pub(super) fn review_seen(snap: &Snapshot, id: &IssueId) -> bool {
@@ -207,18 +359,22 @@ pub(super) fn review_round(snap: &Snapshot, id: &IssueId) -> Option<i64> {
 
 /// Whether `[review] required` or one of the issue's labels in `[review] on_labels` asks for a
 /// reviewer, or one was involved already.
-fn review_wanted(snap: &Snapshot, item: &MergeItem) -> bool {
+fn review_wanted(snap: &Snapshot, id: &IssueId) -> bool {
     snap.review_required
-        || review_seen(snap, &item.issue_id)
+        || review_seen(snap, id)
         || snap
-            .issue(&item.issue_id)
+            .issue(id)
             .is_some_and(|i| i.labels.iter().any(|l| snap.review_on_labels.contains(l)))
 }
 
 /// The review stage of an item that has not reached its review: not reached yet, or `–` when no
 /// review will happen (`[review] required` is off and no label asks for one).
 fn review_ahead(snap: &Snapshot, item: &MergeItem) -> Stage {
-    if review_wanted(snap, item) {
+    review_ahead_of(snap, &item.issue_id)
+}
+
+fn review_ahead_of(snap: &Snapshot, id: &IssueId) -> Stage {
+    if review_wanted(snap, id) {
         Stage::Pending
     } else {
         Stage::NotNeeded
@@ -482,7 +638,7 @@ struct Cols {
     /// Columns in front of the branch: margin, selection marker, symbol, id and the gap after it.
     lead: usize,
     branch: usize,
-    stages: [usize; 5],
+    stages: [usize; COLUMNS],
     age: usize,
 }
 
@@ -501,7 +657,7 @@ impl Cols {
 /// content allows, then as narrow as the cells can be cut.
 fn layout(avail: usize, entries: &[Entry], id: usize) -> Cols {
     const GAP: usize = 2;
-    const WANT: [usize; 5] = [12, 12, 18, 12, 12];
+    const WANT: [usize; COLUMNS] = [10, 12, 12, 18, 12, 12];
     let widest = |i: usize| {
         entries
             .iter()
@@ -511,11 +667,7 @@ fn layout(avail: usize, entries: &[Entry], id: usize) -> Cols {
             .unwrap_or(0)
             + GAP
     };
-    let branch_len = entries
-        .iter()
-        .map(|e| text_width(&e.item.branch))
-        .max()
-        .unwrap_or(0);
+    let branch_len = entries.iter().map(|e| text_width(&e.branch)).max().unwrap_or(0);
     let age = entries
         .iter()
         .map(|e| text_width(&e.age))
@@ -523,26 +675,16 @@ fn layout(avail: usize, entries: &[Entry], id: usize) -> Cols {
         .max()
         .unwrap_or(6);
     let lead = 1 + 2 + 2 + id + GAP;
-    // [branch, rebase, gates, review, merge, main gates]
-    let mut w = [
-        branch_len + 6,
-        WANT[0].max(widest(0)),
-        WANT[1].max(widest(1)),
-        WANT[2].max(widest(2)),
-        WANT[3].max(widest(3)),
-        WANT[4].max(widest(4)),
-    ];
-    let content_min = [
-        branch_len + GAP,
-        widest(0),
-        widest(1),
-        widest(2),
-        widest(3),
-        widest(4),
-    ];
-    let cut_min = [10, 8, 8, 8, 8, 8];
-    let last_min = [6, 4, 4, 4, 4, 4];
-    let order = [0, 3, 2, 5, 4, 1];
+    // [branch, verify, rebase, gates, review, merge, main gates]
+    let mut w = [branch_len + 6, 0, 0, 0, 0, 0, 0];
+    let mut content_min = [branch_len + GAP, 0, 0, 0, 0, 0, 0];
+    for i in 0..COLUMNS {
+        w[i + 1] = WANT[i].max(widest(i));
+        content_min[i + 1] = widest(i);
+    }
+    let cut_min = [10, 8, 8, 8, 8, 8, 8];
+    let last_min = [6, 4, 4, 4, 4, 4, 4];
+    let order = [0, 1, 4, 3, 6, 5, 2];
     for min in [content_min, cut_min, last_min] {
         for i in order {
             let excess = (lead + w.iter().sum::<usize>() + age).saturating_sub(avail);
@@ -557,25 +699,80 @@ fn layout(avail: usize, entries: &[Entry], id: usize) -> Cols {
         id,
         lead,
         branch: w[0],
-        stages: [w[1], w[2], w[3], w[4], w[5]],
+        stages: [w[1], w[2], w[3], w[4], w[5], w[6]],
         age,
     }
 }
 
-/// One queue item with everything the table prints, before it is laid out.
-struct Entry<'a> {
-    item: &'a MergeItem,
+/// One row with everything the table prints, before it is laid out.
+struct Entry {
+    issue: IssueId,
+    branch: String,
     mark: Mark,
-    cells: [(String, Style); 5],
+    cells: [(String, Style); COLUMNS],
     age: String,
 }
 
-fn entry<'a>(snap: &Snapshot, item: &'a MergeItem, theme: &Theme) -> Entry<'a> {
-    Entry {
-        item,
-        mark: item_mark(item),
-        cells: stages(snap, item).map(|s| cell(&s, theme)),
-        age: age(&snap.now, &item.updated_at),
+fn entry(snap: &Snapshot, row: &Row, theme: &Theme) -> Option<Entry> {
+    match row {
+        Row::Merged(_) => None,
+        Row::Item(item) => {
+            // only `merge enqueue --force` queues a branch no run ever verified
+            let verified = if item.run_id.is_none() {
+                Stage::NotNeeded
+            } else {
+                Stage::Done("done".into())
+            };
+            let [a, b, c, d, e] = stages(snap, item);
+            Some(Entry {
+                issue: item.issue_id.clone(),
+                branch: item.branch.clone(),
+                mark: item_mark(item),
+                cells: [verified, a, b, c, d, e].map(|s| cell(&s, theme)),
+                age: age(&snap.now, &item.updated_at),
+            })
+        }
+        Row::Verify(v) => {
+            let (mark, verify, rest) = match v.phase {
+                Phase::Waiting => (Mark::Waiting, Stage::Pending, Stage::Pending),
+                Phase::Running => (Mark::Review, Stage::Running("running".into()), Stage::Pending),
+                Phase::Failed | Phase::SentBack => {
+                    let what = v
+                        .last
+                        .and_then(|l| l.gates.iter().find(|g| !g.ok))
+                        .map_or_else(|| "checks".to_string(), |g| g.name.clone());
+                    let mark = if v.phase == Phase::Failed {
+                        Mark::Needs
+                    } else {
+                        Mark::Waiting
+                    };
+                    (mark, Stage::Failed(what), Stage::After)
+                }
+            };
+            let since = v
+                .last
+                .map(|l| l.finished_at.as_str())
+                .or(v.run.last_seen_at.as_deref())
+                .unwrap_or(&v.run.started_at);
+            let review = review_ahead_of(snap, &v.run.issue_id);
+            let review = if rest == Stage::Pending {
+                review
+            } else {
+                rest.clone()
+            };
+            let main = if rest == Stage::Pending {
+                main_ahead(snap)
+            } else {
+                rest.clone()
+            };
+            Some(Entry {
+                issue: v.run.issue_id.clone(),
+                branch: v.run.branch.clone(),
+                mark,
+                cells: [verify, rest.clone(), rest.clone(), review, rest, main].map(|s| cell(&s, theme)),
+                age: age(&snap.now, since),
+            })
+        }
     }
 }
 
@@ -603,15 +800,11 @@ fn item_line(
     theme: &Theme,
 ) -> Line<'static> {
     let mut spans = vec![
-        Span::raw(match (selected, open) {
-            (true, true) => " ▾ ",
-            (true, false) => " ▸ ",
-            _ => "   ",
-        }),
+        Span::raw(marker(selected, open)),
         Span::styled(format!("{} ", e.mark.glyph()), theme.mark(e.mark)),
-        Span::styled(fit(e.item.issue_id.as_str(), cols.id), theme.bold()),
+        Span::styled(fit(e.issue.as_str(), cols.id), theme.bold()),
         Span::raw("  "),
-        Span::raw(cut(&e.item.branch, cols.branch)),
+        Span::raw(cut(&e.branch, cols.branch)),
     ];
     for (i, (text, style)) in e.cells.iter().enumerate() {
         spans.push(Span::styled(cut(text, cols.stages[i]), *style));
@@ -627,13 +820,110 @@ fn item_line(
     }
 }
 
+/// What a failed or blocked item whose worker was sent back waits for.
+enum Next {
+    /// The worker is on it: nothing to do.
+    Fixing,
+    /// Nobody is on it, and why.
+    Owner(String),
+}
+
+/// What happens next to a failed or blocked item; `None` when its own error and keys say it.
+fn next_step(snap: &Snapshot, item: &MergeItem) -> Option<Next> {
+    let changes = item
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("review asks for changes"));
+    match snap.run_for(&item.issue_id).map(|r| r.state) {
+        Some(RunState::Starting | RunState::Working | RunState::Finishing | RunState::Verifying) => {
+            Some(if snap.serve.as_ref().is_some_and(|s| !s.state.is_running()) {
+                Next::Owner("klobuk serve is not running; press S".into())
+            } else {
+                Next::Fixing
+            })
+        }
+        Some(RunState::Blocked | RunState::Stalled | RunState::OverBudget) => {
+            Some(Next::Owner("the worker waits for you; see the Inbox".into()))
+        }
+        _ if !changes => None,
+        _ => {
+            let max = snap.review_max_rounds;
+            let limit = max > 0 && review_round(snap, &item.issue_id).is_some_and(|r| r >= i64::from(max));
+            Some(Next::Owner(if limit {
+                format!("review round limit {max} reached; fix in the worktree, then r")
+            } else {
+                "no worker is on it; fix in the worktree, then r".into()
+            }))
+        }
+    }
+}
+
+const FIXING: &str = "the worker is fixing it; you have nothing to do";
+
+/// ` ▸ ` on the selected row, ` ▾ ` when it is open.
+fn marker(selected: bool, open: bool) -> &'static str {
+    match (selected, open) {
+        (true, true) => " ▾ ",
+        (true, false) => " ▸ ",
+        _ => "   ",
+    }
+}
+
+/// The lines under a verification row: the gate in flight, or why it is red and whose turn it is.
+fn verify_lines(
+    snap: &Snapshot,
+    v: &Verification,
+    cols: &Cols,
+    avail: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let room = avail.saturating_sub(cols.indent()).max(1);
+    let attempt = v.attempt;
+    let note = v.last.and_then(|l| l.note.as_deref()).unwrap_or("");
+    let texts = match v.phase {
+        Phase::Waiting | Phase::Running => {
+            let mut text = run_gate_text(snap, v.run).unwrap_or_default();
+            if attempt > 1 {
+                text.push_str(&format!(" · attempt {attempt}"));
+            }
+            vec![text]
+        }
+        Phase::Failed => vec![
+            format!("verification failed · attempt {attempt} · {note}"),
+            "you must act: fix in the worktree, then finish again or press v".to_string(),
+        ],
+        Phase::SentBack => vec![
+            format!("sent back to the worker · attempt {attempt} · {note}"),
+            match v.run.state {
+                RunState::Working | RunState::Starting => FIXING.to_string(),
+                _ => "you must act: the worker waits for you; see the Inbox".to_string(),
+            },
+        ],
+    };
+    texts
+        .into_iter()
+        .map(|t| {
+            Line::from(vec![
+                Span::raw(" ".repeat(cols.indent())),
+                Span::styled(trunc(&t, room), theme.dim()),
+            ])
+        })
+        .collect()
+}
+
 /// The dim lines under a failed or blocked item: the error with the attempt, the failed tests when
 /// the gate output has them, and the keys that act on it.
-fn detail_lines(e: &Entry, cols: &Cols, avail: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn detail_lines(
+    snap: &Snapshot,
+    item: &MergeItem,
+    cols: &Cols,
+    avail: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let indent = cols.indent();
     let room = avail.saturating_sub(indent).max(1);
     let pad = || Span::raw(" ".repeat(indent));
-    let item = e.item;
+    let next = next_step(snap, item);
     let error = item
         .last_error
         .as_deref()
@@ -652,12 +942,28 @@ fn detail_lines(e: &Entry, cols: &Cols, avail: usize, theme: &Theme) -> Vec<Line
             Span::styled(trunc(&tests, room), theme.dim()),
         ]));
     }
-    let keys = [
+    match &next {
+        Some(Next::Fixing) => lines.push(Line::from(vec![
+            pad(),
+            Span::styled(trunc(FIXING, room), theme.dim()),
+        ])),
+        Some(Next::Owner(why)) => lines.push(Line::from(vec![
+            pad(),
+            Span::styled(trunc(&format!("you must act: {why}"), room), theme.warn()),
+        ])),
+        None => {}
+    }
+    let fixing = matches!(next, Some(Next::Fixing));
+    let keys: Vec<(&str, &str)> = [
         ("r", " retry after a fix"),
         ("v", " verify the run again"),
         ("Enter", " steps"),
         ("o", " full gate output"),
-    ];
+    ]
+    .into_iter()
+    // while the worker is on it, neither is the next step
+    .filter(|(k, _)| !(fixing && matches!(*k, "r" | "v")))
+    .collect();
     let plain = keys
         .iter()
         .map(|(k, t)| format!("{k}{t}"))
@@ -679,12 +985,12 @@ fn detail_lines(e: &Entry, cols: &Cols, avail: usize, theme: &Theme) -> Vec<Line
     lines
 }
 
-/// `review approve` or `no review (review was off)`, then the state of main: `main red`, or
+/// `review approved` or `no review (review was off)`, then the state of main: `main red`, or
 /// `gates on main green` when `[merge] verify_main_after` ran them. With it off nothing checked main,
 /// so nothing is said about it (as in the mockup's rows without a main part).
 fn merged_text(snap: &Snapshot, item: &MergeItem) -> String {
     let review = if review_seen(snap, &item.issue_id) {
-        "review approve"
+        "review approved"
     } else {
         "no review (review was off)"
     };
@@ -697,7 +1003,14 @@ fn merged_text(snap: &Snapshot, item: &MergeItem) -> String {
     }
 }
 
-fn merged_line(snap: &Snapshot, item: &MergeItem, id: usize, edge: usize, theme: &Theme) -> Line<'static> {
+fn merged_line(
+    snap: &Snapshot,
+    item: &MergeItem,
+    id: usize,
+    edge: usize,
+    (selected, open): (bool, bool),
+    theme: &Theme,
+) -> Line<'static> {
     let sha: String = item.head_sha.as_deref().unwrap_or("-").chars().take(7).collect();
     let ago = format!("{} ago", age(&snap.now, &item.updated_at));
     let used = 3 + 2 + id + 2 + 7 + 2;
@@ -708,8 +1021,8 @@ fn merged_line(snap: &Snapshot, item: &MergeItem, id: usize, edge: usize, theme:
     } else {
         Style::default()
     };
-    Line::from(vec![
-        Span::raw("   "),
+    let line = Line::from(vec![
+        Span::raw(marker(selected, open)),
         Span::styled("✓ ", theme.mark(Mark::Done)),
         Span::styled(fit(item.issue_id.as_str(), id), theme.bold()),
         Span::raw("  "),
@@ -717,7 +1030,12 @@ fn merged_line(snap: &Snapshot, item: &MergeItem, id: usize, edge: usize, theme:
         Span::styled(text, text_style),
         Span::raw("  "),
         Span::styled(ago, theme.dim()),
-    ])
+    ]);
+    if selected {
+        line.style(theme.selected())
+    } else {
+        line
+    }
 }
 
 /// The glyph and style of a step mark.
@@ -833,17 +1151,132 @@ fn open_lines(
     (out, at)
 }
 
+/// The steps of a verification row, and the index of the cursor line among them.
+fn verification_open(
+    snap: &Snapshot,
+    v: &Verification,
+    state: &State,
+    cols: &Cols,
+    avail: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let steps = verification_steps(snap, &v.run.issue_id, v.last);
+    let under = cols.lead;
+    let mut out: Vec<Line<'static>> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| step_line(snap, s, under, state.cursor == Some(i), avail, theme))
+        .collect();
+    let at = state.cursor.filter(|c| *c < out.len());
+    if out.is_empty() {
+        out.push(Line::from(vec![
+            Span::raw(" ".repeat(under)),
+            Span::styled("no gate has reported yet", theme.dim()),
+        ]));
+    }
+    (out, at)
+}
+
+/// How many lines of a gate's output the open history shows; `Enter` on the gate shows all of it.
+const TAIL_SHOWN: usize = 3;
+
+/// The validations of a task, newest first, the open one with its gates.
+fn history_lines(
+    snap: &Snapshot,
+    id: &IssueId,
+    state: &State,
+    under: usize,
+    avail: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Option<usize>) {
+    let history = history_of(snap, id);
+    let dim = |indent: usize, text: &str| {
+        let room = avail.saturating_sub(indent).max(1);
+        Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(trunc(text, room), theme.dim()),
+        ])
+    };
+    if history.is_empty() {
+        return (vec![dim(under + 2, "no validation recorded")], None);
+    }
+    let mut out = Vec::new();
+    let mut at = None;
+    for (i, past) in past_lines(history, state.validation).into_iter().enumerate() {
+        let on_cursor = state.cursor == Some(i);
+        if on_cursor {
+            at = Some(out.len());
+        }
+        match past {
+            Past::Run(r) => {
+                let v = &history[r];
+                let open = if state.validation == Some(r) { "▾" } else { "▸" };
+                let head: String = v.head.as_deref().unwrap_or("-").chars().take(7).collect();
+                let mut step = step_of(
+                    format!("{open} {} · attempt {} · {head}", v.kind, v.attempt),
+                    v.ok,
+                    seconds_between(&v.started_at, &v.finished_at),
+                );
+                step.note = format!("{} ago", age(&snap.now, &v.finished_at));
+                out.push(step_line(snap, &step, under, on_cursor, avail, theme));
+                if state.validation == Some(r) {
+                    if let Some(note) = &v.note {
+                        out.push(dim(under + 6, note));
+                    }
+                }
+            }
+            Past::Gate(r, g) => {
+                let gate = &history[r].gates[g];
+                let mut step = step_of(
+                    format!("gate {}", gate.name),
+                    gate.ok,
+                    Some((gate.duration_ms / 1000) as i64),
+                );
+                if gate.attempts > 1 {
+                    step.note = format!("reruns {}", gate.attempts - 1);
+                }
+                out.push(step_line(snap, &step, under + 4, on_cursor, avail, theme));
+                let lines: Vec<&str> = gate.tail.trim_end().lines().collect();
+                for line in &lines[lines.len().saturating_sub(TAIL_SHOWN)..] {
+                    out.push(dim(under + 10, line));
+                }
+            }
+        }
+    }
+    (out, at)
+}
+
+fn step_of(label: String, ok: bool, took: Option<i64>) -> Step {
+    Step {
+        kind: StepKind::Check(label.clone()),
+        mark: if ok { StepMark::Done } else { StepMark::Failed },
+        label,
+        note: String::new(),
+        took,
+        since: None,
+    }
+}
+
+fn seconds_between(from: &str, to: &str) -> Option<i64> {
+    Some((parse_time(to)? - parse_time(from)?).whole_seconds().max(0))
+}
+
 pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let avail = area.width as usize;
-    let entries: Vec<Entry> = snap.queue.iter().map(|m| entry(snap, m, theme)).collect();
-    let id_w = entries
+    let rows = list(snap);
+    let entries: Vec<Entry> = rows.iter().filter_map(|r| entry(snap, r, theme)).collect();
+    let id_w = rows
         .iter()
-        .map(|e| text_width(e.item.issue_id.as_str()))
-        .chain(snap.merged_today.iter().map(|m| text_width(m.issue_id.as_str())))
+        .map(|r| text_width(r.issue().as_str()))
         .max()
         .unwrap_or(0);
     let cols = layout(avail, &entries, id_w);
     let sel = selected(snap, state);
+    let edge = if entries.is_empty() {
+        avail
+    } else {
+        cols.total().min(avail)
+    };
 
     let mut lines: Vec<Line> = Vec::new();
     let mut block = (0, 0);
@@ -857,50 +1290,72 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
             theme,
         ));
         lines.push(Line::raw(""));
-        for (i, e) in entries.iter().enumerate() {
-            let start = lines.len();
-            let open = i == sel && state.expanded;
-            lines.push(item_line(e, &cols, (i == sel, open), avail, theme));
-            if needs_a_fix(e.item) {
-                lines.extend(detail_lines(e, &cols, avail, theme));
-            }
-            if open {
-                let (steps, at) = open_lines(snap, e.item, state, &cols, avail, theme);
-                cursor_line = at.map(|a| lines.len() + a);
-                lines.extend(steps);
-            } else if !needs_a_fix(e.item) && gates_reused(snap, e.item) {
-                let indent = cols.indent();
-                let room = avail.saturating_sub(indent).max(1);
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(indent)),
-                    Span::styled(trunc(GATES_REUSED_TEXT, room), theme.dim()),
-                ]));
-            }
-            if i == sel {
-                block = (start, lines.len());
-            }
-            lines.push(Line::raw(""));
-        }
     }
-    if !snap.merged_today.is_empty() {
-        if entries.is_empty() {
+    let mut merged_heading = false;
+    let mut entry = entries.iter();
+    for (i, row) in rows.iter().enumerate() {
+        if matches!(row, Row::Merged(_)) && !merged_heading {
+            merged_heading = true;
+            if entries.is_empty() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    format!("MERGED TODAY ({})", snap.merged_today.len()),
+                    theme.bold(),
+                ),
+            ]));
             lines.push(Line::raw(""));
         }
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                format!("MERGED TODAY ({})", snap.merged_today.len()),
-                theme.bold(),
-            ),
-        ]));
-        lines.push(Line::raw(""));
-        let edge = if entries.is_empty() {
-            avail
-        } else {
-            cols.total().min(avail)
-        };
-        for m in &snap.merged_today {
-            lines.push(merged_line(snap, m, id_w, edge, theme));
+        let start = lines.len();
+        let selected = i == sel;
+        let history = selected && state.history;
+        let open = selected && state.expanded && !history;
+        match row {
+            Row::Merged(m) => {
+                lines.push(merged_line(snap, m, id_w, edge, (selected, history), theme));
+            }
+            Row::Item(item) => {
+                let e = entry.next().expect("one entry per queued row");
+                lines.push(item_line(e, &cols, (selected, open || history), avail, theme));
+                if needs_a_fix(item) {
+                    lines.extend(detail_lines(snap, item, &cols, avail, theme));
+                }
+                if open {
+                    let (steps, at) = open_lines(snap, item, state, &cols, avail, theme);
+                    cursor_line = at.map(|a| lines.len() + a);
+                    lines.extend(steps);
+                } else if !needs_a_fix(item) && gates_reused(snap, item) {
+                    let indent = cols.indent();
+                    let room = avail.saturating_sub(indent).max(1);
+                    lines.push(Line::from(vec![
+                        Span::raw(" ".repeat(indent)),
+                        Span::styled(trunc(GATES_REUSED_TEXT, room), theme.dim()),
+                    ]));
+                }
+            }
+            Row::Verify(v) => {
+                let e = entry.next().expect("one entry per verification row");
+                lines.push(item_line(e, &cols, (selected, open || history), avail, theme));
+                lines.extend(verify_lines(snap, v, &cols, avail, theme));
+                if open {
+                    let (steps, at) = verification_open(snap, v, state, &cols, avail, theme);
+                    cursor_line = at.map(|a| lines.len() + a);
+                    lines.extend(steps);
+                }
+            }
+        }
+        if history {
+            let (past, at) = history_lines(snap, row.issue(), state, cols.lead, avail, theme);
+            cursor_line = at.map(|a| lines.len() + a);
+            lines.extend(past);
+        }
+        if selected {
+            block = (start, lines.len());
+        }
+        if !matches!(row, Row::Merged(_)) || history {
+            lines.push(Line::raw(""));
         }
     }
 
@@ -948,19 +1403,23 @@ fn gate_output(snap: &Snapshot, item: &MergeItem) -> String {
     out.trim_end().to_string()
 }
 
-/// A window of the merge queue with `body`, titled by the item.
-fn open_text(item: &MergeItem, body: String) -> Action {
+/// A window of the merge queue with `body`, titled by the issue.
+fn window(id: i64, issue: &IssueId, at: &str, body: String) -> Action {
     Action::OpenComment(Comment {
-        id: item.id,
-        issue_id: item.issue_id.clone(),
+        id,
+        issue_id: issue.clone(),
         author: "merge queue".into(),
         kind: CommentType::Status,
         to_lane: LANE_HUMAN.to_string(),
         body,
         reply_to: None,
         resolved_at: None,
-        created_at: item.updated_at.clone(),
+        created_at: at.to_string(),
     })
+}
+
+fn open_text(item: &MergeItem, body: String) -> Action {
+    window(item.id, &item.issue_id, &item.updated_at, body)
 }
 
 /// The output of the gate `name` of `item`: from the gates of the run in flight that are over, or from
@@ -1017,48 +1476,165 @@ fn activate_step(snap: &Snapshot, item: &MergeItem, step: &Step) -> Action {
     }
 }
 
-/// Keys of the Queue view: navigation (j/k walk the lines of the open item before they leave it), `l`/`h`
-/// open and fold the steps, `Enter` acts on the line the cursor is on, `r` retry, `v` verify, `o` the
-/// gate output, `f` the reviewer.
-pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
-    let sel = selected(snap, state);
-    if state.expanded {
-        if let Some(item) = snap.queue.get(sel) {
-            let lines = cursor_lines(&item_steps(snap, item)).len();
-            match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    let next = state.cursor.map_or(0, |c| c + 1);
-                    if next < lines {
-                        state.cursor = Some(next);
-                        return Action::None;
-                    }
-                }
-                KeyCode::Char('k') | KeyCode::Up => match state.cursor {
-                    Some(0) => {
-                        state.cursor = None;
-                        return Action::None;
-                    }
-                    Some(c) => {
-                        state.cursor = Some(c.min(lines) - 1);
-                        return Action::None;
-                    }
-                    None => {}
-                },
-                _ => {}
-            }
+/// `Enter` on the line `past` of the open history.
+fn activate_past(snap: &Snapshot, id: &IssueId, past: Past, state: &mut State) -> Action {
+    let history = history_of(snap, id);
+    match past {
+        Past::Run(r) => {
+            state.validation = (state.validation != Some(r)).then_some(r);
+            // the gates of the one that was open above are gone, so the line has another number
+            state.cursor = past_lines(history, state.validation)
+                .iter()
+                .position(|p| *p == past);
+            Action::None
+        }
+        Past::Gate(r, g) => {
+            let v = &history[r];
+            window(v.id, id, &v.finished_at, gate_section(&v.gates[g]))
         }
     }
-    if let Some(i) = move_selection(&key, sel, rows(snap)) {
+}
+
+/// One level back in the history: the open validation, else the history itself.
+fn leave_history(snap: &Snapshot, id: &IssueId, state: &mut State) {
+    match state.validation.take() {
+        Some(r) => {
+            state.cursor = past_lines(history_of(snap, id), None)
+                .iter()
+                .position(|p| *p == Past::Run(r));
+        }
+        None => state.fold(),
+    }
+}
+
+/// The output of a verification row for `o`: the run in flight, else every gate of the recorded one.
+fn verification_output(v: &Verification) -> Action {
+    let id = &v.run.issue_id;
+    match v.last {
+        _ if v.phase == Phase::Running => Action::OpenGate(id.clone()),
+        Some(last) if !last.gates.is_empty() => {
+            let body: Vec<String> = last.gates.iter().map(gate_section).collect();
+            window(last.id, id, &last.finished_at, body.join("\n"))
+        }
+        _ => Action::Status(format!("{id} has no gate output yet")),
+    }
+}
+
+/// `Enter` on gate step `i` of an open verification row.
+fn activate_verification(snap: &Snapshot, v: &Verification, i: usize) -> Action {
+    let id = &v.run.issue_id;
+    let steps = verification_steps(snap, id, v.last);
+    let Some(step) = steps.get(i) else {
+        return Action::None;
+    };
+    let StepKind::Gate(name) = &step.kind else {
+        return Action::None;
+    };
+    if step.mark == StepMark::Running {
+        return Action::OpenGate(id.clone());
+    }
+    if let Some(last) = v.last {
+        if let Some(g) = last.gates.iter().find(|g| &g.name == name) {
+            return window(last.id, id, &last.finished_at, gate_section(g));
+        }
+    }
+    let live = snap.gate_live.as_ref().filter(|l| &l.issue == id);
+    match live.and_then(|l| l.finished.iter().find(|g| &g.name == name)) {
+        Some(g) => window(0, id, &snap.now, format!("gate {name}\n{}", g.tail.trim_end())),
+        None => Action::Status(format!("{id}: no output kept for gate {name}")),
+    }
+}
+
+/// How many lines the cursor can walk under the selected row.
+fn walkable(snap: &Snapshot, row: &Row, state: &State) -> usize {
+    if state.history {
+        return past_lines(history_of(snap, row.issue()), state.validation).len();
+    }
+    match row {
+        _ if !state.expanded => 0,
+        Row::Item(item) => cursor_lines(&item_steps(snap, item)).len(),
+        Row::Verify(v) => verification_steps(snap, &v.run.issue_id, v.last).len(),
+        Row::Merged(_) => 0,
+    }
+}
+
+/// Keys of the Queue view: navigation (j/k walk the lines of the open row before they leave it), `l`/`h`
+/// open and fold, `Enter` acts on the line the cursor is on, `H` the validations, `Esc` one level back,
+/// `r` retry, `v` verify, `o` the gate output, `f` the reviewer.
+pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
+    let rows = list(snap);
+    let sel = selected(snap, state);
+    if let Some(row) = rows.get(sel) {
+        let lines = walkable(snap, row, state);
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let next = state.cursor.map_or(0, |c| c + 1);
+                if next < lines {
+                    state.cursor = Some(next);
+                    return Action::None;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => match state.cursor {
+                Some(0) => {
+                    state.cursor = None;
+                    return Action::None;
+                }
+                Some(c) if lines > 0 => {
+                    state.cursor = Some(c.min(lines) - 1);
+                    return Action::None;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if let Some(i) = move_selection(&key, sel, rows.len()) {
         state.select(i);
         return Action::None;
     }
     state.selected = sel;
-    let Some(item) = snap.queue.get(sel) else {
+    let Some(row) = rows.get(sel).copied() else {
         return Action::None;
     };
-    let id = item.issue_id.clone();
+    let id = row.issue().clone();
+    let past = |state: &State| {
+        state.cursor.and_then(|c| {
+            past_lines(history_of(snap, &id), state.validation)
+                .get(c)
+                .copied()
+        })
+    };
     match key.code {
-        KeyCode::Char('l') | KeyCode::Right => {
+        KeyCode::Char('H') => {
+            let open = !state.history;
+            state.fold();
+            state.history = open;
+            Action::None
+        }
+        KeyCode::Esc => {
+            if state.history {
+                leave_history(snap, &id, state);
+            } else {
+                state.fold();
+            }
+            Action::None
+        }
+        KeyCode::Char('h') | KeyCode::Left if state.history => {
+            leave_history(snap, &id, state);
+            Action::None
+        }
+        KeyCode::Char('l') | KeyCode::Right if state.history => match past(state) {
+            Some(p @ Past::Run(r)) if state.validation != Some(r) => activate_past(snap, &id, p, state),
+            _ => Action::None,
+        },
+        KeyCode::Enter if state.history => match past(state) {
+            Some(p) => activate_past(snap, &id, p, state),
+            None => {
+                state.fold();
+                Action::None
+            }
+        },
+        KeyCode::Char('l') | KeyCode::Right if !matches!(row, Row::Merged(_)) => {
             state.expanded = true;
             Action::None
         }
@@ -1070,16 +1646,23 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
             }
             Action::None
         }
-        KeyCode::Enter => match (state.expanded, state.cursor) {
-            (false, _) => {
+        KeyCode::Enter => match row {
+            // a merged task has no steps left to walk: what it has is its history
+            Row::Merged(_) => {
+                state.history = true;
+                Action::None
+            }
+            _ if !state.expanded => {
                 state.expanded = true;
                 Action::None
             }
-            (true, None) => {
+            _ if state.cursor.is_none() => {
                 state.expanded = false;
                 Action::None
             }
-            (true, Some(c)) => {
+            Row::Verify(v) => activate_verification(snap, &v, state.cursor.unwrap_or(0)),
+            Row::Item(item) => {
+                let c = state.cursor.unwrap_or(0);
                 let steps = item_steps(snap, item);
                 match cursor_lines(&steps).get(c) {
                     Some(Cursor::Attempt(n)) => {
@@ -1096,34 +1679,58 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
                 }
             }
         },
-        KeyCode::Char('o') => {
+        KeyCode::Char(c @ ('o' | 'r' | 'v' | 'f')) => act(snap, row, c),
+        _ => Action::None,
+    }
+}
+
+/// The action keys on a row.
+fn act(snap: &Snapshot, row: Row, key: char) -> Action {
+    let id = row.issue().clone();
+    let reviewer = || {
+        let found = snap
+            .review_of
+            .iter()
+            .find(|(rid, link)| link.reviews == id && snap.run_for(rid).is_some())
+            .map(|(rid, _)| rid.clone());
+        match found {
+            Some(rid) => Action::Focus(rid),
+            None => Action::Status(format!("{id} has no reviewer running")),
+        }
+    };
+    match (key, row) {
+        ('f', _) => reviewer(),
+        ('o', Row::Verify(v)) => verification_output(&v),
+        ('r', Row::Verify(_)) => {
+            Action::Status(format!("{id}: not in the merge queue yet, nothing to retry"))
+        }
+        ('v', Row::Verify(v)) if v.phase == Phase::Failed => Action::Verify(id),
+        ('v', Row::Verify(v)) => Action::Status(match v.phase {
+            Phase::SentBack => format!("{id}: the worker is fixing it; nothing to verify yet"),
+            _ => format!("{id}: the verification is on its way"),
+        }),
+        ('o', Row::Item(item) | Row::Merged(item)) => {
             let body = gate_output(snap, item);
             if body.is_empty() {
-                return Action::Status(format!("{id} has no gate output yet"));
+                Action::Status(format!("{id} has no gate output yet"))
+            } else {
+                open_text(item, body)
             }
-            open_text(item, body)
         }
-        KeyCode::Char('r') if needs_a_fix(item) => Action::Retry(id),
-        KeyCode::Char('r') => Action::Status(format!(
+        ('r' | 'v', Row::Merged(_)) => Action::Status(format!("{id}: it is merged")),
+        ('r' | 'v', Row::Item(item)) if matches!(next_step(snap, item), Some(Next::Fixing)) => {
+            Action::Status(format!("{id}: the worker is fixing it; nothing to do"))
+        }
+        ('r', Row::Item(item)) if needs_a_fix(item) => Action::Retry(id),
+        ('r', Row::Item(item)) => Action::Status(format!(
             "{id}: r retries a failed or blocked merge; it is {}",
             item.state
         )),
-        KeyCode::Char('v') if needs_a_fix(item) => Action::Verify(id),
-        KeyCode::Char('v') => Action::Status(format!(
+        ('v', Row::Item(item)) if needs_a_fix(item) => Action::Verify(id),
+        ('v', Row::Item(item)) => Action::Status(format!(
             "{id}: v verifies the run of a failed or blocked merge; it is {}",
             item.state
         )),
-        KeyCode::Char('f') => {
-            let reviewer = snap
-                .review_of
-                .iter()
-                .find(|(rid, link)| link.reviews == id && snap.run_for(rid).is_some())
-                .map(|(rid, _)| rid.clone());
-            match reviewer {
-                Some(rid) => Action::Focus(rid),
-                None => Action::Status(format!("{id} has no reviewer running")),
-            }
-        }
         _ => Action::None,
     }
 }
