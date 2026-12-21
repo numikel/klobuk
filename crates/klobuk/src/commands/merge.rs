@@ -18,8 +18,8 @@ use crate::cli::{Cli, MergeCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 use crate::worker::{
-    fix_check_step, gate_note, is_environmental, klobuk_cmd, recheck, record_validation, Failure, Finished,
-    Fix, GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
+    cut_output, fix_check_step, gate_note, is_environmental, klobuk_cmd, recheck, record_validation, Failure,
+    Finished, Fix, GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
 };
 
 use super::lane;
@@ -1088,7 +1088,7 @@ fn conclude(
             "gate `{}` failed (exit {:?}) after rebase:\n{}",
             bad.name,
             bad.exit_code,
-            last_lines(&bad.tail, 15)
+            cut_output(&bad.tail, 15)
         );
         // a gate that really failed goes back to the idle worker; a timeout or a linker lock is the
         // machine's, so it stays with the human (and the retry) as before
@@ -2156,7 +2156,7 @@ fn main_verdict(
         format!(
             "{msg} at {head}:\n{}\n\n{} is merged and stays merged (no automatic revert); the merge queue is halted for \
              this tick. Fix or revert by hand.",
-            last_lines(&bad.tail, 15),
+            cut_output(&bad.tail, 15),
             merged.branch
         ),
     )?;

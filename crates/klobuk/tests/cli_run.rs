@@ -1694,6 +1694,31 @@ fn verify_succeeds_after_a_failed_gate_is_fixed_and_enqueues_the_branch() {
 }
 
 #[test]
+fn the_verification_blocker_keeps_the_line_that_says_why_a_long_output_stopped() {
+    let f = setup();
+    no_send_back(&f);
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str("\n[[gate]]\nname = \"slow\"\ncmd = [\"python\", \"-c\", \"import sys; print('[klobuk] gate `slow` killed: timeout after 9s'); [print('    failed_', i) for i in range(20)]; sys.exit(2)\"]\n");
+    std::fs::write(&cfg, s).unwrap();
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    f.repo.ok(&["run", "watch", "--once"]);
+
+    let comments = store(&f).comments(&f.issue.parse().unwrap()).unwrap();
+    let body = &comments
+        .iter()
+        .find(|c| c.kind == CommentType::Blocker)
+        .expect("a BLOCKER")
+        .body;
+    assert!(
+        body.contains("[klobuk] gate `slow` killed: timeout after 9s"),
+        "{body}"
+    );
+    assert!(body.contains("failed_ 19"), "{body}");
+}
+
+#[test]
 fn every_verification_is_recorded_red_and_green_with_its_attempt() {
     let f = setup();
     add_fixed_file_gate(&f);

@@ -3677,3 +3677,23 @@ fn printed(f: &F, args: &[&str]) -> String {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
+
+#[test]
+fn the_merge_error_keeps_the_line_that_says_why_a_long_output_stopped() {
+    let f = setup();
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str("\n[[gate]]\nname = \"slow\"\nwhen = [\"merge\"]\ncmd = [\"python\", \"-c\", \"import sys; print('[klobuk] gate `slow` killed: timeout after 9s'); [print('    failed_', i) for i in range(20)]; sys.exit(2)\"]\n");
+    std::fs::write(&cfg, s).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "gates"]);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+
+    let error = store(&f).merge_queue().unwrap()[0].last_error.clone().unwrap();
+    assert!(
+        error.contains("[klobuk] gate `slow` killed: timeout after 9s"),
+        "{error}"
+    );
+    assert!(error.contains("failed_ 19"), "{error}");
+}

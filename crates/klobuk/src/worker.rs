@@ -1084,6 +1084,19 @@ pub(crate) fn open_questions(report: &str) -> Vec<String> {
     out
 }
 
+/// The last `n` lines of a gate's output for a message. klobuk's own line about why it stopped the
+/// gate stays even when the failed tests listed after it push it out.
+pub fn cut_output(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let (cut_off, kept) = lines.split_at(lines.len().saturating_sub(n));
+    let stop = cut_off.iter().rev().find(|l| {
+        l.starts_with("[klobuk] gate `") && (l.contains("` killed: ") || l.contains("` gives up: "))
+    });
+    let mut out: Vec<&str> = stop.into_iter().copied().collect();
+    out.extend_from_slice(kept);
+    out.join("\n")
+}
+
 fn tail(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
@@ -4248,7 +4261,7 @@ impl<'a> Worker<'a> {
                 "gate `{}` failed (exit {:?}):{why}\n{}",
                 r.name,
                 r.exit_code,
-                tail(&r.tail, 15)
+                cut_output(&r.tail, 15)
             ));
         }
         if problems.is_empty() {

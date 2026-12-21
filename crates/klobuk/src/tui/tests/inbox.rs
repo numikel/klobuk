@@ -484,6 +484,16 @@ Fix and `klobuk merge retry asf-2`.";
 }
 
 #[test]
+fn the_infrastructure_note_stays_when_no_stop_line_is_left() {
+    let cut = "gate `test` failed (exit None): It was stopped for an infrastructure reason.\n\
+failures:\n    a\n";
+    assert_eq!(
+        inbox::gate_summary(cut, false).unwrap().detail.as_deref(),
+        Some("1 test failed: a · It was stopped for an infrastructure reason.")
+    );
+}
+
+#[test]
 fn a_linker_lock_is_the_reason_only_when_the_gate_gave_up_on_it() {
     let lock =
         "[klobuk] gate `test` hit a linker lock (LNK1104); moved aside [a.exe]; rerun attempt 1/3 (counts)";

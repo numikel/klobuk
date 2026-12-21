@@ -335,12 +335,7 @@ pub fn gate_summary(body: &str, merge: bool) -> Option<Summary> {
         .collect();
     let tests = failed_tests(&output);
     let detail = if let Some(stop) = stop_line(&output) {
-        // the gate line carries the note that the stop says nothing about the code
-        let note = lines[at].split_once("):").map_or("", |(_, rest)| rest.trim());
-        Some(match note {
-            "" => stop,
-            note => format!("{stop} · {note}"),
-        })
+        Some(stop)
     } else if tests.is_empty() {
         first_error_line(&output)
     } else {
@@ -351,6 +346,12 @@ pub fn gate_summary(body: &str, merge: bool) -> Option<Summary> {
             tests.join(", ")
         ))
     };
+    // the gate line carries the note that the stop says nothing about the code
+    let note = lines[at].split_once("):").map_or("", |(_, rest)| rest.trim());
+    let detail = detail.map(|d| match note {
+        "" => d,
+        note => format!("{d} · {note}"),
+    });
     let title = if merge {
         format!("Merge failed: gate `{name}` after rebase")
     } else {
