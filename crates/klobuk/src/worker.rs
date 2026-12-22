@@ -1423,9 +1423,10 @@ fn vcs_err(e: VcsError) -> AppError {
     }
 }
 
-/// Tools a reviewer may use (gate commands are appended): reading, the two read-only git views, and `klobuk`.
+/// Tools a reviewer may use (gate commands are appended): reading, the two read-only git views, `klobuk`,
+/// and the session task list it ticks the criteria off in.
 #[allow(dead_code)] // wired into the merge flow by asf-21
-const REVIEW_TOOLS: [&str; 8] = [
+const REVIEW_TOOLS: [&str; 12] = [
     "Read",
     "Grep",
     "Glob",
@@ -1434,6 +1435,10 @@ const REVIEW_TOOLS: [&str; 8] = [
     "Bash(git show *)",
     "Bash(git status *)",
     "Bash(klobuk *)",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
 ];
 /// Denied outright, so `permission_mode = auto` can never approve an edit for a reviewer.
 /// (`MultiEdit` is gone from Claude Code; a deny rule for a missing tool only prints a warning.)
@@ -2951,6 +2956,11 @@ impl<'a> Worker<'a> {
             hooks.remove("Stop");
         }
         settings["statusLine"]["refreshInterval"] = STATUS_REFRESH_S.into();
+        // newer models get the task tools only when the session opts in; an allow rule does not
+        settings["env"] = serde_json::json!({
+            "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1",
+            "CLAUDE_CODE_ENABLE_TASKS": "1",
+        });
         let settings_path = runs_dir.join("settings.json");
         std::fs::write(
             &settings_path,
@@ -6609,9 +6619,18 @@ mod tests {
             "Bash(git status *)",
             "Bash(klobuk *)",
             "Bash(cargo fmt --check)",
+            "TaskCreate",
+            "TaskUpdate",
+            "TaskList",
+            "TaskGet",
         ] {
             assert!(allow.iter().any(|a| a == t), "{t} missing in {allow:?}");
         }
+        // newer models have no task tools unless the session opts in
+        assert_eq!(
+            settings["env"],
+            serde_json::json!({ "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1", "CLAUDE_CODE_ENABLE_TASKS": "1" })
+        );
         assert!(
             !allow
                 .iter()
