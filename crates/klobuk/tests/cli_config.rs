@@ -762,3 +762,37 @@ fn a_set_that_changes_nothing_records_nothing() {
     r.err(&["config", "set", "limits.weekly_reserve_pct", "99"]);
     assert_eq!(changes(&r).len(), 0);
 }
+
+#[test]
+fn the_commit_rules_are_listed_off_and_set_like_the_other_keys() {
+    let r = Repo::initialised();
+    let res = r.ok(&["config", "show"]);
+    let rows = res.as_array().unwrap();
+    assert_eq!(entry(rows, "commits.max_subject_chars")["value"], Value::Null);
+    assert_eq!(entry(rows, "commits.conventional_subject")["value"], false);
+    assert_eq!(
+        entry(rows, "commits.forbidden_trailers")["value"],
+        serde_json::json!([])
+    );
+
+    r.ok(&["config", "set", "commits.max_subject_chars", "72"]);
+    r.ok(&["config", "set", "commits.conventional_subject", "true"]);
+    r.ok(&["config", "set", "commits.forbidden_trailers", "[\"Made-with:*\"]"]);
+    let res = r.ok(&["config", "show"]);
+    let rows = res.as_array().unwrap();
+    assert_eq!(entry(rows, "commits.max_subject_chars")["value"], 72);
+    assert_eq!(entry(rows, "commits.conventional_subject")["value"], true);
+    assert_eq!(
+        entry(rows, "commits.forbidden_trailers")["value"],
+        serde_json::json!(["Made-with:*"])
+    );
+
+    let before = config_bytes(&r);
+    for (key, bad) in [
+        ("commits.max_subject_chars", "0"),
+        ("commits.forbidden_trailers", "Made-with:*"),
+    ] {
+        r.err(&["config", "set", key, bad]);
+    }
+    assert_eq!(config_bytes(&r), before);
+}

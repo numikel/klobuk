@@ -10,6 +10,7 @@
 //! cursor for that issue are returned.
 
 pub mod brief;
+pub mod commits;
 pub mod config;
 pub mod config_edit;
 pub mod cost;

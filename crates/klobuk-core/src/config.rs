@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::commits::trailer_matcher;
 use crate::ids::is_valid_prefix;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -471,6 +472,19 @@ impl Default for LimitsCfg {
     }
 }
 
+/// `[commits]`: rules every commit a worker's branch adds has to meet, checked by verification
+/// (see [`crate::commits`]). All off by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitCfg {
+    /// Longest subject in characters (>= 1). Absent: not checked.
+    pub max_subject_chars: Option<u32>,
+    /// Require `type(scope): text` or `type: text` (Conventional Commits).
+    pub conventional_subject: bool,
+    /// Globs no trailer line (`Token: value`) may match, case ignored. Empty: not checked.
+    pub forbidden_trailers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -488,6 +502,7 @@ pub struct Config {
     pub notify: NotifyCfg,
     pub serve: ServeCfg,
     pub limits: LimitsCfg,
+    pub commits: CommitCfg,
 }
 
 const TEMPLATE: &str = r#"# Klobuk configuration (committed). Unknown sections are ignored.
@@ -587,6 +602,11 @@ weekly_reserve_pct = 10   # the same for the weekly window
 max_reading_age_minutes = 5 # a reading older than this counts as unknown (one session at a time); a window at its level still holds the loop until it resets
 probe_interval_minutes = 5 # without a current reading, `klobuk serve` asks `claude -p /usage` at most this often (no model request); 0: never ask
 after_reset = "resume"      # resume | wait: after the reset of a window the loop paused for, go on by itself, or stay paused until you start `klobuk serve` again
+
+[commits]                 # rules for every commit a worker's branch adds (merge commits excluded), checked by verification; all off by default
+# max_subject_chars = 72  # longest subject in characters; >= 1
+# conventional_subject = true # require `type(scope): text` or `type: text` (Conventional Commits)
+# forbidden_trailers = ["Co-Authored-By:*Claude*"] # globs no trailer line may match, case ignored
 "#;
 
 impl Config {
@@ -718,6 +738,24 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "limits.max_reading_age_minutes must be >= 1".into(),
             ));
+        }
+        if self.commits.max_subject_chars == Some(0) {
+            return Err(ConfigError::Invalid(
+                "commits.max_subject_chars must be >= 1".into(),
+            ));
+        }
+        for pattern in &self.commits.forbidden_trailers {
+            // an empty pattern matches no trailer: a rule that looks on and checks nothing
+            if pattern.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "commits.forbidden_trailers must not hold an empty pattern".into(),
+                ));
+            }
+            if let Err(e) = trailer_matcher(pattern) {
+                return Err(ConfigError::Invalid(format!(
+                    "commits.forbidden_trailers: bad pattern `{pattern}`: {e}"
+                )));
+            }
         }
         if !matches!(self.merge.target.as_str(), "local" | "github") {
             return Err(ConfigError::Invalid(format!(
@@ -1006,6 +1044,30 @@ mod tests {
             ConfigError::Invalid(_)
         ));
         assert!(Config::from_toml("[worker]\nruntime = \"fake\"\n").is_ok());
+    }
+
+    #[test]
+    fn commit_rules_are_off_by_default_parse_and_refuse_nonsense() {
+        let off = CommitCfg::default();
+        assert_eq!(Config::from_toml("").unwrap().commits, off);
+        assert_eq!(Config::from_toml(Config::default_toml()).unwrap().commits, off);
+        let c = Config::from_toml(
+            "[commits]\nmax_subject_chars = 72\nconventional_subject = true\nforbidden_trailers = [\"Made-with:*\"]\n",
+        )
+        .unwrap()
+        .commits;
+        assert_eq!(
+            (c.max_subject_chars, c.conventional_subject, c.forbidden_trailers),
+            (Some(72), true, vec!["Made-with:*".to_string()])
+        );
+        for bad in [
+            "max_subject_chars = 0",
+            "forbidden_trailers = [\" \"]",
+            "forbidden_trailers = [\"a[\"]",
+        ] {
+            let e = Config::from_toml(&format!("[commits]\n{bad}\n")).unwrap_err();
+            assert!(e.to_string().contains("commits."), "{bad}: {e}");
+        }
     }
 
     #[test]

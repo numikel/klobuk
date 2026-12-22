@@ -143,6 +143,18 @@ const EDITABLE: &[(&str, &str)] = &[
         "stop the `test` gate when its first such slow-test line is this many seconds old and it is still running (unset: never; per [[gate]] in config.toml, here for the one named `test`)",
     ),
     (
+        "commits.max_subject_chars",
+        "longest commit subject a worker's branch may add, in characters; checked by verification (unset: not checked)",
+    ),
+    (
+        "commits.conventional_subject",
+        "verification requires `type(scope): text` or `type: text` (Conventional Commits) of every commit a worker's branch adds",
+    ),
+    (
+        "commits.forbidden_trailers",
+        "globs no commit trailer a worker's branch adds may match, case ignored (a list; [] is not checked)",
+    ),
+    (
         "notify.on_new",
         "notify at once when something new waits for you (false: only reminders)",
     ),
@@ -243,6 +255,10 @@ const APPLIES: &[(&str, Applies)] = &[
     // `stage_specs` builds the gate specs from the refreshed config for every run
     ("gate.slow_tests", Applies::NextTick),
     ("gate.slow_after_s", Applies::NextTick),
+    // the brief and the verification both read the refreshed `ctx.config`
+    ("commits.max_subject_chars", Applies::NextTick),
+    ("commits.conventional_subject", Applies::NextTick),
+    ("commits.forbidden_trailers", Applies::NextTick),
     ("notify.on_new", Applies::NextTick),
     ("notify.after_minutes", Applies::NextTick),
     ("notify.every_minutes", Applies::NextTick),
@@ -564,6 +580,27 @@ const FIELDS: &[ConfigField] = &[
         help: "stop `test` gate if a slow test is this old (s)",
     },
     ConfigField {
+        key: "commits.max_subject_chars",
+        label: "Subject limit",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Number,
+        help: "longest commit subject, in characters",
+    },
+    ConfigField {
+        key: "commits.conventional_subject",
+        label: "Conventional commits",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Bool,
+        help: "require `type(scope): text` subjects",
+    },
+    ConfigField {
+        key: "commits.forbidden_trailers",
+        label: "Forbidden trailers",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Text,
+        help: "a list of globs over `Token: value`",
+    },
+    ConfigField {
         key: "notify.on_new",
         label: "Notify at once",
         group: ConfigGroup::Notifications,
@@ -661,6 +698,7 @@ const UNSETTABLE: &[&str] = &[
     "worker.model",
     "review.model",
     "serve.max_ticks",
+    "commits.max_subject_chars",
     "gate.slow_tests",
     "gate.slow_after_s",
 ];
@@ -672,8 +710,7 @@ pub fn unsettable_keys() -> &'static [&'static str] {
 
 /// Removes the dotted `key` from the TOML document `toml` and returns the new text.
 ///
-/// Only optional keys (`worker.model`, `review.model`, `serve.max_ticks`, `gate.slow_tests`,
-/// `gate.slow_after_s`) can be removed; any other key, known or not,
+/// Only optional keys ([`unsettable_keys`]) can be removed; any other key, known or not,
 /// is refused with [`ConfigError::Invalid`]. Removing a key that is absent returns `toml` unchanged.
 /// Other comments, key order and formatting survive; the comment lines directly above the removed
 /// key go with it. The result is validated with [`Config::from_toml`] before it is returned.

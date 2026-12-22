@@ -236,6 +236,17 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
         ("serve.max_ticks", "Loop tick limit", ConfigGroup::Flow),
         ("gate.slow_tests", "Slow tests to stop", ConfigGroup::Flow),
         ("gate.slow_after_s", "Slow test wait (s)", ConfigGroup::Flow),
+        ("commits.max_subject_chars", "Subject limit", ConfigGroup::Flow),
+        (
+            "commits.conventional_subject",
+            "Conventional commits",
+            ConfigGroup::Flow,
+        ),
+        (
+            "commits.forbidden_trailers",
+            "Forbidden trailers",
+            ConfigGroup::Flow,
+        ),
     ] {
         assert_eq!((get(key).label, get(key).group), (label, group), "{key}");
     }
@@ -352,6 +363,26 @@ fn field_defaults_are_read_from_config_default() {
     assert_eq!(get("serve.max_ticks").default_value(), None);
     assert_eq!(get("gate.slow_tests").default_value(), None);
     assert_eq!(get("gate.slow_after_s").default_value(), None);
+    assert_eq!(get("commits.max_subject_chars").default_value(), None);
+    assert_eq!(
+        get("commits.conventional_subject").default_value().as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        get("commits.forbidden_trailers").default_value().as_deref(),
+        Some("[]")
+    );
+}
+
+#[test]
+fn the_subject_limit_is_set_and_unset_like_any_optional_key() {
+    let out = set_key("", "commits.max_subject_chars", "72").unwrap();
+    assert_eq!(
+        Config::from_toml(&out).unwrap().commits.max_subject_chars,
+        Some(72)
+    );
+    let back = unset_key(&out, "commits.max_subject_chars").unwrap();
+    assert_eq!(Config::from_toml(&back).unwrap().commits.max_subject_chars, None);
 }
 
 #[test]
@@ -389,6 +420,9 @@ fn every_editable_key_accepts_its_default_value() {
         ("worker.self_test", "targeted"),
         ("worker.questions", "dialog"),
         ("worker.question_wait_minutes", "0"),
+        ("commits.max_subject_chars", "72"),
+        ("commits.conventional_subject", "true"),
+        ("commits.forbidden_trailers", "[\"Made-with:*\"]"),
         ("notify.on_new", "true"),
         ("notify.after_minutes", "15"),
         ("notify.every_minutes", "30"),

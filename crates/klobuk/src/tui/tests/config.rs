@@ -53,7 +53,7 @@ fn the_view_has_one_row_per_field_and_the_old_names_are_kept() {
 #[test]
 fn it_lists_the_groups_with_labels_instead_of_dotted_keys_at_120_columns() {
     let a = view(BUDGETS);
-    let t = render_to_text(&a, 120, 49);
+    let t = render_to_text(&a, 120, 52);
     for title in ["MODELS", "BUDGETS", "FLOW", "NOTIFICATIONS"] {
         assert!(t.contains(&format!(" {title}")), "{title}:\n{t}");
     }
@@ -204,7 +204,7 @@ fn the_note_says_where_the_value_is_saved_and_when_it_applies() {
     // the first row (Planning) is selected: only `klobuk plan` reads it
     let t = render_to_text(&view(BUDGETS), 120, 30);
     assert!(t.contains(PLAN_NOTE), "{t}");
-    let t = render_to_text(&view(BUDGETS), 120, 49);
+    let t = render_to_text(&view(BUDGETS), 120, 52);
     let note_at = t.lines().position(|l| l.contains(PLAN_NOTE)).unwrap();
     let last_row = t.lines().position(|l| l.contains("Repeat reminder")).unwrap();
     assert_eq!(
@@ -841,5 +841,34 @@ fn putting_a_key_back_to_its_default_is_recorded() {
     assert_eq!(
         events.iter().map(|e| e.payload.clone()).collect::<Vec<_>>(),
         [serde_json::json!({"key": "worker.model", "old": "sonnet", "new": null})]
+    );
+}
+
+#[test]
+fn the_commit_rules_are_edited_like_the_other_keys() {
+    let mut on = at(Config::default_toml(), "commits.conventional_subject");
+    assert_eq!(
+        on.handle_key(key(' ')),
+        Action::SetConfig("commits.conventional_subject".into(), "true".into())
+    );
+    let mut max = at(Config::default_toml(), "commits.max_subject_chars");
+    max.handle_key(code(KeyCode::Enter));
+    for c in "72".chars() {
+        max.handle_key(key(c));
+    }
+    assert_eq!(
+        max.handle_key(code(KeyCode::Enter)),
+        Action::SetConfig("commits.max_subject_chars".into(), "72".into())
+    );
+    let mut list = at(
+        "[commits]\nforbidden_trailers = [\"Made-with:*\"]\n",
+        "commits.forbidden_trailers",
+    );
+    assert!(render_to_text(&list, 120, 52).contains("Made-with:*"));
+    list.handle_key(code(KeyCode::Enter));
+    assert!(
+        matches!(list.mode(), Mode::Input { buf, .. } if buf.contains("Made-with:*")),
+        "{:?}",
+        list.mode()
     );
 }

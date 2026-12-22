@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 
 use serde_json::{json, Value};
 
-use crate::config::{GateCfg, GateWhen, SelfTest};
+use crate::commits;
+use crate::config::{CommitCfg, GateCfg, GateWhen, SelfTest};
 use crate::ids::IssueId;
 use crate::model::{Comment, Issue};
 
@@ -29,6 +30,8 @@ pub struct BriefInput<'a> {
     pub self_test: SelfTest,
     /// The configured gates (`[[gate]]`); the ones verification runs are listed in the brief.
     pub gates: &'a [GateCfg],
+    /// `[commits]`: the rules that are on are stated in the brief.
+    pub commits: &'a CommitCfg,
 }
 
 /// The Protocol bullet that says what to run before `finish`, followed by the gates verification runs
@@ -151,6 +154,16 @@ pub fn render_brief(b: &BriefInput<'_>) -> String {
             comment_block(&mut out, c);
         }
     }
+    let rules = commits::describe(b.commits);
+    if !rules.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Commit rules\n\nVerification checks every commit your branch adds (not merge commits, nor the commits a merge brings in) against these rules and sends a breach back to you:\n"
+        );
+        for rule in rules {
+            let _ = writeln!(out, "- {rule}");
+        }
+    }
     let _ = write!(
         out,
         r#"
@@ -239,6 +252,8 @@ pub struct ReviewInput<'a> {
     /// commit; listed so the reviewer knows what not to rerun.
     pub gates: &'a [String],
     pub klobuk_bin: &'a str,
+    /// `[commits]`: the rules verification already checked.
+    pub commits: &'a CommitCfg,
 }
 
 /// The reviewer's source document: read-only checklist ending in exactly one DECISION comment
@@ -286,6 +301,16 @@ Another agent did this task; its branch was rebased onto the default branch and 
         let _ = writeln!(out, "The diff must only touch files matching these globs:\n");
         for g in &i.file_scope {
             let _ = writeln!(out, "- `{g}`");
+        }
+    }
+    let rules = commits::describe(r.commits);
+    if !rules.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n## Commit rules (machine-checked)\n\nVerification already checked every commit of this task against these rules. They are not your job: do not check them and do not report them.\n"
+        );
+        for rule in rules {
+            let _ = writeln!(out, "- {rule}");
         }
     }
     let _ = writeln!(out, "\n## Review steps\n");
@@ -686,6 +711,7 @@ mod tests {
             klobuk_bin: "D:/bin/klobuk.exe",
             self_test: SelfTest::default(),
             gates: &[],
+            commits: &Default::default(),
         };
         let b = render_brief(&input);
         for needle in [
@@ -727,6 +753,7 @@ mod tests {
             klobuk_bin: "klobuk",
             self_test: SelfTest::default(),
             gates: &[],
+            commits: &Default::default(),
         };
         let b = render_brief(&input);
         assert!(b.contains("no file scope"), "{b}");
@@ -758,6 +785,7 @@ mod tests {
             klobuk_bin: "D:/bin/klobuk.exe",
             self_test: SelfTest::default(),
             gates: &[],
+            commits: &Default::default(),
         });
         assert!(
             b.contains("Never answer your own QUESTION or SCOPE request"),

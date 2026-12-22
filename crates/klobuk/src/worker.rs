@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use klobuk_core::commits;
 use klobuk_core::config::{GateWhen, SelfTest};
 use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
@@ -169,12 +170,15 @@ pub enum Fix {
     Gate,
     /// A rebase of the branch onto the default branch that conflicts.
     Conflict,
+    /// Commits that break a `[commits]` rule in the worker's own verification; `gate_failed` when a gate
+    /// failed in the same run. Counts and is named like a gate failure.
+    Commits { gate_failed: bool },
 }
 
 impl Fix {
     fn word(self) -> &'static str {
         match self {
-            Fix::Gate => "gate",
+            Fix::Gate | Fix::Commits { .. } => "gate",
             Fix::Conflict => "conflict",
         }
     }
@@ -851,6 +855,10 @@ fn fix_prompt(id: &IssueId, headline: &str, file_rel: &str, fix: Fix, self_test:
              that fits. If your change caused it, fix it on what is checked out, {check}, commit and finish again the \
              way your brief says; the file says what to do when it did not."
         ),
+        Fix::Commits { .. } => format!(
+            "{id}: {headline}. Read {file_rel} and reword the commits it names, as it says. Then {check}, commit \
+             anything you changed and finish again the way your brief says."
+        ),
         Fix::Conflict => format!(
             "{id}: {headline}. Read {file_rel}. The queue aborted its rebase, so start it yourself: rebase onto the \
              default branch in your worktree, resolve every conflict keeping both sides' intent and complete the \
@@ -865,6 +873,26 @@ fn fence_for(text: &str) -> String {
     "`".repeat((longest + 1).max(3))
 }
 
+/// How a sent-back worker sorts out a failed gate: whose failure it is and what follows from that.
+fn gate_step(main: &str) -> String {
+    format!(
+        "Find out whose failure this is before you change anything. Run the failing test or check alone, and compare where it fails with what your branch changed (`git diff {main}...HEAD --name-only`). A test you never edited can still fail because of your code, and a note that it failed outside the branch means only that you did not edit that test file. You need enough to choose a case below, not yet the root cause.\n\
+                 \n\
+                 - **Your change caused it.** Fix it on what is checked out; do not rebase. Look for the same mistake elsewhere in your change and the code around it, and fix it too; outside your scope, list it in the report under `## Noticed, not changed`. Go on with step 2, and run the failed test or check again there.\n\
+                 - **Not your change, and it passes alone** (flaky, or slow under load). Change nothing, record in a DECISION comment which test or check it was and what you ran, and go to step 4. This works only once: if an earlier `gate-<round>.md` next to this file shows the same failure and you changed nothing then, take the next case.\n\
+                 - **Not your change, and it keeps failing or has come back.** Ask for the file that has to change, as your brief says under \"Scope too narrow\", naming the failure and its cause as far as you know it, and put in the same request every other file with that cause which could fail a gate next. This holds for a test, a lint error and a compile error alike. Once the file is in your scope (it already is, or the owner grants it), fix the cause there and go on with step 2. If the owner refuses, post a BLOCKER comment with the evidence and stop without finishing.\n\
+                 - **No file would fix it** (a missing tool, network, disk, permissions). Post a BLOCKER comment with the evidence and stop without finishing.\n\
+                 \n"
+    )
+}
+
+/// How a sent-back worker rewords commits that break a `[commits]` rule.
+fn reword_step(main: &str) -> String {
+    format!(
+        "Reword the commits named above. A new commit does not fix them; their content stays as it is, and rewriting your own branch is expected here (never push it). The newest commit: `git commit --amend -m \"<subject>\"`, each further `-m` adding a paragraph. An older one, with `<hash>` from the list: `git commit --allow-empty --only -m \"amend! <hash>\" -m \"<the whole new message>\"`, then `git -c sequence.editor=true rebase -i --autosquash --rebase-merges <hash>~1` (no editor opens). Read the result with `git log {main}..HEAD`.\n"
+    )
+}
+
 /// What a worker sent back to fix a gate or a conflict reads first: the evidence as data, then the way
 /// back to `klobuk issue finish`. UTF-8, LF.
 fn fix_file_text(ctx: &Ctx, id: &IssueId, round: usize, failure: &Failure) -> String {
@@ -876,15 +904,21 @@ fn fix_file_text(ctx: &Ctx, id: &IssueId, round: usize, failure: &Failure) -> St
         Fix::Gate => (
             format!("Gate failure {round} for {id}"),
             "Gate output",
-            format!(
-                "1. Find out whose failure this is before you change anything. Run the failing test or check alone, and compare where it fails with what your branch changed (`git diff {main}...HEAD --name-only`). A test you never edited can still fail because of your code, and a note that it failed outside the branch means only that you did not edit that test file. You need enough to choose a case below, not yet the root cause.\n\
-                 \n\
-                 - **Your change caused it.** Fix it on what is checked out; do not rebase. Look for the same mistake elsewhere in your change and the code around it, and fix it too; outside your scope, list it in the report under `## Noticed, not changed`. Go on with step 2, and run the failed test or check again there.\n\
-                 - **Not your change, and it passes alone** (flaky, or slow under load). Change nothing, record in a DECISION comment which test or check it was and what you ran, and go to step 4. This works only once: if an earlier `gate-<round>.md` next to this file shows the same failure and you changed nothing then, take the next case.\n\
-                 - **Not your change, and it keeps failing or has come back.** Ask for the file that has to change, as your brief says under \"Scope too narrow\", naming the failure and its cause as far as you know it, and put in the same request every other file with that cause which could fail a gate next. This holds for a test, a lint error and a compile error alike. Once the file is in your scope (it already is, or the owner grants it), fix the cause there and go on with step 2. If the owner refuses, post a BLOCKER comment with the evidence and stop without finishing.\n\
-                 - **No file would fix it** (a missing tool, network, disk, permissions). Post a BLOCKER comment with the evidence and stop without finishing.\n\
-                 \n"
-            ),
+            format!("1. {}", gate_step(main)),
+        ),
+        Fix::Commits { gate_failed } => (
+            format!("Commit rule failure {round} for {id}"),
+            "Broken commit rules",
+            {
+                let mut step = format!("1. {}", reword_step(main));
+                if gate_failed {
+                    step.push_str(&format!(
+                        "\n   Then, as a gate failed too (its output is in the block above): {}",
+                        gate_step(main)
+                    ));
+                }
+                step
+            },
         ),
         Fix::Conflict => (
             format!("Rebase conflict {round} for {id}"),
@@ -925,6 +959,9 @@ pub struct VerifyJob {
     pub wt: PathBuf,
     /// What the cheap checks before the gates found; the gates add their own.
     pub problems: Vec<String>,
+    /// The `[commits]` rules the branch's commits break, one line each. Apart from `problems`: the
+    /// worker is sent back for these as for a failed gate.
+    pub commit_breaches: Vec<String>,
     pub changed: usize,
     /// The commit the worktree was on when the gates started (`None` when git could not say).
     pub head: Option<String>,
@@ -2241,6 +2278,7 @@ impl<'a> Worker<'a> {
             klobuk_bin: &klobuk_text,
             self_test: self.ctx.config.worker.self_test,
             gates: &self.ctx.config.gates,
+            commits: &self.ctx.config.commits,
         });
         std::fs::write(runs_dir.join("brief.md"), brief)?;
         let settings_path = self.write_settings(issue, wt_abs)?;
@@ -2861,6 +2899,7 @@ impl<'a> Worker<'a> {
             branch: &run.branch,
             gates: &ran,
             klobuk_bin: &klobuk_cmd(),
+            commits: &self.ctx.config.commits,
         });
         std::fs::write(runs_dir.join("brief.md"), &brief)?;
         // the review worktree is removed after the merge and takes its copy along: keep one next to the
@@ -5257,12 +5296,23 @@ impl<'a> Worker<'a> {
                 outside.join(", ")
             ));
         }
+        let rules = &self.ctx.config.commits;
+        let commit_breaches = if commits::describe(rules).is_empty() {
+            Vec::new()
+        } else {
+            let added = self
+                .vcs
+                .added_commits(&wt_abs, &self.ctx.config.repo.default_branch)
+                .map_err(vcs_err)?;
+            commits::check(rules, &added)
+        };
         let head = self.vcs.head(&wt_abs).ok();
         Ok(VerifyJob {
             run: run.clone(),
             issue: issue.clone(),
             wt: wt_abs,
             problems,
+            commit_breaches,
             changed: changed.len(),
             head,
             started_at,
@@ -5277,6 +5327,7 @@ impl<'a> Worker<'a> {
             run,
             issue,
             mut problems,
+            commit_breaches,
             changed,
             head,
             ..
@@ -5286,7 +5337,8 @@ impl<'a> Worker<'a> {
         // code: the verification runs once more by itself, on the same commit. Its second stop is a failure.
         let stopped = results.iter().find(|r| !r.ok && is_environmental(r));
         let mut rerun_used = false;
-        if let Some(stopped) = stopped.filter(|_| problems.is_empty()) {
+        // no rerun when a commit rule is broken: the worker is sent back anyway and every gate runs again
+        if let Some(stopped) = stopped.filter(|_| problems.is_empty() && commit_breaches.is_empty()) {
             let head_now = head.clone().unwrap_or_default();
             rerun_used = events_of(self.ctx, &run.issue_id, &[VERIFY_RERUN])?
                 .iter()
@@ -5313,21 +5365,38 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        // a gate that really failed, with nothing else wrong, is the worker's to fix: it is idle in its pane
+        // a gate that really failed or a broken commit rule, with nothing else wrong, is the worker's to
+        // fix: it is idle in its pane
         let mut not_sent = None;
-        let fixable = results
-            .iter()
-            .find(|r| !r.ok)
-            .filter(|r| problems.is_empty() && !is_environmental(r));
-        if let Some(bad) = fixable {
-            let failure = Failure {
+        let bad_gate = results.iter().find(|r| !r.ok).filter(|r| !is_environmental(r));
+        let failure = if !problems.is_empty() {
+            None
+        } else if !commit_breaches.is_empty() {
+            let mut evidence = commit_breaches.join("\n");
+            let mut headline =
+                "in your verification after `klobuk issue finish` the commit rules were not met".to_string();
+            if let Some(bad) = bad_gate {
+                evidence.push_str(&format!("\n\ngate `{}`:\n{}", bad.name, tail(&bad.tail, 40)));
+                headline.push_str(&format!(" and the gate `{}` failed", bad.name));
+            }
+            Some(Failure {
+                fix: Fix::Commits {
+                    gate_failed: bad_gate.is_some(),
+                },
+                headline,
+                evidence,
+            })
+        } else {
+            bad_gate.map(|bad| Failure {
                 fix: Fix::Gate,
                 headline: format!(
                     "in your verification after `klobuk issue finish` the gate `{}` failed",
                     bad.name
                 ),
                 evidence: tail(&bad.tail, 40),
-            };
+            })
+        };
+        if let Some(failure) = failure {
             match self.send_back_fix(&run.issue_id, &failure)? {
                 Ok(sent) => {
                     return Ok(Transition {
@@ -5335,12 +5404,13 @@ impl<'a> Worker<'a> {
                         issue_id: run.issue_id.clone(),
                         from: run.state,
                         to: RunState::Working,
-                        detail: format!("gate `{}` failed; sent back to the worker", bad.name),
+                        detail: format!("{}; sent back to the worker", failure.headline),
                     })
                 }
                 Err(why) => not_sent = Some(why),
             }
         }
+        problems.extend(commit_breaches);
         for r in results.iter().filter(|r| !r.ok) {
             let why = if !is_environmental(r) {
                 String::new()
@@ -5467,6 +5537,7 @@ fn record_verification(ctx: &Ctx, job: &VerifyJob, results: &[GateResult]) {
     let note = job
         .problems
         .first()
+        .or_else(|| job.commit_breaches.first())
         .and_then(|p| p.lines().next())
         .map(str::to_string)
         .or_else(|| gate_note(results));

@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use klobuk_core::commits::Commit;
 use klobuk_core::{RebaseOutcome, Vcs, VcsError};
 
 pub struct GitCli;
@@ -83,6 +84,39 @@ fn merged_by_patch(root: &Path, branch: &str) -> Result<bool, VcsError> {
     }
     let ahead = run(root, &["rev-list", "--count", &format!("HEAD..{branch}")])?;
     Ok(ahead.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false))
+}
+
+impl GitCli {
+    /// The commits the branch checked out in `dir` adds on top of `base`, oldest first: no merge
+    /// commits, and nothing a merge brought in (only first parents are followed).
+    pub fn added_commits(&self, dir: &Path, base: &str) -> Result<Vec<Commit>, VcsError> {
+        let out = run(
+            dir,
+            &[
+                "log",
+                "--first-parent",
+                "--no-merges",
+                "--reverse",
+                // the user's own `log.*` settings must not add text to the records
+                "--no-show-signature",
+                "--no-color",
+                "--encoding=UTF-8",
+                "-z",
+                "--format=%h%x00%s%x00%B",
+                &format!("{base}..HEAD"),
+                "--",
+            ],
+        )?;
+        let fields: Vec<&str> = out.split('\0').collect();
+        Ok(fields
+            .chunks_exact(3)
+            .map(|c| Commit {
+                hash: c[0].to_string(),
+                subject: c[1].to_string(),
+                message: c[2].to_string(),
+            })
+            .collect())
+    }
 }
 
 impl Vcs for GitCli {

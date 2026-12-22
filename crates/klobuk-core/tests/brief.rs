@@ -2,7 +2,7 @@ use klobuk_core::brief::{
     parse_verdict, render_brief, render_claude_local, render_review_brief, render_reviewer_local, BriefInput,
     ReviewInput, Verdict,
 };
-use klobuk_core::config::{GateCfg, GateWhen, SelfTest};
+use klobuk_core::config::{CommitCfg, GateCfg, GateWhen, SelfTest};
 use klobuk_core::ids::IssueId;
 use klobuk_core::model::*;
 
@@ -80,6 +80,7 @@ fn brief_for(self_test: SelfTest, gates: &[GateCfg]) -> String {
         klobuk_bin: "D:/bin/klobuk.exe",
         self_test,
         gates,
+        commits: &Default::default(),
     })
 }
 
@@ -106,6 +107,7 @@ fn review_brief_reusing(gates_reused: bool) -> String {
         branch: "feat/asf-9",
         gates: &gates,
         klobuk_bin: "D:/bin/klobuk.exe",
+        commits: &Default::default(),
     })
 }
 
@@ -1114,6 +1116,7 @@ fn the_reviewer_brief_without_a_merge_stage_gate_says_so_instead_of_listing_gate
         branch: "feat/asf-9",
         gates: &[],
         klobuk_bin: "klobuk",
+        commits: &Default::default(),
     });
     assert!(
         brief.contains("## Review steps\n\nNo gate ran in the merge queue on this commit.\n\nDo not rerun the whole suite"),
@@ -1155,4 +1158,69 @@ fn parse_verdict_never_turns_a_notes_line_into_a_finding_or_a_part_of_one() {
         parse_verdict("approve\nRan: none\nNot run: none\nNotes: only a note"),
         Some(Verdict::Approve)
     );
+}
+
+// ---- [commits] -------------------------------------------------------------------------------
+
+fn all_rules() -> CommitCfg {
+    CommitCfg {
+        max_subject_chars: Some(50),
+        conventional_subject: true,
+        forbidden_trailers: vec!["Made-with:*".into()],
+    }
+}
+
+#[test]
+fn the_worker_brief_states_the_commit_rules_that_are_on_and_only_those() {
+    assert!(!worker_brief().contains("## Commit rules"));
+    let me = issue();
+    let render = |commits: &CommitCfg| {
+        render_brief(&BriefInput {
+            issue: &me,
+            deps: vec![],
+            comments: &[],
+            blockers: vec![],
+            worktree: ".worktrees/asf-9",
+            branch: "feat/asf-9",
+            report_path: ".factory/runs/asf-9/report.md",
+            budget_usd: 5.0,
+            klobuk_bin: "klobuk",
+            self_test: SelfTest::Targeted,
+            gates: &[],
+            commits,
+        })
+    };
+    let b = render(&all_rules());
+    let section = &b[b.find("## Commit rules").unwrap()..b.find("## Protocol").unwrap()];
+    for part in ["at most 50 characters", "Conventional Commits", "`Made-with:*`"] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
+    let one = render(&CommitCfg {
+        conventional_subject: true,
+        ..CommitCfg::default()
+    });
+    assert!(one.contains("Conventional Commits, `type(scope): text`"), "{one}");
+    assert!(!one.contains("characters\n"), "{one}");
+}
+
+#[test]
+fn the_review_brief_says_the_commit_rules_are_machine_checked() {
+    assert!(!review_brief().contains("machine-checked"));
+    let me = issue();
+    let rules = all_rules();
+    let b = render_review_brief(&ReviewInput {
+        gates_reused: false,
+        issue: &me,
+        base_sha: "0123abcd",
+        worktree: ".worktrees/asf-9",
+        branch: "feat/asf-9",
+        gates: &[],
+        klobuk_bin: "klobuk",
+        commits: &rules,
+    });
+    let from = b.find("## Commit rules (machine-checked)").unwrap();
+    let section = &b[from..b.find("## Review steps").unwrap()];
+    for part in ["not your job", "at most 50 characters", "`Made-with:*`"] {
+        assert!(section.contains(part), "{part}: {section}");
+    }
 }

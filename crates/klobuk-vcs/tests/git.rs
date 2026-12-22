@@ -372,3 +372,95 @@ fn worktree_add_is_idempotent_for_an_existing_worktree_on_the_same_branch() {
         "{e}"
     );
 }
+
+#[test]
+fn added_commits_are_the_branchs_own_without_merges_and_what_they_bring_in() {
+    let (_d, root) = repo();
+    git(&root, &["checkout", "-q", "-b", "other"]);
+    commit_file(&root, "other.txt", "o\n", "work of another branch");
+    git(&root, &["checkout", "-q", "-b", "lane", "main"]);
+    assert!(GitCli.added_commits(&root, "main").unwrap().is_empty());
+    commit_file(
+        &root,
+        "c.txt",
+        "c\n",
+        "feat: ąść first\n\nbody line\n\nReviewed-by: Sam",
+    );
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "other", "-m", "Merge the other branch"],
+    );
+    commit_file(&root, "d.txt", "d\n", "second");
+    git(&root, &["checkout", "-q", "main"]);
+    commit_file(&root, "e.txt", "e\n", "main moves on");
+    git(&root, &["checkout", "-q", "lane"]);
+
+    let found = GitCli.added_commits(&root, "main").unwrap();
+    let subjects: Vec<&str> = found.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["feat: ąść first", "second"]);
+    assert_eq!(
+        found[0].message.trim_end(),
+        "feat: ąść first\n\nbody line\n\nReviewed-by: Sam"
+    );
+    assert!(git(&root, &["rev-parse", "HEAD"]).starts_with(&found[1].hash));
+}
+
+/// The way the file a sent-back worker reads says to reword a commit that is not the newest one.
+#[test]
+fn an_older_commit_is_reworded_without_an_editor() {
+    let (_d, root) = repo();
+    git(&root, &["checkout", "-q", "-b", "lane"]);
+    commit_file(&root, "c.txt", "c\n", "bad subject");
+    commit_file(&root, "d.txt", "d\n", "feat: keep me");
+    // a merge after the commit to reword stays a merge
+    git(&root, &["checkout", "-q", "-b", "other", "main"]);
+    commit_file(&root, "other.txt", "o\n", "work of another branch");
+    git(&root, &["checkout", "-q", "lane"]);
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "other", "-m", "Merge the other branch"],
+    );
+    let hash = GitCli.added_commits(&root, "main").unwrap()[0].hash.clone();
+
+    let marker = format!("amend! {hash}");
+    git(
+        &root,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--only",
+            "-m",
+            &marker,
+            "-m",
+            "feat: reworded",
+        ],
+    );
+    let before = format!("{hash}~1");
+    git(
+        &root,
+        &[
+            "-c",
+            "sequence.editor=true",
+            "rebase",
+            "-q",
+            "-i",
+            "--autosquash",
+            "--rebase-merges",
+            &before,
+        ],
+    );
+    assert_eq!(
+        git(&root, &["rev-list", "--count", "--merges", "main..HEAD"]),
+        "1"
+    );
+
+    let subjects: Vec<String> = GitCli
+        .added_commits(&root, "main")
+        .unwrap()
+        .into_iter()
+        .map(|c| c.subject)
+        .collect();
+    assert_eq!(subjects, ["feat: reworded", "feat: keep me"]);
+    assert!(root.join("c.txt").exists() && root.join("d.txt").exists());
+}

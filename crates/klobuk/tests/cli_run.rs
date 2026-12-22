@@ -3464,3 +3464,116 @@ fn a_prompt_that_is_a_pending_permission_request_gets_no_generic_blocker() {
     assert_eq!(res["transitions"][0]["to"], "blocked", "{res}");
     assert_eq!(blockers(&f), 1);
 }
+
+// ---- [commits] ----------------------------------------------------------------------------------
+
+/// The worker's `add src/greet.rs` commit breaks all three rules once these are on.
+fn turn_commit_rules_on(f: &F) {
+    for (key, value) in [
+        ("commits.max_subject_chars", "14"),
+        ("commits.conventional_subject", "true"),
+        ("commits.forbidden_trailers", "[\"Made-with:*\"]"),
+    ] {
+        f.repo.ok(&["config", "set", key, value]);
+    }
+}
+
+fn reword_head(f: &F, message: &str) {
+    git(
+        &wt(f),
+        &[
+            "-c",
+            "user.name=w",
+            "-c",
+            "user.email=w@x",
+            "commit",
+            "--amend",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+#[test]
+fn verification_and_run_verify_fail_a_branch_whose_commit_breaks_a_rule() {
+    let f = setup();
+    turn_commit_rules_on(&f);
+    no_send_back(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    reword_head(&f, "add src/greet.rs\n\nMade-with: some tool");
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "failed", "{res}");
+    let reason = active_run(&f).exit_reason.unwrap();
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(wt(&f))
+        .output()
+        .unwrap();
+    let hash = String::from_utf8(out.stdout).unwrap();
+    for part in [
+        hash.trim(),
+        "\"add src/greet.rs\"",
+        "16 characters, [commits] max_subject_chars allows 14",
+        "conventional_subject",
+        "`Made-with` trailer matches `Made-with:*`",
+    ] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
+    assert_eq!(blockers(&f), 1);
+    assert!(store(&f).merge_queue().unwrap().is_empty());
+
+    let res = f.repo.ok(&["run", "verify", &f.issue]);
+    assert_eq!(res["to"], "failed", "{res}");
+
+    reword_head(&f, "feat: greet");
+    let res = f.repo.ok(&["run", "verify", &f.issue]);
+    assert_eq!(res["to"], "succeeded", "{res}");
+    assert_eq!(store(&f).merge_queue().unwrap().len(), 1);
+}
+
+#[test]
+fn a_broken_commit_rule_goes_back_to_the_worker_like_a_failed_gate() {
+    let f = setup();
+    turn_commit_rules_on(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    fake(&f)
+        .script(serde_json::json!({ "info": [{"state": "idle"}] }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "working", "{res}");
+    assert_eq!(blockers(&f), 0);
+    let file =
+        std::fs::read_to_string(wt(&f).join(".factory/runs").join(&f.issue).join("gate-1.md")).unwrap();
+    for part in [
+        "# Commit rule failure 1",
+        "max_subject_chars allows 14",
+        "amend! <hash>",
+        "rebase -i --autosquash --rebase-merges <hash>~1",
+    ] {
+        assert!(file.contains(part), "{part}: {file}");
+    }
+    assert!(!file.contains("a gate failed"), "{file}");
+}
+
+#[test]
+fn a_failed_gate_and_a_broken_commit_rule_go_back_together() {
+    let f = setup();
+    turn_commit_rules_on(&f);
+    add_fixed_file_gate(&f);
+    f.repo.ok(&["config", "set", "gate.max_rounds", "2"]);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    fake(&f)
+        .script(serde_json::json!({ "info": [{"state": "idle"}] }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "working", "{res}");
+    let file =
+        std::fs::read_to_string(wt(&f).join(".factory/runs").join(&f.issue).join("gate-1.md")).unwrap();
+    for part in ["max_subject_chars allows 14", "a gate failed", "fix missing"] {
+        assert!(file.contains(part), "{part}: {file}");
+    }
+}
