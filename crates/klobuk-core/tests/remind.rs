@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use klobuk_core::config::NotifyCfg;
 use klobuk_core::remind::{
-    alerts, due as due_after_alerts, first_line, human_age, reminder_text, EventIndex, Reminder, WaitKind,
-    Waiting, EVENT_REMINDED,
+    alerts, due as due_after_alerts, first_line, human_age, reminder_text, waiting_note, EventIndex,
+    Reminder, WaitKind, Waiting, EVENT_REMINDED,
 };
 use klobuk_core::{Event, IssueId};
 use time::format_description::well_known::Rfc3339;
@@ -646,4 +646,19 @@ fn a_blocker_comment_is_announced_but_never_reminded() {
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].kind, WaitKind::IssueBlocked);
     assert_eq!(r[0].age_minutes, 40);
+}
+
+#[test]
+fn the_note_on_waiting_workers_counts_them_and_says_when_the_limit_holds() {
+    assert_eq!(waiting_note(0, 3), None);
+    assert_eq!(waiting_note(1, 3).as_deref(), Some("(1 worker waits for you)"));
+    assert_eq!(waiting_note(2, 3).as_deref(), Some("(2 workers wait for you)"));
+    assert_eq!(
+        waiting_note(3, 3).as_deref(),
+        Some("(3 workers wait for you: no new one starts)")
+    );
+    assert_eq!(
+        waiting_note(1, 1).as_deref(),
+        Some("(1 worker waits for you: no new one starts)")
+    );
 }

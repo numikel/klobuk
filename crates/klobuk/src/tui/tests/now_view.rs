@@ -182,6 +182,34 @@ fn up_next_counts_ready_and_backlog_names_the_first_ids_and_the_shared_dependenc
 }
 
 #[test]
+fn up_next_and_the_header_say_when_too_many_workers_wait() {
+    let mut s = desk(vec![
+        issue("asf-1", "asks", Status::InProgress),
+        issue("asf-2", "asks too", Status::InProgress),
+        issue("asf-3", "Later", Status::Ready),
+    ]);
+    s.runs = vec![
+        run("asf-1", RunState::Blocked, 0.0),
+        run("asf-2", RunState::Blocked, 0.0),
+    ];
+    s.waiting_runs = s.runs.iter().map(|r| r.id.clone()).collect();
+    s.max_waiting = 2;
+    let t = render_to_text(&App::new(s.clone()), 120, 30);
+    assert!(
+        t.contains("UP NEXT (1)   asf-3 · none starts: 2 workers wait for you (max 2)"),
+        "{t}"
+    );
+    assert!(t.contains("workers 0/"), "waiting workers take no slot:\n{t}");
+    s.max_waiting = 3;
+    let t = render_to_text(&App::new(s.clone()), 120, 30);
+    assert!(!t.contains("none starts"), "{t}");
+    s.waiting_runs = s.runs.iter().take(1).map(|r| r.id.clone()).collect();
+    s.max_waiting = 1;
+    let t = render_to_text(&App::new(s), 120, 30);
+    assert!(t.contains("none starts: 1 worker waits for you (max 1)"), "{t}");
+}
+
+#[test]
 fn done_today_lists_ids_closed_on_the_local_date_newest_first_and_truncates_with_an_ellipsis() {
     let closed = |n: u32, at: &str| {
         let mut i = issue(&format!("asf-{n}"), "done", Status::Done);

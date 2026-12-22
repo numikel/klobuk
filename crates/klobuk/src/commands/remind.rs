@@ -156,7 +156,17 @@ pub fn send_due(
             out.alerts.push(sent);
         }
     }
-    for r in remind::due(&waiting, &state.index.reminded, &state.index.alerted, now, cfg) {
+    let due = remind::due(&waiting, &state.index.reminded, &state.index.alerted, now, cfg);
+    let note = if due.is_empty() {
+        None
+    } else {
+        let workers = crate::commands::run::active_run_counts(ctx)?.waiting;
+        remind::waiting_note(workers, ctx.config.scheduler.max_waiting)
+    };
+    for mut r in due {
+        if let Some(note) = &note {
+            r.text = format!("{} {note}", r.text);
+        }
         let title = format!("klobuk {} needs you", r.issue);
         let words = Words {
             title: &title,
@@ -687,6 +697,31 @@ mod flow_tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_stopped_worker_waits_but_one_on_a_permission_prompt_does_not_and_reminders_say_how_many() {
+        let fx = fixture();
+        let asked = issue(&fx, "asked", Status::InProgress);
+        let q = comment(&fx, &asked, CommentType::Question, "human", "which crate?", None);
+        let stopped = run_in(&fx, &asked, RunState::Working, None);
+        let stopped_run = fx.ctx.store.get_run(&stopped).unwrap().unwrap();
+        assert!(crate::worker::mark_waiting(&fx.ctx.store, &stopped_run, q).unwrap());
+        let prompted = issue(&fx, "prompted", Status::InProgress);
+        run_in(&fx, &prompted, RunState::Blocked, Some(PERMISSION_PROMPT));
+        let silent = issue(&fx, "silent", Status::InProgress);
+        run_in(&fx, &silent, RunState::Blocked, Some("some prompt"));
+
+        let runs = fx.ctx.store.runs(None, true).unwrap();
+        assert_eq!(
+            waiting_runs(&fx.ctx.store, &runs).unwrap(),
+            BTreeSet::from([stopped])
+        );
+        let sent = send_due(&fx.ctx, &fx.rt, &mut RemindState::new(), later(60)).unwrap();
+        assert!(!sent.is_empty());
+        for s in &sent {
+            assert!(s.text.ends_with(" (1 worker waits for you)"), "{}", s.text);
+        }
     }
 
     /// `minutes` after now: everything the fixture creates has waited that long by then.

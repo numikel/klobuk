@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use klobuk_core::config::NotifyCfg;
-use klobuk_core::remind::{due, WaitKind, Waiting};
+use klobuk_core::remind::{due, workers_waiting, WaitKind, Waiting};
 use klobuk_core::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
@@ -740,6 +740,11 @@ fn up_next_line(snap: &Snapshot, theme: &Theme) -> Line<'static> {
     }
     if let Some(dep) = &next.waits_for {
         text.push_str(&format!(" waiting for {dep}"));
+    }
+    let waiting = snap.run_counts().waiting;
+    if waiting >= snap.max_waiting {
+        let held = workers_waiting(waiting);
+        text.push_str(&format!(" · none starts: {held} (max {})", snap.max_waiting));
     }
     Line::from(vec![head, Span::raw(format!("   {text}"))])
 }

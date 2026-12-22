@@ -192,6 +192,7 @@ Open `.factory/config.toml`. The three settings that matter most:
 ```toml
 [scheduler]
 max_parallel = 2                          # workers running at the same time
+max_waiting = 3                           # no new worker starts while this many wait for you
 hotspots = ["Cargo.toml", "Cargo.lock"]   # files never edited by two workers at once
 
 [worker]
@@ -263,8 +264,18 @@ klobuk run plan           # which ready issues start now, and why the rest wait
 
 The allocation plan is deterministic: priority first, then the longest dependency chain, then id.
 An issue waits when its dependencies are open (`deps_open`), when its scope overlaps a running
-worker (`scope_conflict`), when it shares a hotspot, when all slots are taken (`slots_full`) or
-when it has no scope at all (`no_scope`).
+worker (`scope_conflict`), when it shares a hotspot, when too many workers wait for you
+(`waiting_full`), when all slots are taken (`slots_full`) or when it has no scope at all
+(`no_scope`).
+
+**A worker that waits for you takes no slot.** Once its run is `blocked` on a BLOCKER or a question
+to you, it no longer counts against `[scheduler] max_parallel`, so the next issue starts. It keeps
+its claim, worktree and file scope: an issue with an overlapping scope still waits. So that waiting
+workers do not pile up, no new worker starts while `[scheduler] max_waiting` of them (default 3, at
+least 1) wait; `klobuk run plan`, the `UP NEXT` line of the TUI and your reminders say so. A worker
+whose answer arrives goes on at once, also when the slots are full, so for a while more than
+`max_parallel` may be working; nothing new starts until the number is below it again. A worker on a
+permission prompt keeps its slot. Reviewers keep their own limit.
 
 ### 4. Start the factory
 
@@ -336,7 +347,8 @@ notifications go on) and picks the work up as soon as you answer, with no restar
 - an issue in `blocked`;
 - a failed or blocked merge item.
 
-It is the same list as the NEEDS YOU rows of the TUI. When nothing asks for you, the loop is at a
+It is the same list as the NEEDS YOU rows of the TUI. While workers wait for you, each reminder
+ends with how many, such as `(2 workers wait for you)`. When nothing asks for you, the loop is at a
 true dead end and ends with `stuck` (exit 3): an open issue that depends on a cancelled issue (or on
 a cycle), or a `ready` issue when the loop runs without `--dispatch`, because no answer can change
 that.
@@ -441,7 +453,7 @@ names a session that stopped doing so.
 - **The brake sees your other use only when it asks.** While factory sessions report, what you use
   elsewhere is seen with their next report; otherwise with the next probe.
 - **Without a valid reading** (a fresh machine, every window past its reset, or an old reading
-  below the level, and a probe that brought nothing) the loop starts at most one session at a time, whatever `max_parallel` says, until a session or a probe reports. Claude Code
+  below the level, and a probe that brought nothing) the loop starts at most one session at a time, whatever `max_parallel` says, until a session or a probe reports (a worker that waits for you still counts here). Claude Code
   sends no `rate_limits` to API-key users: set both reserves to `0` there, which turns the brake and
   this rule off.
 
@@ -707,7 +719,8 @@ default_branch = "main"
 worktrees_dir = ".worktrees"
 
 [scheduler]
-max_parallel = 2          # workers running at the same time (reviewers and issues waiting in validating do not count)
+max_parallel = 2          # workers running at the same time (reviewers, workers waiting for you and issues waiting in validating do not count)
+max_waiting = 3           # no new worker starts while this many wait for you; >= 1
 hotspots = []             # globs that are never edited in parallel, e.g. ["Cargo.toml", "Cargo.lock"]
 
 [store]

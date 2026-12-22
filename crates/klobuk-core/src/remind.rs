@@ -651,6 +651,25 @@ pub fn reminder_text(issue: &IssueId, kind: WaitKind, age_minutes: u64, reason: 
     s
 }
 
+/// `1 worker waits for you`, `3 workers wait for you`.
+pub fn workers_waiting(n: usize) -> String {
+    match n {
+        1 => "1 worker waits for you".to_string(),
+        n => format!("{n} workers wait for you"),
+    }
+}
+
+/// What a reminder adds while workers wait for the owner: how many, and at `[scheduler] max_waiting`
+/// that no new one starts. `None` while none waits.
+pub fn waiting_note(waiting: usize, max_waiting: usize) -> Option<String> {
+    let held = if waiting >= max_waiting {
+        ": no new one starts"
+    } else {
+        ""
+    };
+    (waiting > 0).then(|| format!("({}{held})", workers_waiting(waiting)))
+}
+
 /// `45 min`, `1 h`, `2 h 5 min`.
 pub fn human_age(minutes: u64) -> String {
     match (minutes / 60, minutes % 60) {
