@@ -1786,7 +1786,7 @@ fn the_detail_of_a_done_issue_shows_every_kind_of_tick_and_how_it_was_checked() 
         ],
         "{t}"
     );
-    assert!(!t.contains("PageUp"), "everything fits:\n{t}");
+    assert!(!t.contains("PgUp"), "everything fits:\n{t}");
 }
 
 #[test]
@@ -1805,7 +1805,7 @@ fn a_detail_longer_than_the_window_scrolls_with_page_down_and_up() {
         top.contains("criterion 01") && !top.contains("criterion 20"),
         "{top}"
     );
-    assert!(top.contains("PageUp / PageDown scroll"), "{top}");
+    assert!(top.contains("PgUp/PgDn scroll"), "{top}");
     for _ in 0..9 {
         a.handle_key(code(KeyCode::PageDown));
         render_to_text(&a, 100, 20);
