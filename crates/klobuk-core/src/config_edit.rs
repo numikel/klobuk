@@ -83,6 +83,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "`changes` verdicts allowed before the human decides",
     ),
     (
+        "scheduler.max_waiting",
+        "workers that may wait for you before no new one starts",
+    ),
+    (
         "gate.max_rounds",
         "send-backs to the worker for a gate failure or a rebase conflict per item before the human decides (0: never send back; stored as [merge] gate_max_rounds)",
     ),
@@ -212,6 +216,7 @@ const APPLIES: &[(&str, Applies)] = &[
     ("scheduler.max_parallel", Applies::NextTick),
     ("review.required", Applies::NextTick),
     ("review.max_rounds", Applies::NextTick),
+    ("scheduler.max_waiting", Applies::NextTick),
     // read from the refreshed `ctx.config` whenever a failure is about to be sent back
     ("gate.max_rounds", Applies::NextTick),
     ("merge.target", Applies::NextTick),
@@ -446,6 +451,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Flow,
         kind: FieldKind::Number,
         help: "`changes` verdicts before the queue asks you",
+    },
+    ConfigField {
+        key: "scheduler.max_waiting",
+        label: "Waiting at most",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Number,
+        help: "waiting for you; then none starts",
     },
     ConfigField {
         key: "gate.max_rounds",

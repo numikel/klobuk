@@ -62,6 +62,7 @@ fn show_lists_every_editable_key_with_current_values() {
     assert_eq!(entry(rows, "notify.every_minutes")["value"], 30);
 
     assert_eq!(entry(rows, "scheduler.max_parallel")["value"], 3);
+    assert_eq!(entry(rows, "scheduler.max_waiting")["value"], 3);
     assert_eq!(entry(rows, "review.required")["value"], false);
     assert_eq!(entry(rows, "review.model")["value"], "opus");
     assert_eq!(entry(rows, "merge.target")["value"], "local");
@@ -288,6 +289,7 @@ fn invalid_value_exits_1_and_leaves_the_file_untouched() {
     let before = config_bytes(&r);
     for (key, value) in [
         ("scheduler.max_parallel", "0"),
+        ("scheduler.max_waiting", "0"),
         ("scheduler.max_parallel", "many"),
         ("review.required", "maybe"),
         ("merge.target", "mars"),

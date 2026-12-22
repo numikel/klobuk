@@ -38,6 +38,8 @@ impl Default for RepoCfg {
 #[serde(default)]
 pub struct SchedulerCfg {
     pub max_parallel: usize,
+    /// Worker runs that may wait for the owner before the loop starts no new one.
+    pub max_waiting: usize,
     pub hotspots: Vec<String>,
 }
 
@@ -45,6 +47,7 @@ impl Default for SchedulerCfg {
     fn default() -> Self {
         SchedulerCfg {
             max_parallel: 3,
+            max_waiting: 3,
             hotspots: Vec::new(),
         }
     }
@@ -491,7 +494,8 @@ default_branch = "main"
 worktrees_dir = ".worktrees"
 
 [scheduler]
-max_parallel = 3          # concurrent workers
+max_parallel = 3          # concurrent workers (one that waits for you takes no slot)
+max_waiting = 3           # no new worker starts while this many wait for you; >= 1
 hotspots = []             # globs that are never edited in parallel, e.g. ["Cargo.toml", "Cargo.lock"]
 
 [store]
@@ -610,6 +614,9 @@ impl Config {
         }
         if self.scheduler.max_parallel == 0 {
             return Err(ConfigError::Invalid("scheduler.max_parallel must be >= 1".into()));
+        }
+        if self.scheduler.max_waiting == 0 {
+            return Err(ConfigError::Invalid("scheduler.max_waiting must be >= 1".into()));
         }
         if self.review.max_parallel == 0 {
             return Err(ConfigError::Invalid("review.max_parallel must be >= 1".into()));
@@ -856,6 +863,21 @@ mod tests {
         assert!(!c.merge.verify_main_after, "off unless asked for");
         assert!(c.merge.reuse_verification, "on unless switched off");
         assert!(!c.review.required);
+    }
+
+    #[test]
+    fn max_waiting_defaults_to_three_and_rejects_zero() {
+        assert_eq!(Config::from_toml("").unwrap().scheduler.max_waiting, 3);
+        let template = Config::from_toml(Config::default_toml()).unwrap();
+        assert_eq!(template.scheduler.max_waiting, 3);
+        assert!(Config::default_toml().contains("max_waiting = 3"));
+        let c = Config::from_toml("[scheduler]\nmax_waiting = 1\n").unwrap();
+        assert_eq!(c.scheduler.max_waiting, 1);
+        let e = Config::from_toml("[scheduler]\nmax_waiting = 0\n").unwrap_err();
+        assert!(
+            e.to_string().contains("scheduler.max_waiting must be >= 1"),
+            "{e}"
+        );
     }
 
     #[test]
