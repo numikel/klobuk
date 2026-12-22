@@ -91,6 +91,20 @@ fn a_reopening_after_a_restart_is_told_with_its_reason() {
     let why = "the session runs without the factory settings";
     let s = log_desk(vec![
         ev(
+            5,
+            at,
+            "run.reopen_failed",
+            Some("asf-24"),
+            serde_json::json!({"reason": "the agent did not come up"}),
+        ),
+        ev(
+            4,
+            at,
+            "run.cost_offset",
+            Some("asf-24"),
+            serde_json::json!({"usd": 1.27}),
+        ),
+        ev(
             3,
             at,
             "run.go_on",
@@ -119,6 +133,11 @@ fn a_reopening_after_a_restart_is_told_with_its_reason() {
         "{all}"
     );
     assert!(all.contains(why), "{all}");
+    assert!(
+        all.contains("worker session could not be reopened") && all.contains("the agent did not come up"),
+        "{all}"
+    );
+    assert!(!all.contains("run."), "{all}");
 }
 
 #[test]

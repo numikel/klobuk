@@ -26,8 +26,8 @@ use crate::tui::snapshot::{move_selection, offset_of, parse_time, text_width, tr
 use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
+use crate::worker::{COST_OFFSET, GO_ON, REOPENED, REOPENING, REOPEN_FAILED};
 use crate::worker::{DIALOG_RETURNED, PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
-use crate::worker::{GO_ON, REOPENED, REOPENING};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -599,6 +599,11 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             "worker session reopened with the factory settings",
             &[],
         ),
+        REOPEN_FAILED => said(
+            Sym::Waiting,
+            "worker session could not be reopened",
+            &[text(e, "reason").and_then(first_line)],
+        ),
         GO_ON => (e.payload["sent"] == true)
             .then(|| said(Sym::Working, "reopened worker told to go on", &[]))
             .flatten(),
@@ -732,7 +737,7 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
         GATES_REUSED | RUN_VERIFIED => None,
         // bookkeeping: the state line, the comment or the BLOCKER of the same moment says it
         OWNER_WAIT | RUN_LOST | ANSWER_SENT | DIALOG_ASKED | DIALOG_RETURNED | DIALOG_CLOSED
-        | "run.answer_unsent" => None,
+        | "run.answer_unsent" | COST_OFFSET => None,
         "merge.review_held" if e.payload["lost_reviewer"].is_string() => {
             said(Sym::Waiting, "reviewer was lost; a new one will be started", &[])
         }

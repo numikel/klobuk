@@ -3122,6 +3122,12 @@ impl<'a> Worker<'a> {
         if !due || run.state == RunState::OverBudget {
             return Ok(done(transitions));
         }
+        // a prompt held for the usage limits is what this worker is told: it was not in the middle of
+        // anything, and told to carry on it would finish again without ever reading that prompt
+        if self.held_prompt(&run)?.is_some() {
+            self.told(&run)?;
+            return Ok(done(transitions));
+        }
         let h = Self::handle(&run)?;
         // a session that works again, or that asks the owner meanwhile, needs no telling; one that is
         // gone or sits on a prompt is for the rest of the pass, and the telling stays due
@@ -8412,6 +8418,57 @@ mod tests {
         assert!(worker(&fx).reply(&run.issue_id, "blue").is_err());
         assert!(worker(&fx).show(&run.issue_id).unwrap().agent.is_none());
         assert_eq!(run_of(&fx, &run).state, RunState::OverBudget);
+    }
+
+    #[test]
+    fn a_prompt_held_over_a_restart_is_what_the_reopened_worker_is_told() {
+        use klobuk_core::limits::{Reading, Source, Window, WindowKind};
+        let mut fx = fixture();
+        let run = started(&fx);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let path = fx.ctx.root.join("limits.json");
+        let mut used_up = Reading::default();
+        used_up.set(
+            WindowKind::FiveHour,
+            Window {
+                used_percentage: 100.0,
+                resets_at: now + 3600,
+                observed_at: now,
+                source: Source::Session,
+            },
+        );
+        crate::ctx::record_limits(&path, used_up).unwrap();
+        fx.ctx.limits_file = Some(crate::ctx::LimitsFile { path, probe: None });
+        let gate = Failure {
+            fix: Fix::Gate,
+            headline: "the gate `test` failed".into(),
+            evidence: String::new(),
+        };
+        let patch = RunPatch {
+            state: Some(RunState::Verifying),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&run.id, &patch).unwrap();
+        worker(&fx).send_back_fix(&run.issue_id, &gate).unwrap().unwrap();
+
+        restart(&fx, &run);
+        fake(&fx)
+            .script(json!({ "info": [{ "state": "idle" }] }))
+            .unwrap();
+        fake(&fx).info(&Worker::handle(&run).unwrap()).unwrap();
+        tick_watch(&fx);
+        assert_eq!(starts(&fx).len(), 2, "reopened during the pause");
+
+        fx.ctx.limits_file = None; // the pause ends
+        tick_watch(&fx);
+        tick_watch(&fx);
+
+        assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+        let held = prompts(&fx)
+            .iter()
+            .filter(|p| p.contains("the gate `test` failed"))
+            .count();
+        assert_eq!(held, 1, "{:?}", prompts(&fx));
     }
 
     #[test]
