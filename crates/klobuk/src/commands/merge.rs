@@ -242,19 +242,38 @@ pub fn run(cli: &Cli, cmd: &MergeCmd) -> Result<Rendered, AppError> {
 /// Refuses to retry an item that would need a reviewer when `[review] max_rounds` is used up.
 fn refuse_spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<(), AppError> {
     let id = &item.issue_id;
-    if !review_wanted(ctx, id)? {
+    let Some(rounds) = spent_rounds(ctx, item)? else {
         return Ok(());
-    }
-    let max = ctx.config.review.max_rounds as usize;
-    let rounds = changes_rounds(ctx, id)?;
-    if rounds < max || approved_patch(ctx, item)?.is_some() {
-        return Ok(());
-    }
+    };
+    let max = ctx.config.review.max_rounds;
     Err(AppError::conflict(format!(
         "{id}: review rounds are used up ({rounds} ended in `changes`, [review] max_rounds is {max}). Allow one \
          more with `klobuk config set review.max_rounds {}`, then retry; or `klobuk merge skip {id}`",
         rounds + 1
     )))
+}
+
+/// The `changes` rounds of an item that needs a reviewer and has `[review] max_rounds` used up.
+fn spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<Option<usize>, AppError> {
+    let id = &item.issue_id;
+    if !review_wanted(ctx, id)? {
+        return Ok(None);
+    }
+    let rounds = changes_rounds(ctx, id)?;
+    let spent = rounds >= ctx.config.review.max_rounds as usize && approved_patch(ctx, item)?.is_none();
+    Ok(spent.then_some(rounds))
+}
+
+/// The command a BLOCKER ends with: the retry, after the raise it needs when the rounds are used up.
+fn retry_step(ctx: &Ctx, item: &MergeItem) -> Result<String, AppError> {
+    let retry = format!("`klobuk merge retry {}`", item.issue_id);
+    Ok(match spent_rounds(ctx, item)? {
+        Some(rounds) => format!(
+            "`klobuk config set review.max_rounds {}`, then {retry}",
+            rounds + 1
+        ),
+        None => retry,
+    })
 }
 
 /// Processes queued items in FIFO order (`once` = at most one), looking at every item waiting for
@@ -959,8 +978,10 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
                 format!(
                     "{msg}\n\nThe worker was not sent back: {why}.\n\nThe rebase was aborted; the worktree ({worktree_rel}) is clean on {}. Resolve by hand \
                      (rebase in the worktree, or `klobuk run reply {} \"rebase onto {default_branch} and resolve …\"`), then \
-                     `klobuk merge retry {}`.",
-                    item.branch, item.issue_id, item.issue_id
+                     {}.",
+                    item.branch,
+                    item.issue_id,
+                    retry_step(ctx, item)?
                 ),
             )?;
             return Ok(Prepared::ended(updated));
@@ -991,8 +1012,8 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
                 CommentType::Blocker,
                 LANE_HUMAN,
                 format!(
-                    "{msg}\n\nDrop or move those changes in the worktree, then `klobuk merge retry {}`.",
-                    item.issue_id
+                    "{msg}\n\nDrop or move those changes in the worktree, then {}.",
+                    retry_step(ctx, item)?
                 ),
             )?;
             return Ok(Prepared::ended(updated));
@@ -1020,8 +1041,8 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
                 LANE_HUMAN,
                 format!(
                     "{msg}\n\nNo gate or review was started. Commit or restore them in the repository root \
-                     (`git checkout -- <file>` drops the change), then `klobuk merge retry {}`.",
-                    item.issue_id
+                     (`git checkout -- <file>` drops the change), then {}.",
+                    retry_step(ctx, item)?
                 ),
             )?;
             return Ok(Prepared::ended(updated));
@@ -1147,7 +1168,7 @@ fn conclude(
             &item.issue_id,
             CommentType::Blocker,
             LANE_HUMAN,
-            format!("{msg}\n\n{note}Fix and `klobuk merge retry {}`.", item.issue_id),
+            format!("{msg}\n\n{note}Fix and {}.", retry_step(ctx, item)?),
         )?;
         return Ok(Some(updated));
     }
@@ -1742,8 +1763,8 @@ fn review_start_failed(ctx: &Ctx, item: &MergeItem, cause: &str) -> Result<Merge
         CommentType::Blocker,
         LANE_HUMAN,
         format!(
-            "{msg}\n\n{in_a_row} reviewer starts in a row failed. Fix the cause, then `klobuk merge retry {}`.",
-            item.issue_id
+            "{msg}\n\n{in_a_row} reviewer starts in a row failed. Fix the cause, then {}.",
+            retry_step(ctx, item)?
         ),
     )?;
     Ok(failed)
@@ -2083,7 +2104,7 @@ fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<M
         CommentType::Blocker,
         LANE_HUMAN,
         format!(
-            "{msg}\n\n{}Fix the findings in the worktree, then `klobuk merge retry {}`.",
+            "{msg}\n\n{}Fix the findings in the worktree, then {}.",
             match (replied, &unreachable) {
                 (true, _) => "The running worker was sent the findings. ".to_string(),
                 (false, Some(why)) => {
@@ -2091,7 +2112,7 @@ fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<M
                 }
                 (false, None) => String::new(),
             },
-            item.issue_id
+            retry_step(ctx, item)?
         ),
     )?;
     Ok(updated)

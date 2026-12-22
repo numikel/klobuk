@@ -248,15 +248,23 @@ impl Snapshot {
         Some(files.unwrap_or_default())
     }
 
-    /// Whether a retry of `id` would be refused: `[review] max_rounds` verdicts asked for changes and
-    /// the newest one did not approve.
+    /// Whether `[review] required` or a label in `[review] on_labels` asks for a reviewer of `id`.
+    pub fn review_asked(&self, id: &IssueId) -> bool {
+        self.review_required
+            || self
+                .issue(id)
+                .is_some_and(|i| i.labels.iter().any(|l| self.review_on_labels.contains(l)))
+    }
+
+    /// Whether a retry of `id` would be refused: a review is asked for, `[review] max_rounds` verdicts
+    /// asked for changes and the newest one did not approve.
     pub fn rounds_spent(&self, id: &IssueId) -> bool {
         let rounds = self.changes_rounds.get(id).copied().unwrap_or(0);
         let approved = self
             .verdicts
             .get(id)
             .is_some_and(|c| matches!(parse_verdict(&c.body), Some(Verdict::Approve)));
-        rounds > 0 && rounds >= self.review_max_rounds as usize && !approved
+        self.review_asked(id) && rounds >= self.review_max_rounds as usize && !approved
     }
 
     /// What the owner does about an item whose rounds are used up.

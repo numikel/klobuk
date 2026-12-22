@@ -132,3 +132,59 @@ fn an_item_with_used_up_rounds_names_the_step_instead_of_a_retry() {
     assert!(now.contains(step), "{now}");
     assert!(!row_of(&now, "asf-2").contains("r retry"), "{now}");
 }
+
+/// A failed asf-2 with two `changes` verdicts at `max_rounds = 2`, and no review asked for yet.
+fn spent_item() -> Snapshot {
+    let mut s = desk(live(&["asf-2"]));
+    s.review_max_rounds = 2;
+    s.changes_rounds.insert(id("asf-2"), 2);
+    s.queue.push(merge_item(
+        1,
+        "asf-2",
+        MergeState::Failed,
+        Some("review asks for changes on feat/asf-2:\n- x"),
+        "2026-11-06T11:00:00Z",
+    ));
+    // the round events are still in the log after the review was turned off
+    s.events = vec![event(
+        1,
+        "merge.review_started",
+        serde_json::json!({ "round": 2 }),
+    )];
+    s
+}
+
+/// What `r` on the item does in `view`.
+fn press_r(mut s: Snapshot, view: View) -> (Action, String) {
+    s.derive();
+    let mut a = App::new(s);
+    a.view = view;
+    a.status = None;
+    let action = a.handle_key(key('r'));
+    (action, a.status.clone().unwrap_or_default())
+}
+
+#[test]
+fn r_on_a_spent_item_names_the_step_only_when_a_review_is_wanted() {
+    let mut required = spent_item();
+    required.review_required = true;
+    let mut labelled = spent_item();
+    labelled.review_on_labels = vec!["risky".into()];
+    labelled.issues[0].labels = vec!["risky".into()];
+    let mut none_allowed = required.clone();
+    none_allowed.review_max_rounds = 0;
+    none_allowed.changes_rounds.clear();
+    none_allowed.queue[0].last_error = Some("gate `test` failed (exit Some(101)):\nboom".into());
+    for view in [View::Queue, View::Now] {
+        for (s, limit) in [(&required, 2), (&labelled, 2), (&none_allowed, 0)] {
+            let (action, said) = press_r(s.clone(), view);
+            assert_eq!(action, Action::None, "{view:?}");
+            assert!(
+                said.contains(&format!("raise review.max_rounds (limit {limit} reached)")),
+                "{view:?}: {said}"
+            );
+        }
+        let (action, said) = press_r(spent_item(), view);
+        assert_eq!(action, Action::Retry(id("asf-2")), "{view:?}: {said}");
+    }
+}

@@ -461,6 +461,40 @@ fn an_approved_item_behind_a_dirty_main_parks_once_and_merges_when_it_is_clean()
     assert!(main_has(&f, "src/greet.rs"));
 }
 
+/// The newest BLOCKER of the issue.
+fn last_blocker(f: &F) -> String {
+    store(f)
+        .comments(&f.issue.parse().unwrap())
+        .unwrap()
+        .into_iter()
+        .rfind(|c| c.kind == CommentType::Blocker)
+        .expect("a BLOCKER")
+        .body
+}
+
+#[test]
+fn a_gate_blocker_of_an_item_without_review_rounds_left_names_the_raise_before_the_retry() {
+    let f = setup();
+    gate_rounds(&f, 0);
+    set_config(&f, "required = false", "required = true\nmax_rounds = 0");
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let gate =
+        "\n[[gate]]\nname = \"red\"\nwhen = [\"merge\"]\ncmd = ['git', 'rev-parse', '--verify', 'nothing']\n";
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, format!("{s}{gate}")).unwrap();
+    git(f.repo.path(), &["commit", "-q", "-am", "gate"]);
+
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "failed", "{res}");
+    let blocker = last_blocker(&f);
+    let raise = blocker.find("klobuk config set review.max_rounds 1");
+    assert!(
+        raise.is_some() && raise < blocker.find("klobuk merge retry"),
+        "{blocker}"
+    );
+}
+
 #[test]
 fn retry_with_used_up_review_rounds_is_refused_before_any_gate() {
     let f = reviewing();
@@ -469,6 +503,12 @@ fn retry_with_used_up_review_rounds_is_refused_before_any_gate() {
     set_config(&f, "required = true", "required = true\nmax_rounds = 1");
     decide_as(&f, &rid, "changes:\n- no test");
     f.repo.ok(&["merge", "tick", "--once"]);
+    let blocker = last_blocker(&f);
+    let raise = blocker.find("klobuk config set review.max_rounds 2");
+    assert!(
+        raise.is_some() && raise < blocker.find("klobuk merge retry"),
+        "{blocker}"
+    );
     let validations = store(&f)
         .validations(Some(&f.issue.parse().unwrap()))
         .unwrap()

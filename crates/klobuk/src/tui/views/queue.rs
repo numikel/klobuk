@@ -367,11 +367,7 @@ pub(super) fn review_round(snap: &Snapshot, id: &IssueId) -> Option<i64> {
 /// Whether `[review] required` or one of the issue's labels in `[review] on_labels` asks for a
 /// reviewer, or one was involved already.
 fn review_wanted(snap: &Snapshot, id: &IssueId) -> bool {
-    snap.review_required
-        || review_seen(snap, id)
-        || snap
-            .issue(id)
-            .is_some_and(|i| i.labels.iter().any(|l| snap.review_on_labels.contains(l)))
+    snap.review_asked(id) || review_seen(snap, id)
 }
 
 /// The review stage of an item that has not reached its review: not reached yet, or `–` when no
@@ -885,8 +881,9 @@ fn next_step(snap: &Snapshot, item: &MergeItem) -> Option<Next> {
         _ if !changes && !snap.rounds_spent(&item.issue_id) => None,
         _ => {
             let max = snap.review_max_rounds;
-            let limit = snap.rounds_spent(&item.issue_id)
-                || max > 0 && review_round(snap, &item.issue_id).map_or(spent, |r| r >= i64::from(max));
+            let last_round =
+                max > 0 && review_round(snap, &item.issue_id).map_or(spent, |r| r >= i64::from(max));
+            let limit = snap.rounds_spent(&item.issue_id) || snap.review_asked(&item.issue_id) && last_round;
             Some(if limit {
                 // r alone would only be refused
                 Next::Raise(snap.raise_rounds_step())

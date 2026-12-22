@@ -202,6 +202,7 @@ fn changes(state: Option<RunState>) -> Snapshot {
         Some("review asks for changes on feat/asf-2:\n- x"),
         "2026-11-06T11:40:00Z",
     )];
+    s.review_required = true;
     s.review_max_rounds = 3;
     s.derive();
     s
