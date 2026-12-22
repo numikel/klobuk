@@ -88,7 +88,7 @@ const EDITABLE: &[(&str, &str)] = &[
     ),
     (
         "gate.max_rounds",
-        "send-backs to the worker for a gate failure or a rebase conflict per item before the human decides (0: never send back; stored as [merge] gate_max_rounds)",
+        "send-backs to the worker for a gate failure, a broken commit rule or a rebase conflict per item before the human decides (0: never send back; stored as [merge] gate_max_rounds)",
     ),
     (
         "merge.target",
@@ -486,7 +486,7 @@ const FIELDS: &[ConfigField] = &[
         label: "Gate fix rounds",
         group: ConfigGroup::Flow,
         kind: FieldKind::Number,
-        help: "send-backs of a failed gate or conflict",
+        help: "send-backs: gate, commit rule or conflict",
     },
     ConfigField {
         key: "merge.target",

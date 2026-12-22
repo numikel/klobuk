@@ -405,14 +405,15 @@ fn added_commits_are_the_branchs_own_without_merges_and_what_they_bring_in() {
     assert!(git(&root, &["rev-parse", "HEAD"]).starts_with(&found[1].hash));
 }
 
-/// The way the file a sent-back worker reads says to reword a commit that is not the newest one.
+/// The way the file a sent-back worker reads says to reword commits: a marker for each, then one rebase.
 #[test]
-fn an_older_commit_is_reworded_without_an_editor() {
+fn older_commits_and_the_newest_are_reworded_in_one_rebase_without_an_editor() {
     let (_d, root) = repo();
     git(&root, &["checkout", "-q", "-b", "lane"]);
-    commit_file(&root, "c.txt", "c\n", "bad subject");
-    commit_file(&root, "d.txt", "d\n", "feat: keep me");
-    // a merge after the commit to reword stays a merge
+    commit_file(&root, "c.txt", "c\n", "bad first");
+    commit_file(&root, "d.txt", "d\n", "bad second");
+    commit_file(&root, "f.txt", "f\n", "feat: keep me");
+    // a merge after the commits to reword stays a merge
     git(&root, &["checkout", "-q", "-b", "other", "main"]);
     commit_file(&root, "other.txt", "o\n", "work of another branch");
     git(&root, &["checkout", "-q", "lane"]);
@@ -420,23 +421,34 @@ fn an_older_commit_is_reworded_without_an_editor() {
         &root,
         &["merge", "-q", "--no-ff", "other", "-m", "Merge the other branch"],
     );
-    let hash = GitCli.added_commits(&root, "main").unwrap()[0].hash.clone();
+    commit_file(&root, "g.txt", "g\n", "bad newest");
+    let bad: Vec<String> = GitCli
+        .added_commits(&root, "main")
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.subject.starts_with("bad"))
+        .map(|c| c.hash)
+        .collect();
+    assert_eq!(bad.len(), 3);
 
-    let marker = format!("amend! {hash}");
-    git(
-        &root,
-        &[
-            "commit",
-            "-q",
-            "--allow-empty",
-            "--only",
-            "-m",
-            &marker,
-            "-m",
-            "feat: reworded",
-        ],
-    );
-    let before = format!("{hash}~1");
+    for (n, hash) in bad.iter().enumerate() {
+        let marker = format!("amend! {hash}");
+        let message = format!("feat: reworded {n}");
+        git(
+            &root,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--only",
+                "-m",
+                &marker,
+                "-m",
+                &message,
+            ],
+        );
+    }
+    let before = format!("{}~1", bad[0]);
     git(
         &root,
         &[
@@ -450,17 +462,27 @@ fn an_older_commit_is_reworded_without_an_editor() {
             &before,
         ],
     );
+
     assert_eq!(
         git(&root, &["rev-list", "--count", "--merges", "main..HEAD"]),
         "1"
     );
-
     let subjects: Vec<String> = GitCli
         .added_commits(&root, "main")
         .unwrap()
         .into_iter()
         .map(|c| c.subject)
         .collect();
-    assert_eq!(subjects, ["feat: reworded", "feat: keep me"]);
-    assert!(root.join("c.txt").exists() && root.join("d.txt").exists());
+    assert_eq!(
+        subjects,
+        [
+            "feat: reworded 0",
+            "feat: reworded 1",
+            "feat: keep me",
+            "feat: reworded 2"
+        ]
+    );
+    for name in ["c.txt", "d.txt", "f.txt", "g.txt", "other.txt"] {
+        assert!(root.join(name).exists(), "{name}");
+    }
 }

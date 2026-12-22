@@ -3551,7 +3551,7 @@ fn a_broken_commit_rule_goes_back_to_the_worker_like_a_failed_gate() {
         "# Commit rule failure 1",
         "max_subject_chars allows 14",
         "amend! <hash>",
-        "rebase -i --autosquash --rebase-merges <hash>~1",
+        "rebase -i --autosquash --rebase-merges <oldest hash>~1",
     ] {
         assert!(file.contains(part), "{part}: {file}");
     }
@@ -3576,4 +3576,84 @@ fn a_failed_gate_and_a_broken_commit_rule_go_back_together() {
     for part in ["max_subject_chars allows 14", "a gate failed", "fix missing"] {
         assert!(file.contains(part), "{part}: {file}");
     }
+}
+
+/// Follows the send-back file with several bad commits, the newest one included: the commands it gives
+/// must leave a branch that passes the next verification.
+#[test]
+fn the_reword_advice_works_for_several_commits_in_one_go() {
+    let f = setup();
+    turn_commit_rules_on(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    commit_in(&wt(&f), "src/one.rs", "");
+    commit_in(&wt(&f), "src/two.rs", "");
+    worker_finishes(&f);
+    fake(&f)
+        .script(serde_json::json!({ "info": [{"state": "idle"}] }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "working", "{res}");
+    let file =
+        std::fs::read_to_string(wt(&f).join(".factory/runs").join(&f.issue).join("gate-1.md")).unwrap();
+    for part in [
+        "for every commit named above, the newest included",
+        "`git commit --allow-empty --only -m \"amend! <hash>\" -m \"<the whole new message>\"`",
+        "Only then, once",
+        "`git -c sequence.editor=true rebase -i --autosquash --rebase-merges <oldest hash>~1`",
+    ] {
+        assert!(file.contains(part), "{part}: {file}");
+    }
+
+    // the hashes as the file lists them, oldest first, each commit once
+    let mut hashes: Vec<&str> = Vec::new();
+    for line in file.lines().filter_map(|l| l.strip_prefix("commit ")) {
+        let hash = line.split(' ').next().unwrap();
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+    assert_eq!(hashes.len(), 3, "{file}");
+    let run = |args: &[&str]| {
+        let mut full = vec!["-c", "user.name=w", "-c", "user.email=w@x"];
+        full.extend_from_slice(args);
+        git(&wt(&f), &full);
+    };
+    for (n, hash) in hashes.iter().enumerate() {
+        let marker = format!("amend! {hash}");
+        let message = format!("feat: step {n}");
+        run(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--only",
+            "-m",
+            &marker,
+            "-m",
+            &message,
+        ]);
+    }
+    let oldest = format!("{}~1", hashes[0]);
+    run(&[
+        "-c",
+        "sequence.editor=true",
+        "rebase",
+        "-q",
+        "-i",
+        "--autosquash",
+        "--rebase-merges",
+        &oldest,
+    ]);
+
+    let report = wt(&f).join(".factory/runs").join(&f.issue).join("report.md");
+    f.repo.ok(&[
+        "--lane",
+        &f.issue,
+        "issue",
+        "finish",
+        &f.issue,
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
 }
