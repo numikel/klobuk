@@ -114,6 +114,24 @@ str_enum!(CommentType, "comment type", {
     Blocker => "BLOCKER", Status => "STATUS", Fyi => "FYI",
 });
 
+/// How a reviewer settled one acceptance criterion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckKind {
+    Read,
+    Ran,
+    NotRun,
+    Failing,
+}
+
+/// The reviewer's result for one criterion: `detail` is the command(s) it ran, or why it ran none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub kind: CheckKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
     pub text: String,
