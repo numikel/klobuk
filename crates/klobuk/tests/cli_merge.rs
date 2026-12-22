@@ -496,6 +496,79 @@ fn a_gate_blocker_of_an_item_without_review_rounds_left_names_the_raise_before_t
 }
 
 #[test]
+fn an_approved_item_fails_at_once_when_the_dirty_main_checkout_is_on_another_branch() {
+    let f = reviewing();
+    git(f.repo.path(), &["checkout", "-q", "-b", "scratch"]);
+    std::fs::write(f.repo.path().join("src/lib.rs"), "dirty\n").unwrap();
+    decide_as(&f, &review_id(&f), "approve");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "failed", "{res}");
+    let error = res["items"][0]["last_error"].as_str().unwrap();
+    assert!(error.contains("main checkout is on `scratch`"), "{error}");
+    assert!(events_of(&f, "merge.parked").is_empty());
+}
+
+/// `blocking_dirty` reads quoted paths, so a factory file with such a name blocks the fast-forward:
+/// the park has to agree with it, and name the file as it is called.
+#[test]
+fn a_dirty_factory_file_with_a_quoted_name_parks_once_and_moves_nothing() {
+    let f = reviewing();
+    let names = [
+        ".factory/methodologies/mine/my prompt.md",
+        ".factory/methodologies/mine/za\u{17c}\u{f3}\u{142}\u{107}.md",
+    ];
+    for name in names {
+        commit_in(f.repo.path(), name, "one\n");
+    }
+    decide_as(&f, &review_id(&f), "approve");
+    for name in names {
+        std::fs::write(f.repo.path().join(name), "two\n").unwrap();
+    }
+    f.repo.ok(&["merge", "tick", "--once"]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let moves = events_of(&f, "merge.state").len();
+    for _ in 0..3 {
+        f.repo.ok(&["merge", "tick", "--once"]);
+    }
+    assert_eq!(events_of(&f, "merge.state").len(), moves);
+    assert!(events_of(&f, "merge.unparked").is_empty());
+    let parked = events_of(&f, "merge.parked");
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0].payload["files"], serde_json::json!(names));
+
+    git(f.repo.path(), &["checkout", "--", ".factory/methodologies"]);
+    // the commits above moved main, so the item is first rebased and gated again
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "queued", "{res}");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+}
+
+/// The limit can be lowered below the rounds already used: the advice must still be enough.
+#[test]
+fn the_blocker_at_the_round_limit_names_a_limit_that_lets_the_retry_through() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    lose_the_worker(&f);
+    set_config(&f, "required = true", "required = true\nmax_rounds = 3");
+    for round in 1..=2 {
+        decide_as(&f, &rid, &format!("changes:\n- round {round}"));
+        f.repo.ok(&["merge", "tick", "--once"]);
+        f.repo.ok(&["merge", "retry", &f.issue]);
+        if round == 1 {
+            f.repo.ok(&["merge", "tick", "--once"]);
+        }
+    }
+    set_config(&f, "max_rounds = 3", "max_rounds = 1");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let blocker = last_blocker(&f);
+    assert!(
+        blocker.contains("klobuk config set review.max_rounds 3"),
+        "{blocker}"
+    );
+}
+
+#[test]
 fn retry_with_used_up_review_rounds_is_refused_before_any_gate() {
     let f = reviewing();
     let rid = review_id(&f);

@@ -1331,6 +1331,20 @@ fn integrate(
     if ctx.config.merge.target == "github" {
         return open_pr(ctx, item, run, wt, mode);
     }
+    // before the look for dirty files: on another branch they are not changes of main
+    match vcs.current_branch(&ctx.root) {
+        Ok(b) if b == default_branch => {}
+        Ok(b) => {
+            return fail(
+                ctx,
+                item,
+                MergeState::Failed,
+                format!("main checkout is on `{b}`, expected `{default_branch}`"),
+                None,
+            )
+        }
+        Err(e) => return fail(ctx, item, MergeState::Failed, e.to_string(), None),
+    }
     // looked at before `merging`, so that a parked item does not move on every tick
     if park_if_dirty {
         let dirty = dirty_main(ctx, &item.branch);
@@ -1349,23 +1363,10 @@ fn integrate(
             ..MergePatch::default()
         },
     )?;
-    match vcs.current_branch(&ctx.root) {
-        Ok(b) if b == default_branch => {}
-        Ok(b) => {
-            return fail(
-                ctx,
-                item,
-                MergeState::Failed,
-                format!("main checkout is on `{b}`, expected `{default_branch}`"),
-                None,
-            )
-        }
-        Err(e) => return fail(ctx, item, MergeState::Failed, e.to_string(), None),
-    }
     let new_head = match vcs.ff_merge(&ctx.root, &item.branch) {
         Ok(h) => h,
         // the checkout got dirty between the look above and the fast-forward
-        Err(VcsError::Dirty(files)) if park_if_dirty => return park(ctx, item, &files),
+        Err(VcsError::Dirty(_)) if park_if_dirty => return park(ctx, item, &dirty_main(ctx, &item.branch)),
         Err(e) => {
             // main moved on after the rebase (another item merged first): nothing is wrong with the
             // branch, so it goes back to the queue to be rebased and gated again
@@ -1385,15 +1386,26 @@ fn integrate(
 }
 
 /// The uncommitted files that would stop the fast-forward of `branch`, by the rule of `ff_merge`:
-/// every changed tracked file outside `.factory/`, else those the branch changes too. A check that
+/// every changed tracked file outside `.factory/`, else those the branch changes too. `ff_merge` reads
+/// status lines, where git quotes some names (a space, non-ASCII), so a quoted `.factory/` file counts. A check that
 /// fails finds nothing, and the fast-forward then says what is wrong.
 fn dirty_main(ctx: &Ctx, branch: &str) -> Vec<String> {
     let factory = format!("{FACTORY_DIR}/");
+    let status = GitCli.status_porcelain(&ctx.root).unwrap_or_default();
+    // the same test as in `ff_merge`, on the line that names `path`, alone or as one side of a rename
+    let exempt = |path: &str| {
+        status.iter().filter_map(|l| l.get(3..)).any(|shown| {
+            shown.starts_with(&factory)
+                && (shown == path
+                    || shown.starts_with(&format!("{path} -> "))
+                    || shown.ends_with(&format!(" -> {path}")))
+        })
+    };
     let outside: Vec<String> = crate::git::uncommitted_tracked(&ctx.root)
         .unwrap_or_default()
         .into_iter()
         .map(|c| c.path)
-        .filter(|p| !p.starts_with(&factory))
+        .filter(|p| !(p.starts_with(&factory) && exempt(p)))
         .collect();
     if !outside.is_empty() {
         return outside;
@@ -1682,7 +1694,7 @@ fn enter_review(ctx: &Ctx, item: &MergeItem, run: &Option<Run>) -> Result<MergeI
                 "{msg}.\n\nPlease decide: fix the findings in the worktree and raise `review.max_rounds` \
                  (`klobuk config set review.max_rounds {}`) before `klobuk merge retry {}`, or merge by hand, or \
                  `klobuk merge skip {}`.",
-                max + 1,
+                rounds + 1,
                 item.issue_id,
                 item.issue_id
             ),

@@ -530,7 +530,7 @@ fn spent(snap: &Snapshot, need: &Need) -> bool {
 /// What the end of a NEEDS YOU row offers, and the line under a row that no single key settles.
 fn row_step(snap: &Snapshot, need: &Need) -> (String, Option<String>) {
     if need.is_parked() {
-        let step = format!("{PARKED_ADVICE}; the next tick merges it");
+        let step = format!("{PARKED_ADVICE}; the next tick goes on with the merge");
         ("Enter open".into(), Some(step))
     } else if spent(snap, need) {
         ("raise limit".into(), Some(snap.raise_rounds_step()))
