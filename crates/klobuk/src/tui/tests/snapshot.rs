@@ -676,6 +676,13 @@ fn a_session_restored_without_the_factory_settings_is_loaded_as_restarted() {
         let s = load_snapshot(&ctx, Some(&rt), &BTreeMap::new(), &RuntimeState::default()).unwrap();
         assert_eq!(s.restarted.contains(&a), restarted, "{:?}", rt.argv);
     }
+    // the store is read more often than the runtime is probed: the word must not flip back
+    let found = load_snapshot(&ctx, Some(&rt), &BTreeMap::new(), &RuntimeState::default()).unwrap();
+    let skipped = load_snapshot(&ctx, None, &BTreeMap::new(), &found.runtime_state()).unwrap();
+    assert!(skipped.restarted.contains(&a));
+    rt.argv = vec!["claude", "--settings", "s.json"];
+    let healthy = load_snapshot(&ctx, Some(&rt), &BTreeMap::new(), &skipped.runtime_state()).unwrap();
+    assert!(!healthy.restarted.contains(&a));
 }
 
 #[test]

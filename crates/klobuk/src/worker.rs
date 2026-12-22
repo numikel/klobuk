@@ -14,6 +14,7 @@ use klobuk_core::config::{GateWhen, SelfTest};
 use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::*;
+use klobuk_store::serve_pulse;
 use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
 use klobuk_vcs::{run_gates, GitCli};
 use serde::{Deserialize, Serialize};
@@ -449,13 +450,18 @@ pub(crate) fn is_marked_silent(root: &Path, run: &Run) -> bool {
     silent_for(root, run).is_some_and(|age| age >= SILENT_SHOWN_S)
 }
 
-/// What a command says when the pane it would send to is not there.
-/// Event: klobuk is about to reopen a session that runs without the factory settings; `{reason}`.
+/// Event: klobuk is about to reopen a session that runs without the factory settings;
+/// `{reason, session_id, go_on, pid}`, enough for a loop started anew to take it up.
 pub(crate) const REOPENING: &str = "run.reopening";
 /// Event: that session runs with the factory settings again; `{reason, session_id, go_on}`.
 pub(crate) const REOPENED: &str = "run.reopened";
 /// Event: the reopened session was told to go on, or needs no telling; written before the send.
 pub(crate) const GO_ON: &str = "run.go_on";
+
+/// Event: a reopening that could not be done; `{reason}`.
+pub(crate) const REOPEN_FAILED: &str = "run.reopen_failed";
+/// Event: what the cost a reopened session reports is short of the stored one; `{usd}`.
+pub(crate) const COST_OFFSET: &str = "run.cost_offset";
 
 const RESTORED: &str = "the session runs without the factory settings (restored after a restart)";
 
@@ -502,15 +508,45 @@ pub(crate) fn restored_session(lines: &[Vec<String>]) -> Option<Option<String>> 
     })
 }
 
-/// Whether klobuk is reopening the session of `run` right now.
-pub(crate) fn is_reopening(store: &impl IssueStore, run: &Run) -> Result<bool, AppError> {
+/// The `REOPENING` event of `run` that neither `REOPENED` nor `REOPEN_FAILED` has ended.
+fn unfinished_reopening(store: &impl IssueStore, run: &Run) -> Result<Option<Event>, AppError> {
     let Some(began) = store.last_run_event(&run.id, REOPENING)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let ended = store
-        .last_run_event(&run.id, REOPENED)?
-        .is_some_and(|e| e.seq > began.seq);
-    Ok(!ended && !run.state.is_terminal() && age_s(&began.ts).is_some_and(|a| a < REOPENING_STALE_S))
+    for end in [REOPENED, REOPEN_FAILED] {
+        if store
+            .last_run_event(&run.id, end)?
+            .is_some_and(|e| e.seq > began.seq)
+        {
+            return Ok(None);
+        }
+    }
+    Ok((!run.state.is_terminal()).then_some(began))
+}
+
+/// Whether a reopening of `run` has begun and not ended, carried out or cut off.
+pub(crate) fn is_unfinished(store: &impl IssueStore, run: &Run) -> Result<bool, AppError> {
+    Ok(unfinished_reopening(store, run)?.is_some())
+}
+
+/// Whether a process is reopening the session of `run` right now.
+fn is_reopening(store: &impl IssueStore, run: &Run) -> Result<bool, AppError> {
+    Ok(unfinished_reopening(store, run)?.is_some_and(|began| {
+        let gone = began.payload["pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .is_some_and(|p| serve_pulse::pid_alive(p) == Some(false));
+        !gone && age_s(&began.ts).is_some_and(|a| a < REOPENING_STALE_S)
+    }))
+}
+
+/// What a look at an unfinished reopening found.
+enum TakenUp {
+    /// Nothing to finish here: the pane is judged like any other.
+    No,
+    /// The pane cannot be looked at now.
+    Later,
+    Done(Box<Result<Run, String>>),
 }
 
 /// The prompt of a reopened session that was in the middle of its work.
@@ -527,6 +563,7 @@ fn go_on_text(reviewer: bool) -> String {
     )
 }
 
+/// What a command says when the pane it would send to is not there.
 fn not_delivered(id: &IssueId, e: RuntimeError) -> AppError {
     match e {
         RuntimeError::NotFound(why) => AppError::new(
@@ -2784,27 +2821,39 @@ impl<'a> Worker<'a> {
     }
 
     /// The run and pane that something is about to be typed into: a session without the factory
-    /// settings is reopened first. No prompt to go on follows, as what is typed takes its place.
+    /// settings is reopened first. The caller says [`Worker::told`] once its text has gone out, else
+    /// the loop tells the worker to carry on. A reopening that fails ends as it does in the loop.
     fn guarded(&self, run: Run) -> Result<(Run, AgentHandle), AppError> {
         let h = Self::handle(&run)?;
-        let Some(session) = self.restored(&run, &h)? else {
-            return Ok((run, h));
-        };
         if is_reopening(&self.ctx.store, &run)? {
             return Err(AppError::conflict(format!(
                 "the session of {} is being reopened after a restart; send it again in a moment",
                 run.issue_id
             )));
         }
-        let id = run.issue_id.clone();
-        let run = self.reopen_session(&run, session, false)?.map_err(|e| {
-            AppError::new(
-                ErrorCode::Blocked,
-                format!("the session of {id} could not be reopened: {e}"),
-            )
-        })?;
-        let h = Self::handle(&run)?;
-        Ok((run, h))
+        let Some(session) = self.restored(&run, &h)? else {
+            return Ok((run, h));
+        };
+        let go_on = run.state != RunState::OverBudget && !self.waits_for_owner(&run)?;
+        match self.reopen_session(&run, session, go_on)? {
+            Ok(run) => {
+                let h = Self::handle(&run)?;
+                Ok((run, h))
+            }
+            Err(e) => {
+                let issue = self.ctx.store.get_issue(&run.issue_id)?;
+                // a run that has finished, or waits for verification, is not failed for it
+                if let Some(issue) = issue.filter(|i| i.status != Status::InReview) {
+                    if !run.state.is_terminal() {
+                        self.give_up_reopening(&run, &issue, &e)?;
+                    }
+                }
+                Err(AppError::new(
+                    ErrorCode::Blocked,
+                    format!("the session of {} could not be reopened: {e}", run.issue_id),
+                ))
+            }
+        }
     }
 
     /// Whether `run` stopped to wait for the owner: its question stays open and it is told nothing.
@@ -2826,17 +2875,28 @@ impl<'a> Worker<'a> {
         session: String,
         go_on: bool,
     ) -> Result<Result<Run, String>, AppError> {
+        self.run_event(
+            REOPENING,
+            run,
+            json!({ "reason": RESTORED, "session_id": session, "go_on": go_on, "pid": std::process::id() }),
+        )?;
+        let outcome = self.resume_in_new_workspace(run, &session)?;
+        self.end_reopening(run, &session, go_on, outcome)
+    }
+
+    fn run_event(&self, kind: &str, run: &Run, payload: serde_json::Value) -> Result<(), AppError> {
+        self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload,
+        })?;
+        Ok(())
+    }
+
+    fn resume_in_new_workspace(&self, run: &Run, session: &str) -> Result<Result<(), String>, AppError> {
         let store = &self.ctx.store;
-        let event = |kind: &str, payload: serde_json::Value| {
-            store.append_event(&NewEvent {
-                kind: kind.into(),
-                issue_id: Some(run.issue_id.clone()),
-                run_id: Some(run.id.clone()),
-                actor: Some(LANE_ORCHESTRATOR.into()),
-                payload,
-            })
-        };
-        event(REOPENING, json!({ "reason": RESTORED }))?;
         let issue = store
             .get_issue(&run.issue_id)?
             .ok_or_else(|| AppError::not_found("issue of run"))?;
@@ -2870,7 +2930,7 @@ impl<'a> Worker<'a> {
                 self.ctx.config.worker.model.clone()
             },
             kick: String::new(),
-            resume: Some(session.clone()),
+            resume: Some(session.to_string()),
             reviewer,
         };
         if let Some(ws) = &run.workspace_id {
@@ -2885,28 +2945,128 @@ impl<'a> Worker<'a> {
             Err(e) => return Ok(Err(e.message)),
         };
         if let Err(e) = self.start_and_await(&pane.start, &pane.handle) {
+            // a session left behind would pass for a healthy one and take what is typed next
+            let _ = self.rt.close_workspace(&pane.handle.workspace_id);
             return Ok(Err(e.to_string()));
         }
-        let screen = self.rt.read_visible(&pane.handle).unwrap_or_default();
-        if RESUME_DIALOGS.iter().any(|d| screen.contains(d)) {
-            return Ok(Err("Claude Code asks how to resume the conversation".into()));
+        Ok(Ok(()))
+    }
+
+    /// Records how a reopening ended. A session that asks how to resume is closed: it cannot be used.
+    fn end_reopening(
+        &self,
+        run: &Run,
+        session: &str,
+        go_on: bool,
+        outcome: Result<(), String>,
+    ) -> Result<Result<Run, String>, AppError> {
+        let now = self.ctx.store.get_run(&run.id)?.unwrap_or_else(|| run.clone());
+        let outcome = outcome.and_then(|()| {
+            let h = Self::handle(&now).map_err(|e| e.message)?;
+            let screen = self.rt.read_visible(&h).unwrap_or_default();
+            if RESUME_DIALOGS.iter().any(|d| screen.contains(d)) {
+                let _ = self.rt.close_workspace(&h.workspace_id);
+                return Err("Claude Code asks how to resume the conversation".into());
+            }
+            Ok(())
+        });
+        if let Err(e) = outcome {
+            self.run_event(REOPEN_FAILED, run, json!({ "reason": e }))?;
+            return Ok(Err(e));
         }
         // the signs of the old process: the new one is judged by its own
         let dir = report_dir(&self.ctx.root, &run.issue_id);
         for name in ["alive", "silent"] {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        event(
+        self.run_event(
             REOPENED,
+            run,
             json!({ "reason": RESTORED, "session_id": session, "go_on": go_on }),
         )?;
-        Ok(Ok(store.update_run(
+        Ok(Ok(self.ctx.store.update_run(
             &run.id,
             &RunPatch {
                 last_seen_at: Some(now_rfc3339()),
                 ..RunPatch::default()
             },
         )?))
+    }
+
+    /// A reopening whose process is gone (the loop was stopped in the middle of it) is finished: a new
+    /// session that is up is taken as it is, and one that never came is started.
+    fn take_up(&self, run: &Run, h: &AgentHandle) -> Result<TakenUp, AppError> {
+        let Some(began) = unfinished_reopening(&self.ctx.store, run)? else {
+            return Ok(TakenUp::No);
+        };
+        let session = began.payload["session_id"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| run.claude_session_id.clone());
+        let Some(session) = session else {
+            return Ok(TakenUp::No);
+        };
+        let go_on = began.payload["go_on"] == true && !self.waits_for_owner(run)?;
+        let session_gone = match self.rt.command_lines(h) {
+            Ok(lines) if shows_settings(&lines) => {
+                return Ok(TakenUp::Done(Box::new(self.end_reopening(
+                    run,
+                    &session,
+                    go_on,
+                    Ok(()),
+                )?)));
+            }
+            Ok(lines) => claude_lines(&lines).next().is_none(),
+            Err(RuntimeError::NotFound(_)) if self.rt.health().is_ok() => true,
+            Err(_) => return Ok(TakenUp::Later),
+        };
+        if !session_gone {
+            return Ok(TakenUp::No);
+        }
+        Ok(TakenUp::Done(Box::new(self.reopen_session(run, session, go_on)?)))
+    }
+
+    /// The run whose session could not be reopened fails with the reason, as a lost one does. `None`
+    /// for a run that is not given up on: a fresh start would spend again, so it stays for the owner.
+    fn give_up_reopening(&self, run: &Run, issue: &Issue, e: &str) -> Result<Option<Transition>, AppError> {
+        // the reopening may have given the run a new workspace
+        let run = &self.ctx.store.get_run(&run.id)?.unwrap_or_else(|| run.clone());
+        if !self.may_be_lost(run)? {
+            self.blocker(
+                run,
+                format!(
+                    "{RESTORED} and could not be reopened: {e}. Run {} stays {}; end it with \
+                     `klobuk run abort {}`.",
+                    run.id, run.state, run.issue_id
+                ),
+            )?;
+            return Ok(None);
+        }
+        let why = format!(
+            "{RESTORED} and could not be reopened: {e}; start the issue again to go on from its branch"
+        );
+        Ok(Some(self.lose_run(run, issue, &why)?))
+    }
+
+    /// Whether the reopened worker of `run` still has to be told to carry on.
+    fn go_on_due(&self, run: &Run) -> Result<bool, AppError> {
+        let Some(reopened) = self.ctx.store.last_run_event(&run.id, REOPENED)? else {
+            return Ok(false);
+        };
+        Ok(reopened.payload["go_on"] == true
+            && self
+                .ctx
+                .store
+                .last_run_event(&run.id, GO_ON)?
+                .is_none_or(|e| e.seq < reopened.seq))
+    }
+
+    /// Something else was typed into the reopened session, or is held for it: no prompt to go on.
+    fn told(&self, run: &Run) -> Result<(), AppError> {
+        if self.go_on_due(run)? {
+            self.run_event(GO_ON, run, json!({ "sent": false }))?;
+        }
+        Ok(())
     }
 
     /// A run whose session was restored without the factory settings is reopened, and a reopened worker
@@ -2935,43 +3095,29 @@ impl<'a> Worker<'a> {
         };
         let mut transitions = Vec::new();
         let mut run = run.clone();
-        if let Some(session) = self.restored(&run, h)? {
-            let go_on = run.state != RunState::OverBudget && !self.waits_for_owner(&run)?;
-            run = match self.reopen_session(&run, session, go_on)? {
-                Ok(run) => run,
-                Err(e) => {
-                    let why = format!(
-                        "{RESTORED} and could not be reopened: {e}; start the issue again to go on \
-                                 from its branch"
-                    );
-                    // the reopening may have given the run a new workspace
-                    let run = self.ctx.store.get_run(&run.id)?.unwrap_or(run);
-                    // a fresh start would spend again: the run stays stopped for the owner
-                    if !self.may_be_lost(&run)? {
-                        self.blocker(
-                            &run,
-                            format!(
-                                "{RESTORED} and could not be reopened: {e}. Run {} stays {}; end it with \
-                                 `klobuk run abort {}`.",
-                                run.id, run.state, run.issue_id
-                            ),
-                        )?;
-                        return Ok(Some(transitions));
-                    }
-                    return Ok(Some(vec![self.lose_run(&run, issue, &why)?]));
+        let reopening = match self.take_up(&run, h)? {
+            TakenUp::Done(outcome) => Some(*outcome),
+            TakenUp::Later => return Ok(Some(transitions)),
+            TakenUp::No => match self.restored(&run, h)? {
+                Some(session) => {
+                    let go_on = run.state != RunState::OverBudget && !self.waits_for_owner(&run)?;
+                    Some(self.reopen_session(&run, session, go_on)?)
                 }
-            };
-            transitions.push(transition(run.state, format!("{RESTORED}: reopened")));
-        }
-        let Some(reopened) = self.ctx.store.last_run_event(&run.id, REOPENED)? else {
-            return Ok(None);
+                None => None,
+            },
         };
-        let due = reopened.payload["go_on"] == true
-            && self
-                .ctx
-                .store
-                .last_run_event(&run.id, GO_ON)?
-                .is_none_or(|e| e.seq < reopened.seq);
+        match reopening {
+            Some(Ok(reopened)) => {
+                run = reopened;
+                transitions.push(transition(run.state, format!("{RESTORED}: reopened")));
+            }
+            Some(Err(e)) => {
+                transitions.extend(self.give_up_reopening(&run, issue, &e)?);
+                return Ok(Some(transitions));
+            }
+            None => {}
+        }
+        let due = self.go_on_due(&run)?;
         let done = |transitions: Vec<Transition>| (!transitions.is_empty()).then_some(transitions);
         if !due || run.state == RunState::OverBudget {
             return Ok(done(transitions));
@@ -2989,13 +3135,7 @@ impl<'a> Worker<'a> {
             return Ok(Some(transitions));
         }
         // written before the send: a crash in it must not turn into a prompt on every tick
-        self.ctx.store.append_event(&NewEvent {
-            kind: GO_ON.into(),
-            issue_id: Some(run.issue_id.clone()),
-            run_id: Some(run.id.clone()),
-            actor: Some(LANE_ORCHESTRATOR.into()),
-            payload: json!({ "sent": tell }),
-        })?;
+        self.run_event(GO_ON, &run, json!({ "sent": tell }))?;
         if tell {
             let text = go_on_text(issue.kind == IssueType::Review);
             match self.deliver(&run, &h, &text) {
@@ -3109,6 +3249,7 @@ impl<'a> Worker<'a> {
             return Ok(done);
         }
         self.send_text(&run, text)?;
+        self.told(&run)?;
         self.settle_answer(&run, asked.as_ref(), waiting, text)?;
         self.unblock(&run)
     }
@@ -3269,6 +3410,7 @@ impl<'a> Worker<'a> {
     pub fn send_back(&self, id: &IssueId, text: &str, why: &str) -> Result<Run, AppError> {
         let (run, h) = self.reachable(id)?;
         self.deliver(&run, &h, text)?;
+        self.told(&run)?;
         self.reopen(&run, why)
     }
 
@@ -3364,6 +3506,8 @@ impl<'a> Worker<'a> {
             Ok(run) => run,
             Err(e) => return Ok(Err(e.message)),
         };
+        // sent, or held by the event below: either way it is what the worker is told next
+        self.told(&sent)?;
         self.ctx
             .store
             .set_status(id, Status::InProgress, LANE_ORCHESTRATOR)?;
@@ -3793,6 +3937,7 @@ impl<'a> Worker<'a> {
             run = self.guarded(run)?.0;
         }
         self.send_text(&run, &text)?;
+        self.told(&run)?;
         self.unblock(&run)
     }
 
@@ -8159,6 +8304,135 @@ mod tests {
             let state = run_of(&fx, &run).state;
             let expected = if gone { RunState::Failed } else { RunState::Blocked };
             assert_eq!(state, expected, "gone: {gone}");
+        }
+    }
+
+    /// The id of a process that has ended: the loop that was killed in the middle of a reopening.
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("git")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn cut_off_reopening(fx: &Fx, run: &Run) {
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: REOPENING.into(),
+                issue_id: Some(run.issue_id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: None,
+                payload: json!({ "go_on": true, "session_id": SESSION, "pid": dead_pid() }),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_reopening_cut_off_by_a_restart_of_the_loop_is_taken_up() {
+        // killed after the new session was up, and killed between the close and the new session
+        for session_up in [true, false] {
+            let fx = fixture();
+            let run = started(&fx);
+            if !session_up {
+                fake(&fx)
+                    .close_workspace(run.workspace_id.as_deref().unwrap())
+                    .unwrap();
+            }
+            cut_off_reopening(&fx, &run);
+            if session_up {
+                // up and at an empty prompt, with nothing typed into it yet
+                fake(&fx)
+                    .script(json!({ "info": [{ "state": "idle" }] }))
+                    .unwrap();
+                fake(&fx).info(&Worker::handle(&run).unwrap()).unwrap();
+            }
+
+            tick_watch(&fx);
+            tick_watch(&fx);
+
+            let now = run_of(&fx, &run);
+            assert_eq!(
+                (now.state, now.attempt),
+                (RunState::Working, run.attempt),
+                "{session_up}"
+            );
+            assert_eq!(starts(&fx).len(), if session_up { 1 } else { 2 }, "{session_up}");
+            assert_eq!(go_ons(&fx).len(), 1, "{session_up}: {:?}", prompts(&fx));
+            assert!(!is_unfinished(&fx.ctx.store, &now).unwrap(), "{session_up}");
+        }
+    }
+
+    #[test]
+    fn a_reply_whose_reopening_fails_fails_the_run_and_types_nothing() {
+        for script in [
+            json!({ "start_agent": [{ "error": "not_ready" }] }),
+            json!({ "screen": "  Resume this conversation?\n  ❯ 1. Resume" }),
+        ] {
+            let fx = fixture();
+            let run = started(&fx);
+            restart(&fx, &run);
+            fake(&fx).script(script.clone()).unwrap();
+
+            let e = worker(&fx).reply(&run.issue_id, "blue").unwrap_err();
+            assert!(e.message.contains("could not be reopened"), "{}", e.message);
+            let now = run_of(&fx, &run);
+            assert_eq!(now.state, RunState::Failed, "{script}");
+            assert!(
+                now.exit_reason.unwrap().contains("could not be reopened"),
+                "{script}"
+            );
+            assert!(worker(&fx).reply(&run.issue_id, "blue").is_err(), "{script}");
+            // and there is no session left that could take the text
+            assert!(
+                worker(&fx).show(&run.issue_id).unwrap().agent.is_none(),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_reopening_leaves_no_session_behind_on_an_over_budget_run() {
+        let fx = fixture();
+        let run = started(&fx);
+        let patch = RunPatch {
+            state: Some(RunState::OverBudget),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&run.id, &patch).unwrap();
+        restart(&fx, &run);
+        fake(&fx)
+            .script(json!({ "screen": "  Resume this conversation?\n  ❯ 1. Resume" }))
+            .unwrap();
+        assert!(worker(&fx).reply(&run.issue_id, "blue").is_err());
+        assert!(worker(&fx).reply(&run.issue_id, "blue").is_err());
+        assert!(worker(&fx).show(&run.issue_id).unwrap().agent.is_none());
+        assert_eq!(run_of(&fx, &run).state, RunState::OverBudget);
+    }
+
+    #[test]
+    fn the_cost_of_a_reopened_session_goes_on_from_the_stored_one() {
+        // a killed process saved no total (starts at 0), an older one, or all of it
+        for (first, then, expected) in [
+            (0.0, 0.01, 1.28),
+            (1.0, 1.05, 1.32),
+            (1.27, 1.30, 1.30),
+            (1.29, 1.35, 1.35),
+        ] {
+            let fx = fixture();
+            let run = started(&fx);
+            restart(&fx, &run);
+            tick_watch(&fx);
+            for reported in [first, then] {
+                let input = json!({ "cost": { "total_cost_usd": reported } });
+                crate::commands::hook::status(&fx.ctx, &run_of(&fx, &run), &input).unwrap();
+            }
+            let cost = run_of(&fx, &run).cost_usd;
+            assert!((cost - expected).abs() < 1e-9, "{first} {then}: {cost}");
         }
     }
 

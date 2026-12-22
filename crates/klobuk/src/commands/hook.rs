@@ -19,7 +19,7 @@ use crate::output::{AppError, Rendered};
 use crate::tui::snapshot::unanswered_questions;
 use crate::worker::{
     dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, dialog_record, klobuk_cmd, note_alive,
-    open_dialog_questions, DialogRecord, DIALOG_RETURNED,
+    open_dialog_questions, DialogRecord, COST_OFFSET, DIALOG_RETURNED, REOPENING,
 };
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
@@ -622,8 +622,38 @@ fn running_tasks(input: &Value) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-fn status(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
-    let cost = input.pointer("/cost/total_cost_usd").and_then(Value::as_f64);
+/// The cost of the run when its session reports `reported`. A process that was killed saved no total
+/// (or an old one), so a reopened session counts from below the stored cost: the first status line after
+/// a reopening fixes what it is short of, and every later one adds that.
+fn since_reopening(ctx: &Ctx, run: &Run, reported: f64) -> Result<f64, AppError> {
+    let Some(began) = ctx.store.last_run_event(&run.id, REOPENING)? else {
+        return Ok(reported);
+    };
+    let known = ctx
+        .store
+        .last_run_event(&run.id, COST_OFFSET)?
+        .filter(|e| e.seq > began.seq)
+        .and_then(|e| e.payload["usd"].as_f64());
+    if let Some(offset) = known {
+        return Ok(reported + offset);
+    }
+    let offset = (run.cost_usd - reported).max(0.0);
+    ctx.store.append_event(&NewEvent {
+        kind: COST_OFFSET.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some("hook".into()),
+        payload: json!({ "usd": offset }),
+    })?;
+    Ok(reported + offset)
+}
+
+pub(crate) fn status(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
+    let cost = input
+        .pointer("/cost/total_cost_usd")
+        .and_then(Value::as_f64)
+        .map(|reported| since_reopening(ctx, run, reported))
+        .transpose()?;
     let inp = input
         .pointer("/context_window/total_input_tokens")
         .and_then(Value::as_i64);
