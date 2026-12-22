@@ -77,6 +77,7 @@ fn needs(snap: &Snapshot) -> Vec<Need> {
 
 mod agents;
 mod answer;
+mod asks;
 mod background;
 mod board;
 mod config;

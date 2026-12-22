@@ -5,6 +5,7 @@
 //! Confirmation and text input have no box: their prompt is the footer line, which `chrome.rs` draws.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use klobuk_core::*;
@@ -17,7 +18,7 @@ use ratatui::Frame;
 use super::app::{Action, View, TUI_STOP_REASON};
 use super::bindings::{b, footer_hints, Binding, Group, ModeKind, Slot, ANY};
 use super::chrome;
-use super::snapshot::{text_width, trunc, wrap_text, Snapshot};
+use super::snapshot::{text_width, trunc, wrap_text, HeldAsk, Snapshot};
 use super::theme::{Mark, Theme};
 use crate::worker::{
     dialog_step, has_previews, is_free_text, options, preview_footer_focused, DialogStep, SUBMIT_KEY,
@@ -36,6 +37,111 @@ pub enum InputTarget {
     StopReason,
 }
 
+/// The window of the questions klobuk holds for a worker: one question at a time, the answers handed
+/// over together. It keeps its own copy of the questions, so a refresh cannot move them under a key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asking {
+    pub id: IssueId,
+    asks: Vec<HeldAsk>,
+    /// The answers given so far; the next one is of `asks[answers.len()]`.
+    answers: Vec<String>,
+    cursor: usize,
+    ticked: BTreeSet<usize>,
+    /// The free text while it is typed.
+    text: Option<String>,
+}
+
+impl Asking {
+    /// `asks` is never empty (see `held_asks`).
+    pub fn new(id: IssueId, asks: Vec<HeldAsk>) -> Asking {
+        Asking {
+            id,
+            asks,
+            answers: Vec::new(),
+            cursor: 0,
+            ticked: BTreeSet::new(),
+            text: None,
+        }
+    }
+
+    fn current(&self) -> &HeldAsk {
+        &self.asks[self.answers.len()]
+    }
+
+    /// Takes `answer` for the current question; after the last one all of them go out.
+    fn take(mut self, answer: String) -> (Option<Mode>, Action) {
+        self.answers.push(answer);
+        if self.answers.len() < self.asks.len() {
+            self.cursor = 0;
+            self.ticked.clear();
+            self.text = None;
+            return (Some(Mode::Questions(self)), Action::None);
+        }
+        let answers = self.asks.iter().map(|a| a.id).zip(self.answers).collect();
+        (None, Action::AnswerHeld(self.id, answers))
+    }
+
+    fn key(mut self, key: KeyEvent) -> (Option<Mode>, Action) {
+        if let Some(mut buf) = self.text.take() {
+            return match key.code {
+                KeyCode::Esc => (Some(Mode::Questions(self)), Action::None),
+                KeyCode::Enter if !buf.trim().is_empty() => {
+                    let answer = buf.trim().to_string();
+                    self.take(answer)
+                }
+                _ => {
+                    edit_line(&mut buf, &key);
+                    self.text = Some(buf);
+                    (Some(Mode::Questions(self)), Action::None)
+                }
+            };
+        }
+        if is_chord(&key) {
+            return (Some(Mode::Questions(self)), Action::None);
+        }
+        let ask = self.current().clone();
+        let (multi, count) = (ask.multi, ask.options.len());
+        let mut chosen = None;
+        match key.code {
+            KeyCode::Esc => return (None, Action::None),
+            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(count.saturating_sub(1));
+            }
+            KeyCode::Char('t') => self.text = Some(String::new()),
+            KeyCode::Char(c @ '1'..='9') => {
+                let n = c as usize - '1' as usize;
+                if n < count {
+                    self.cursor = n;
+                    if !multi {
+                        chosen = Some(ask.options[n].0.clone());
+                    } else if !self.ticked.remove(&n) {
+                        self.ticked.insert(n);
+                    }
+                }
+            }
+            KeyCode::Char(' ') if multi && self.cursor < count => {
+                if !self.ticked.remove(&self.cursor) {
+                    self.ticked.insert(self.cursor);
+                }
+            }
+            KeyCode::Enter if multi => {
+                if !self.ticked.is_empty() {
+                    // the form Claude Code itself hands a multiSelect answer over in
+                    let labels: Vec<&str> = self.ticked.iter().map(|&n| ask.options[n].0.as_str()).collect();
+                    chosen = Some(labels.join(", "));
+                }
+            }
+            KeyCode::Enter => chosen = ask.options.get(self.cursor).map(|o| o.0.clone()),
+            _ => {}
+        }
+        match chosen {
+            Some(answer) => self.take(answer),
+            None => (Some(Mode::Questions(self)), Action::None),
+        }
+    }
+}
+
 /// One window on the overlay stack.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
@@ -46,6 +152,8 @@ pub enum Mode {
         buf: String,
         target: InputTarget,
     },
+    /// The questions klobuk holds itself: no pane is involved.
+    Questions(Asking),
     Confirm {
         what: String,
         action: Box<Action>,
@@ -161,6 +269,8 @@ impl Mode {
             Mode::Confirm { .. } => ModeKind::Confirm,
             Mode::Answer { text: None, .. } => ModeKind::Answer,
             Mode::Answer { text: Some(_), .. } => ModeKind::AnswerText,
+            Mode::Questions(a) if a.text.is_none() => ModeKind::Questions,
+            Mode::Questions(_) => ModeKind::QuestionsText,
             Mode::Comment { .. } => ModeKind::Comment,
             Mode::Help { .. } => ModeKind::Help,
             Mode::Gate { .. } => ModeKind::Gate,
@@ -385,6 +495,79 @@ pub const BINDINGS: &[Binding] = &[
         &[M::AnswerText],
         Slot::Hint,
     ),
+    // ---- Questions klobuk holds ----
+    b(
+        "j / k",
+        "move",
+        "move the highlight (arrows work too)",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
+        "1 - 9",
+        "pick",
+        "pick that option (several allowed: tick it)",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
+        "Space",
+        "tick",
+        "tick the highlighted option, where several are allowed",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
+        "Enter",
+        "answer",
+        "answer with the highlighted or the ticked options",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
+        "t",
+        "type",
+        "type an answer of your own",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
+        "Esc",
+        "close",
+        "close without sending anything",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
+        "Enter",
+        "answer",
+        "answer with the typed text",
+        Group::Window,
+        ANY,
+        &[M::QuestionsText],
+        Slot::Hint,
+    ),
+    b(
+        "Esc",
+        "back",
+        "go back to the options",
+        Group::Window,
+        ANY,
+        &[M::QuestionsText],
+        Slot::Hint,
+    ),
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -494,6 +677,7 @@ pub fn handle_key(mode: Mode, key: KeyEvent, scroll_max: u16) -> (Option<Mode>, 
             text,
             walk,
         } => handle_answer_key(key, id, screen, text, walk),
+        Mode::Questions(asking) => asking.key(key),
         Mode::Comment { comment, scroll } => {
             if key.code == KeyCode::Esc && !is_chord(&key) {
                 (None, Action::None)
@@ -756,6 +940,7 @@ pub fn render(frame: &mut Frame, s: &Screen, mode: &Mode) {
         } => {
             answer_overlay(frame, s.body, id, screen, text.as_deref(), walk, s.snap, s.theme);
         }
+        Mode::Questions(asking) => questions_overlay(frame, s.body, asking, s.snap, s.theme),
         Mode::Comment { comment, scroll } => {
             comment_modal(frame, s.body, comment, *scroll, s.theme, s.scroll_max);
         }
@@ -765,6 +950,78 @@ pub fn render(frame: &mut Frame, s: &Screen, mode: &Mode) {
         }
         Mode::Normal | Mode::Input { .. } | Mode::Confirm { .. } => {}
     }
+}
+
+/// One held question with its options and their descriptions. The list scrolls so that the
+/// highlighted option stays in view.
+fn questions_overlay(frame: &mut Frame, area: Rect, asking: &Asking, snap: &Snapshot, theme: &Theme) {
+    let popup = area.centered(Constraint::Max(104), Constraint::Length(24.min(area.height)));
+    let ask = asking.current();
+    let title = snap.issue(&asking.id).map(|i| i.title.as_str()).unwrap_or("");
+    let heading = format!(
+        " answer {} · question {} of {} · {title} ",
+        asking.id,
+        asking.answers.len() + 1,
+        asking.asks.len()
+    );
+    let block = Block::bordered()
+        .title(trunc(&heading, popup.width.saturating_sub(2) as usize))
+        .title_style(theme.bold())
+        .border_style(theme.accent());
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let [body, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let width = (body.width as usize).max(8);
+    let wrapped = |text: &str, indent: usize| -> Vec<String> {
+        wrap_text(text, width.saturating_sub(indent).max(1))
+            .into_iter()
+            .map(|l| format!("{:indent$}{}", "", plain(&l)))
+            .collect()
+    };
+    let mut lines = vec![Line::styled(plain(&ask.header), theme.bold())];
+    lines.extend(wrapped(&ask.question, 0).into_iter().map(Line::from));
+    lines.push(Line::default());
+    // the lines of the highlighted option, to keep them on screen
+    let mut at = (lines.len(), lines.len());
+    for (n, (label, description)) in ask.options.iter().enumerate() {
+        let here = n == asking.cursor;
+        let mark = if here { "▸" } else { " " };
+        let tick = match ask.multi {
+            true if asking.ticked.contains(&n) => "[x] ",
+            true => "[ ] ",
+            false => "",
+        };
+        let first = lines.len();
+        let row = format!("{mark} {tick}{} {label}", n + 1);
+        let style = if here { theme.accent() } else { theme.bold() };
+        lines.extend(wrapped(&row, 0).into_iter().map(|l| Line::styled(l, style)));
+        let text = wrapped(description, 4).into_iter();
+        lines.extend(text.map(|l| Line::styled(l, theme.dim())));
+        if here {
+            at = (first, lines.len());
+        }
+    }
+    let height = body.height as usize;
+    // the end of the option if it fits, never above its first line
+    let top = at.1.saturating_sub(height).min(at.0);
+    let shown: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    frame.render_widget(Paragraph::new(shown), body);
+    let row = match &asking.text {
+        Some(text) => {
+            // the end of the text, where the cursor is
+            let room = (foot.width as usize).saturating_sub(12);
+            let skip = text.chars().count().saturating_sub(room);
+            let tail: String = text.chars().skip(skip).collect();
+            Line::from(format!(" answer: {tail}▏"))
+        }
+        None if ask.multi => Line::styled(
+            " Space ticks an option · Enter sends the ticked ones",
+            theme.dim(),
+        ),
+        None => Line::styled(" t types an answer of your own", theme.dim()),
+    };
+    frame.render_widget(Paragraph::new(row), foot);
 }
 
 /// The Inbox modal: header line fixed on top, the wrapped body scrolling below it.

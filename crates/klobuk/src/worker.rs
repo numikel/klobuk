@@ -342,6 +342,8 @@ const HELD_FRESH_S: i64 = 60;
 pub(crate) struct HeldQuestion {
     pub id: i64,
     pub text: String,
+    /// What was asked, as `AskUserQuestion` gave it: header, options, `multiSelect`.
+    pub ask: serde_json::Value,
     pub answer: Option<Comment>,
 }
 
@@ -376,12 +378,15 @@ pub(crate) fn held_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<H
         .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
         .filter_map(serde_json::Value::as_i64)
         .collect();
-    let asked: BTreeMap<i64, String> = events
+    let asked: BTreeMap<i64, (String, serde_json::Value)> = events
         .iter()
         .filter(|e| e.kind == DIALOG_ASKED && e.run_id.as_ref() == Some(&run.id))
         .filter(|e| e.payload["mode"] == HELD)
         .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
-        .filter_map(|q| Some((q["id"].as_i64()?, q["text"].as_str()?.to_string())))
+        .filter_map(|q| {
+            let text = q["text"].as_str()?.to_string();
+            Some((q["id"].as_i64()?, (text, q["ask"].clone())))
+        })
         .filter(|(id, _)| !interrupted.contains(id))
         .collect();
     if asked.is_empty() {
@@ -391,9 +396,10 @@ pub(crate) fn held_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<H
     let delivered = delivered_answers(store, &run.issue_id)?;
     Ok(asked
         .into_iter()
-        .map(|(id, text)| HeldQuestion {
+        .map(|(id, (text, ask))| HeldQuestion {
             id,
             text,
+            ask,
             answer: answer_of(&comments, id).cloned(),
         })
         .filter(|q| q.answer.as_ref().is_none_or(|a| !delivered.contains(&a.id)))

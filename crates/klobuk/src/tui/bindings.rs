@@ -60,6 +60,10 @@ pub enum ModeKind {
     Answer,
     /// The answer overlay while a free-text reply is typed.
     AnswerText,
+    /// The window of the questions klobuk holds itself.
+    Questions,
+    /// The same while a free-text answer is typed.
+    QuestionsText,
     /// The full-comment modal of the Inbox.
     Comment,
     Help,
@@ -69,12 +73,14 @@ pub enum ModeKind {
 
 impl ModeKind {
     #[cfg(test)]
-    pub const ALL: [ModeKind; 8] = [
+    pub const ALL: [ModeKind; 10] = [
         ModeKind::Normal,
         ModeKind::Input,
         ModeKind::Confirm,
         ModeKind::Answer,
         ModeKind::AnswerText,
+        ModeKind::Questions,
+        ModeKind::QuestionsText,
         ModeKind::Comment,
         ModeKind::Help,
         ModeKind::Gate,
@@ -155,6 +161,8 @@ pub const EVERY_MODE: &[ModeKind] = &[
     ModeKind::Confirm,
     ModeKind::Answer,
     ModeKind::AnswerText,
+    ModeKind::Questions,
+    ModeKind::QuestionsText,
     ModeKind::Comment,
     ModeKind::Help,
     ModeKind::Gate,

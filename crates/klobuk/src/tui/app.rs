@@ -109,6 +109,8 @@ pub enum Action {
     Peek(IssueId),
     /// Post an ANSWER comment from the human that replies to QUESTION comment `.1` on the issue.
     Answer(IssueId, i64, String),
+    /// The answers to the questions klobuk holds: QUESTION comment and text, together.
+    AnswerHeld(IssueId, Vec<(i64, String)>),
     /// Rerun verification of the issue's run in the background (`klobuk run verify <id>`).
     Verify(IssueId),
     /// Re-queue the issue's failed or blocked merge item in the background (`klobuk merge retry <id>`).
@@ -334,7 +336,8 @@ impl App {
                 return Some(id.clone());
             }
         }
-        if self.view != View::Agents {
+        // neither does the window of held questions: the view behind it reads no pane either
+        if self.view != View::Agents || matches!(self.overlays.last(), Some(Mode::Questions(_))) {
             return None;
         }
         agents::selected_issue(&self.snap, &self.agents)
@@ -459,9 +462,35 @@ impl App {
         }
     }
 
+    fn question_window(&self, action: &Action) -> Option<Mode> {
+        let (id, question) = match action {
+            Action::OpenAnswer(id) => (id, None),
+            Action::OpenInput {
+                target: InputTarget::Reply(id),
+                ..
+            } => (id, None),
+            Action::OpenInput {
+                target: InputTarget::Answer(id, question),
+                ..
+            } => (id, Some(*question)),
+            _ => return None,
+        };
+        let asks = self.snap.held.get(id)?;
+        if question.is_some_and(|q| asks.iter().all(|a| a.id != q)) {
+            return None;
+        }
+        Some(Mode::Questions(overlays::Asking::new(id.clone(), asks.clone())))
+    }
+
     /// Carries out what a view or a window asked for inside the app and returns what is left for the
     /// event loop.
     fn dispatch(&mut self, action: Action) -> Action {
+        // every way to answer such a worker leads to the window of its questions: nothing may be typed
+        // into its pane
+        if let Some(window) = self.question_window(&action) {
+            self.overlays.push(window);
+            return Action::None;
+        }
         match action {
             Action::Status(text) => {
                 self.status = Some(text);

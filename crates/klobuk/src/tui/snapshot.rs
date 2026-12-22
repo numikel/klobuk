@@ -29,6 +29,7 @@ use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
+use crate::worker::held_questions;
 use crate::worker::{
     is_marked_silent, is_unfinished, open_dialog_questions, read_gate_live, restored_session, GateLive,
     FIX_SENT_BACK,
@@ -104,6 +105,8 @@ impl RuntimeState {
 /// Everything the TUI shows, loaded in one pass ([`load_snapshot`]).
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
+    /// The questions klobuk holds itself that still have no answer, per issue (`a` answers them).
+    pub held: BTreeMap<IssueId, Vec<HeldAsk>>,
     /// The recorded questions whose dialog returned without a choice for them.
     pub closed_dialogs: BTreeSet<i64>,
     /// The recorded question of each dialog a blocked worker shows now.
@@ -938,6 +941,46 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// One question klobuk holds for a worker, as its window shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldAsk {
+    /// The QUESTION comment the answer replies to.
+    pub id: i64,
+    pub header: String,
+    pub question: String,
+    /// Label and description of each option.
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
+}
+
+/// The unanswered held questions of `runs`.
+pub fn held_asks(store: &impl IssueStore, runs: &[Run]) -> Result<BTreeMap<IssueId, Vec<HeldAsk>>, AppError> {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let mut held = BTreeMap::new();
+    for run in runs {
+        let asks: Vec<HeldAsk> = held_questions(store, run)?
+            .into_iter()
+            .filter(|q| q.answer.is_none())
+            .map(|q| HeldAsk {
+                id: q.id,
+                header: text(&q.ask["header"]),
+                question: q.ask["question"].as_str().map_or(q.text, str::to_string),
+                options: q.ask["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| (text(&o["label"]), text(&o["description"])))
+                    .collect(),
+                multi: q.ask["multiSelect"] == true,
+            })
+            .collect();
+        if !asks.is_empty() {
+            held.insert(run.issue_id.clone(), asks);
+        }
+    }
+    Ok(held)
+}
+
 /// `a` on a row of an issue: the answer overlay for a blocked run; anything else says why not.
 pub fn answer_blocked(snap: &Snapshot, id: IssueId) -> Action {
     if snap.reply_need(&id).is_some() {
@@ -1257,6 +1300,7 @@ pub fn load_snapshot(
     // A failed check shows no warning: `klobuk repo doctor` says why.
     let uncommitted = uncommitted(&ctx.root, cfg, &issues).ok().flatten();
     let owner_asks = owner_asks(store, &runs)?;
+    let held = held_asks(store, &runs)?;
     let mut open_dialogs = BTreeMap::new();
     for run in &runs {
         let ids = open_dialog_questions(store, run)?;
@@ -1294,6 +1338,7 @@ pub fn load_snapshot(
         unix,
     );
     let mut snap = Snapshot {
+        held,
         closed_dialogs,
         restarted,
         restored_panes,

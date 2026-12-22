@@ -397,6 +397,18 @@ pub(crate) fn post_answer(
     Ok(format!("answered #{question} on {id}"))
 }
 
+/// Posts the answers of one question window, one [`post_answer`] each.
+pub(crate) fn post_answers(
+    store: &impl IssueStore,
+    id: &IssueId,
+    answers: &[(i64, String)],
+) -> Result<String, AppError> {
+    for (question, text) in answers {
+        post_answer(store, id, *question, text)?;
+    }
+    Ok(format!("answered {} question(s) on {id}", answers.len()))
+}
+
 /// The amount typed into the budget input: `14`, `14.5` or `$14.50`.
 pub(crate) fn parse_usd(typed: &str) -> Result<f64, AppError> {
     typed
@@ -431,6 +443,7 @@ fn execute(action: Action, ctx: &Ctx, worker: &Worker<'_>) -> Result<Option<Stri
         | Action::OpenGate(_)
         | Action::OpenOnBoard(_) => None,
         Action::Answer(id, question, text) => Some(post_answer(&ctx.store, &id, question, &text)?),
+        Action::AnswerHeld(id, answers) => Some(post_answers(&ctx.store, &id, &answers)?),
         Action::Focus(id) => {
             let run = worker.run_for(&id)?;
             if let (Some(pane), Some(name)) = (&run.pane_id, &run.agent_name) {
