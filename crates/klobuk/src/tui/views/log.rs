@@ -18,7 +18,8 @@ use klobuk_core::run::{ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 
 use crate::commands::config::display;
-use crate::commands::merge::GATES_REUSED;
+use crate::commands::merge::{GATES_REUSED, PARKED, UNPARKED};
+use crate::commands::repo::listed_first;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::{b, Binding, Group, Slot, HELP_MOVE, HELP_OPEN, NORMAL};
 use crate::tui::snapshot::{move_selection, offset_of, parse_time, text_width, trunc, Snapshot};
@@ -614,6 +615,15 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             "review skipped",
             &[some("this patch was approved before")],
         ),
+        PARKED => {
+            let files: Option<Vec<String>> = serde_json::from_value(e.payload["files"].clone()).ok();
+            said(
+                Sym::Needs,
+                "approved, waiting: main has uncommitted changes",
+                &[files.map(|f| listed_first(&f, 2))],
+            )
+        }
+        UNPARKED => said(Sym::Done, "main is clean again, the merge goes on", &[]),
         "merge.sent_back" => said(Sym::Review, "review verdict: changes", &[]),
         // a gate failure or a rebase conflict, sent to the worker: not a review verdict
         "run.fix_sent_back" => {

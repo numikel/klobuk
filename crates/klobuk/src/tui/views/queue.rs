@@ -22,7 +22,8 @@ use crate::commands::merge::GATES_REUSED;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::snapshot::{
-    age, first_line, fit, move_selection, parse_time, text_width, trunc, Snapshot, REVIEW_STARTED,
+    age, first_line, fit, move_selection, parked_reason, parse_time, text_width, trunc, Snapshot,
+    PARKED_ADVICE, REVIEW_STARTED,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -297,6 +298,9 @@ const REVIEW_EVENTS: [&str; 3] = [REVIEW_STARTED, "merge.review_approved", "merg
 /// spinner (drawn by the chrome) does.
 const RUNNING: &str = "⠋";
 
+/// What the review stage of a parked item says.
+pub(super) const APPROVE: &str = "approve";
+
 pub fn rows(snap: &Snapshot) -> usize {
     list(snap).len()
 }
@@ -493,6 +497,13 @@ pub fn stages(snap: &Snapshot, item: &MergeItem) -> [Stage; 5] {
             Pending,
             main,
         ],
+        MergeState::Reviewing if snap.parked_files(item).is_some() => [
+            done(),
+            gates_done(snap, item),
+            Done(APPROVE.into()),
+            Pending,
+            main,
+        ],
         MergeState::Reviewing => {
             let mut detail = snap.review_model.clone();
             if let Some(round) = review_round(snap, &item.issue_id) {
@@ -558,8 +569,9 @@ fn cell(stage: &Stage, theme: &Theme) -> (String, Style) {
 }
 
 /// The symbol of a queue row.
-fn item_mark(item: &MergeItem) -> Mark {
+fn item_mark(snap: &Snapshot, item: &MergeItem) -> Mark {
     match item.state {
+        _ if snap.parked_files(item).is_some() => Mark::Needs,
         MergeState::Failed | MergeState::Blocked => Mark::Needs,
         MergeState::Queued => Mark::Waiting,
         MergeState::Merged | MergeState::Skipped => Mark::Done,
@@ -730,7 +742,7 @@ fn entry(snap: &Snapshot, row: &Row, theme: &Theme) -> Option<Entry> {
             Some(Entry {
                 issue: item.issue_id.clone(),
                 branch: item.branch.clone(),
-                mark: item_mark(item),
+                mark: item_mark(snap, item),
                 cells: [verified, a, b, c, d, e].map(|s| cell(&s, theme)),
                 age: age(&snap.now, &item.updated_at),
             })
@@ -829,6 +841,28 @@ enum Next {
     Fixing,
     /// Nobody is on it, and why.
     Owner(String),
+    /// The review rounds are used up: `r` would be refused until the limit is raised.
+    Raise(String),
+}
+
+/// The dim lines under a parked item: why it waits and what to do about it.
+fn parked_lines(files: &[String], cols: &Cols, avail: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let room = avail.saturating_sub(cols.indent()).max(1);
+    [
+        (
+            format!("approved, waiting: {}", parked_reason(files)),
+            theme.dim(),
+        ),
+        (format!("you must act: {PARKED_ADVICE}"), theme.warn()),
+    ]
+    .into_iter()
+    .map(|(text, style)| {
+        Line::from(vec![
+            Span::raw(" ".repeat(cols.indent())),
+            Span::styled(trunc(&text, room), style),
+        ])
+    })
+    .collect()
 }
 
 /// What happens next to a failed or blocked item; `None` when its own error and keys say it.
@@ -848,16 +882,17 @@ fn next_step(snap: &Snapshot, item: &MergeItem) -> Option<Next> {
         Some(RunState::Blocked | RunState::Stalled | RunState::OverBudget) => {
             Some(Next::Owner("the worker waits for you; see the Inbox".into()))
         }
-        _ if !changes => None,
+        _ if !changes && !snap.rounds_spent(&item.issue_id) => None,
         _ => {
             let max = snap.review_max_rounds;
-            let limit = max > 0 && review_round(snap, &item.issue_id).map_or(spent, |r| r >= i64::from(max));
-            Some(Next::Owner(if limit {
-                // r alone would only block the item again
-                format!("raise review.max_rounds (limit {max} reached), fix, then r")
+            let limit = snap.rounds_spent(&item.issue_id)
+                || max > 0 && review_round(snap, &item.issue_id).map_or(spent, |r| r >= i64::from(max));
+            Some(if limit {
+                // r alone would only be refused
+                Next::Raise(snap.raise_rounds_step())
             } else {
-                "no worker is on it; fix in the worktree, then r".into()
-            }))
+                Next::Owner("no worker is on it; fix in the worktree, then r".into())
+            })
         }
     }
 }
@@ -961,13 +996,14 @@ fn detail_lines(
             pad(),
             Span::styled(trunc(FIXING, room), theme.dim()),
         ])),
-        Some(Next::Owner(why)) => lines.push(Line::from(vec![
+        Some(Next::Owner(why) | Next::Raise(why)) => lines.push(Line::from(vec![
             pad(),
             Span::styled(trunc(&format!("you must act: {why}"), room), theme.warn()),
         ])),
         None => {}
     }
     let fixing = matches!(next, Some(Next::Fixing));
+    let raise = matches!(next, Some(Next::Raise(_)));
     let keys: Vec<(&str, &str)> = [
         ("r", " retry after a fix"),
         ("v", " verify the run again"),
@@ -976,7 +1012,7 @@ fn detail_lines(
     ]
     .into_iter()
     // while the worker is on it, neither is the next step
-    .filter(|(k, _)| !(fixing && matches!(*k, "r" | "v")))
+    .filter(|(k, _)| !(fixing && matches!(*k, "r" | "v")) && !(raise && *k == "r"))
     .collect();
     let plain = keys
         .iter()
@@ -1338,6 +1374,8 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
                 lines.push(item_line(e, &cols, (selected, open || history), avail, theme));
                 if needs_a_fix(item) {
                     lines.extend(detail_lines(snap, item, &cols, avail, theme));
+                } else if let Some(files) = snap.parked_files(item) {
+                    lines.extend(parked_lines(&files, &cols, avail, theme));
                 }
                 if open {
                     let (steps, at) = open_lines(snap, item, state, &cols, avail, theme);
@@ -1743,7 +1781,13 @@ fn act(snap: &Snapshot, row: Row, key: char) -> Action {
         ('r' | 'v', Row::Item(item)) if matches!(next_step(snap, item), Some(Next::Fixing)) => {
             Action::Status(format!("{id}: the worker is fixing it; nothing to do"))
         }
-        ('r', Row::Item(item)) if needs_a_fix(item) => Action::Retry(id),
+        ('r', Row::Item(item)) if needs_a_fix(item) => match next_step(snap, item) {
+            Some(Next::Raise(step)) => Action::Status(format!("{id}: {step}")),
+            _ => Action::Retry(id),
+        },
+        ('r' | 'v', Row::Item(item)) if snap.parked_files(item).is_some() => {
+            Action::Status(format!("{id}: approved; {PARKED_ADVICE}"))
+        }
         ('r', Row::Item(item)) => Action::Status(format!(
             "{id}: r retries a failed or blocked merge; it is {}",
             item.state

@@ -11,7 +11,7 @@ use klobuk_core::config::GateWhen;
 use klobuk_core::*;
 use time::OffsetDateTime;
 
-use super::queue::{gates_reused, review_round, stages, Stage, GATES_REUSED_TEXT};
+use super::queue::{gates_reused, review_round, stages, Stage, APPROVE, GATES_REUSED_TEXT};
 use crate::tui::snapshot::{parse_time, Snapshot};
 use crate::worker::{GateLive, FIX_SENT_BACK};
 
@@ -523,7 +523,8 @@ pub fn item_steps(snap: &Snapshot, item: &MergeItem) -> ItemSteps {
             _ if skipped && !matches!(st[2], Stage::Running(_) | Stage::Failed(_)) => {
                 Step::new(StepKind::Review, StepMark::Skipped, "review").note(REVIEW_SKIPPED)
             }
-            Stage::Done(_) => Step::new(StepKind::Review, StepMark::Done, label)
+            Stage::Done(what) => Step::new(StepKind::Review, StepMark::Done, label)
+                .note(if what == APPROVE { APPROVE } else { "" })
                 .took(cur.and_then(|p| stay(p, "reviewing"))),
             Stage::Running(_) => Step::new(StepKind::Review, StepMark::Running, label)
                 .note("running")
@@ -548,6 +549,9 @@ pub fn item_steps(snap: &Snapshot, item: &MergeItem) -> ItemSteps {
             .note(what.clone())
             .since(merging.map(|m| m.at).and_then(rfc)),
         Stage::Failed(what) => Step::new(StepKind::Merge, StepMark::Failed, "merge").note(what.clone()),
+        Stage::Pending if snap.parked_files(item).is_some() => {
+            Step::new(StepKind::Merge, StepMark::Waiting, "merge").note("waiting for a clean main")
+        }
         Stage::Pending => Step::new(StepKind::Merge, StepMark::Waiting, "merge"),
         Stage::After | Stage::NotNeeded => {
             Step::new(StepKind::Merge, StepMark::Skipped, "merge").note(NOT_RUN)

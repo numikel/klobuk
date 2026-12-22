@@ -419,6 +419,83 @@ fn tick_refuses_dirty_main_and_skip_removes_from_queue() {
 }
 
 #[test]
+fn an_approved_item_behind_a_dirty_main_parks_once_and_merges_when_it_is_clean() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    std::fs::write(f.repo.path().join("src/lib.rs"), "dirty\n").unwrap();
+    decide_as(&f, &rid, "approve");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let moves = events_of(&f, "merge.state").len();
+    for _ in 0..3 {
+        assert_eq!(f.repo.ok(&["merge", "tick", "--once"])["processed"], 0);
+    }
+    assert_eq!(
+        events_of(&f, "merge.state").len(),
+        moves,
+        "a parked tick moves nothing"
+    );
+    let parked = events_of(&f, "merge.parked");
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0].payload["files"], serde_json::json!(["src/lib.rs"]));
+    let item = store(&f).merge_queue().unwrap()[0].clone();
+    assert_eq!(item.state, MergeState::Reviewing);
+    assert!(item.last_error.unwrap().contains("src/lib.rs"));
+
+    // a changed list is said again
+    std::fs::write(f.repo.path().join(".gitignore"), "dirty\n").unwrap();
+    f.repo.ok(&["merge", "tick", "--once"]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let parked = events_of(&f, "merge.parked");
+    assert_eq!(parked.len(), 2, "{parked:?}");
+    assert_eq!(
+        parked[1].payload["files"],
+        serde_json::json!([".gitignore", "src/lib.rs"])
+    );
+    assert!(events_of(&f, "merge.unparked").is_empty());
+
+    git(f.repo.path(), &["checkout", "--", "src/lib.rs", ".gitignore"]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert!(res["items"][0]["last_error"].is_null(), "{res}");
+    assert_eq!(events_of(&f, "merge.unparked").len(), 1);
+    assert!(main_has(&f, "src/greet.rs"));
+}
+
+#[test]
+fn retry_with_used_up_review_rounds_is_refused_before_any_gate() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    lose_the_worker(&f);
+    set_config(&f, "required = true", "required = true\nmax_rounds = 1");
+    decide_as(&f, &rid, "changes:\n- no test");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let validations = store(&f)
+        .validations(Some(&f.issue.parse().unwrap()))
+        .unwrap()
+        .len();
+
+    let (code, ecode, message) = f.repo.err(&["merge", "retry", &f.issue]);
+    assert_eq!((code, ecode.as_str()), (3, "conflict"), "{message}");
+    assert!(
+        message.contains("klobuk config set review.max_rounds 2"),
+        "{message}"
+    );
+    assert_eq!(store(&f).merge_queue().unwrap()[0].state, MergeState::Failed);
+    assert_eq!(f.repo.ok(&["merge", "tick", "--once"])["processed"], 0);
+    assert_eq!(
+        store(&f)
+            .validations(Some(&f.issue.parse().unwrap()))
+            .unwrap()
+            .len(),
+        validations,
+        "no gate ran"
+    );
+
+    set_config(&f, "max_rounds = 1", "max_rounds = 2");
+    f.repo.ok(&["merge", "retry", &f.issue]);
+}
+
+#[test]
 fn enqueue_requires_known_issue_and_list_is_fifo() {
     let f = setup();
     let (code, ecode, _) = f.repo.err(&["merge", "enqueue", "asf-9"]);
@@ -756,7 +833,14 @@ fn the_third_changes_round_asks_the_human_instead_of_starting_another_reviewer()
         decide_as(&f, &rid, &format!("changes:\n- round {round} finding"));
         let res = f.repo.ok(&["merge", "tick", "--once"]);
         assert_eq!(res["items"][0]["state"], "failed", "round {round}: {res}");
+        // the limit is raised for the second retry and back before its tick: `enter_review` still asks
+        if round == 2 {
+            set_config(&f, "required = true", "required = true\nmax_rounds = 3");
+        }
         f.repo.ok(&["merge", "retry", &f.issue]);
+        if round == 2 {
+            set_config(&f, "max_rounds = 3", "max_rounds = 2");
+        }
         let res = f.repo.ok(&["merge", "tick", "--once"]);
         if round == 1 {
             // the first verdict is history: the new round waits for its own
@@ -3283,7 +3367,8 @@ fn a_dirty_factory_config_the_branch_changes_parks_the_approved_item_and_it_merg
     assert_eq!(res["processed"], 0, "parked, nothing to report: {res}");
     let item = &store(&f).merge_queue().unwrap()[0];
     assert_eq!(item.state, MergeState::Reviewing, "{item:?}");
-    assert!(item.last_error.is_none(), "{item:?}");
+    let waiting = item.last_error.as_deref().unwrap();
+    assert!(waiting.contains(".factory/config.toml"), "{item:?}");
     assert_eq!(status_of(&f, &f.issue), "validating");
 
     git(f.repo.path(), &["checkout", "--", ".factory/config.toml"]);
@@ -3328,7 +3413,10 @@ fn a_review_skipped_as_already_approved_parks_on_a_dirty_main_instead_of_failing
     }
     let item = &store(&f).merge_queue().unwrap()[0];
     assert_eq!(item.state, MergeState::Reviewing, "{item:?}");
-    assert!(item.last_error.is_none(), "{item:?}");
+    assert!(
+        item.last_error.as_deref().unwrap().contains("src/lib.rs"),
+        "{item:?}"
+    );
 
     git(f.repo.path(), &["checkout", "--", "src/lib.rs"]);
     let res = f.repo.ok(&["merge", "tick", "--once"]);

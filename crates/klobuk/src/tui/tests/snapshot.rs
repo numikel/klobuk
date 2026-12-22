@@ -748,3 +748,33 @@ fn a_failed_probe_stays_in_the_not_measured_line_and_silence_in_the_short_one() 
     let broken = limits_words(line, None, true, &[silent], 10_000);
     assert_eq!(broken.fit(60), "limits: unknown (no report from asf-3)");
 }
+
+#[test]
+fn the_loader_counts_the_changes_verdicts_of_each_live_issue() {
+    let (ctx, [_, _, c, _]) = story();
+    let review = ctx
+        .store
+        .create_issue(&new_issue("Review c", IssueType::Review, Some(&c), &[]))
+        .unwrap()
+        .id;
+    let lane = format!("agent:{review}");
+    for (author, body) in [
+        (lane.as_str(), "changes:\n- first"),
+        (lane.as_str(), "changes:\n- second"),
+        (lane.as_str(), "approve"),
+        ("human", "changes:\n- not a reviewer"),
+    ] {
+        ctx.store
+            .add_comment(&NewComment {
+                issue_id: c.clone(),
+                author: author.into(),
+                kind: CommentType::Decision,
+                to_lane: LANE_HUMAN.into(),
+                body: body.into(),
+                reply_to: None,
+            })
+            .unwrap();
+    }
+    let s = load_snapshot(&ctx, None, &BTreeMap::new(), &RuntimeState::default()).unwrap();
+    assert_eq!(s.changes_rounds.get(&c), Some(&2));
+}

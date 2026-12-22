@@ -19,7 +19,7 @@ use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::snapshot::{
     age, answer_blocked, answer_question, first_line, fit, move_selection, parse_time, reply_input,
-    stopped_reply_input, text_width, trunc, Need, NeedSource, Snapshot,
+    stopped_reply_input, text_width, trunc, Need, NeedSource, Snapshot, PARKED_ADVICE,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -397,6 +397,7 @@ pub fn summarize(snap: &Snapshot, need: &Need) -> Summary {
 /// `QUESTION` for what waits for an answer, `BLOCKER` for what went wrong.
 fn need_kind(need: &Need) -> &'static str {
     match need.source {
+        _ if need.is_parked() => "WAITING",
         NeedSource::BlockedRun | NeedSource::Question(_) => "QUESTION",
         NeedSource::Reply(_) if need.label == "question" => "QUESTION",
         NeedSource::Reply(_) => "BLOCKER",
@@ -436,6 +437,7 @@ fn hint_parts(snap: &Snapshot, need: &Need) -> Vec<Part> {
             Some(Part::Text("abort it in the Now view (1, then x)")),
             Some(Part::Key("r", "reply to the worker")),
         ],
+        NeedSource::Merge(_) if need.is_parked() => vec![Some(Part::Text(PARKED_ADVICE))],
         NeedSource::Run(_) | NeedSource::Merge(_) => vec![
             enter("full output"),
             Some(Part::Key("v", "verify again")),
@@ -453,6 +455,7 @@ fn takes(need: &Need) -> &'static str {
         | NeedSource::Reply(_)
         | NeedSource::Run(RunState::Stalled) => "a answer",
         NeedSource::Run(RunState::OverBudget) => "x in the Now view (abort)",
+        _ if need.is_parked() => PARKED_ADVICE,
         NeedSource::Run(_) | NeedSource::Merge(_) => "v verify again",
     }
 }
@@ -863,7 +866,9 @@ fn answer(snap: &Snapshot, row: &Row) -> Action {
 fn verify(snap: &Snapshot, row: &Row) -> Action {
     match need_of(snap, row) {
         Some(n) if n.source == NeedSource::Run(RunState::Failed) => Action::Verify(n.issue.clone()),
-        Some(n) if matches!(n.source, NeedSource::Merge(_)) => Action::Retry(n.issue.clone()),
+        Some(n) if matches!(n.source, NeedSource::Merge(_)) && !n.is_parked() => {
+            Action::Retry(n.issue.clone())
+        }
         Some(n) => Action::Status(format!(
             "{}: v checks a failed run or merge again; this row takes {}",
             n.issue,

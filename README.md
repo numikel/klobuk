@@ -540,7 +540,18 @@ the verdict is read, so reviewers never hold worker slots; at most `[review] max
 reviewers run at once. An approved branch whose fast-forward fails only because `main` moved goes
 back to `queued`; after the rebase and the gates the review is skipped when the patch fingerprint
 (`git patch-id --verbatim`) is unchanged. After `[review] max_rounds` rounds of `changes` the queue
-stops and asks you to decide.
+stops and asks you to decide. From then on `klobuk merge retry <id>` (and `r` in the TUI) is refused
+at once, before a rebase or a gate runs, unless that exact patch was already approved. To allow one
+more round, raise the limit with `klobuk config set review.max_rounds <n>` and retry.
+
+An approved branch can also meet a main checkout with uncommitted changes to tracked files (see
+[Configuration](#configuration) for which files count). The item is then parked: it stays `reviewing`
+with its approval, no reviewer runs, and nothing moves until the checkout is clean. The Queue view
+shows it as approved and waiting, with the first files; Now and Inbox list it under NEEDS YOU; the Log
+view has one line when it parks (another when the list of files changes) and one when it goes on.
+Commit or stash the files and the next tick takes it up again: it merges, or, when your commit moved
+`main`, it is rebased and gated again first. This is the `local` merge target after an approval;
+without a review the item fails, and you retry it once the checkout is clean.
 
 ```bash
 klobuk merge list
@@ -623,7 +634,8 @@ brief of the worker that later picks it up.
 
 Git tracks that file, so commit it after you change it (by hand, with `klobuk config set` or in the
 TUI). Klobuk never commits for you. An uncommitted change to a tracked file of the main checkout
-outside `.factory/` stops every merge. One under `.factory/`, this file included, stops a branch that
+outside `.factory/` stops every merge (an approved item waits for you, see
+[Verification and merge](#6-verification-and-merge)). One under `.factory/`, this file included, stops a branch that
 changes the same file: the `local` merge target does not merge it, and with `github` the main checkout
 cannot pull it once the pull request is merged. Commit or restore it.
 `config set`, `repo doctor`, `run start`, `serve` and the TUI warn and name the commands.

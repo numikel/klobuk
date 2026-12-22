@@ -23,6 +23,7 @@ use crate::worker::{
 };
 
 use super::lane;
+use super::repo::listed;
 
 /// Event `klobuk serve` appends for a merged item whose check of the default branch (`[merge]
 /// verify_main_after`) has to run in the background. It is pending until `MAIN_CHECKED` or `MAIN_RED`
@@ -74,6 +75,17 @@ const GATE_RERUN_FOREIGN: &str = "merge.gate_rerun_foreign";
 /// it belongs to (the item's `attempts` at that moment, so a later attempt that runs the gates is not
 /// mistaken for it), the verified `head` and the names of the reused `gates`.
 pub const GATES_REUSED: &str = "merge.gates_reused";
+
+/// Event the queue appends when an approved item parks because the main checkout has uncommitted
+/// tracked changes, and again only when the list of `files` changes.
+pub const PARKED: &str = "merge.parked";
+
+/// Event the queue appends when a parked item goes on: the main checkout is clean again.
+pub const UNPARKED: &str = "merge.unparked";
+
+/// What the `last_error` of a parked item starts with; the files follow. It is how a `reviewing` item
+/// is told apart from one whose review runs.
+pub const PARKED_ERROR: &str = "approved, waiting: main has uncommitted changes: ";
 
 /// Label of the issues filed for tests that failed outside the branch and passed on the rerun.
 const FLAKY_LABEL: &str = "flaky";
@@ -173,6 +185,8 @@ pub fn run(cli: &Cli, cmd: &MergeCmd) -> Result<Rendered, AppError> {
                      the item again, or `klobuk run abort {id}` first"
                 )));
             }
+            // the gates would run for minutes only for `enter_review` to refuse the reviewer
+            refuse_spent_rounds(&ctx, &item)?;
             let updated = ctx.store.update_merge(
                 item.id,
                 &MergePatch {
@@ -223,6 +237,24 @@ pub fn run(cli: &Cli, cmd: &MergeCmd) -> Result<Rendered, AppError> {
             Rendered::new(&updated, format!("#{} {} skipped", updated.id, id))
         }
     }
+}
+
+/// Refuses to retry an item that would need a reviewer when `[review] max_rounds` is used up.
+fn refuse_spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<(), AppError> {
+    let id = &item.issue_id;
+    if !review_wanted(ctx, id)? {
+        return Ok(());
+    }
+    let max = ctx.config.review.max_rounds as usize;
+    let rounds = changes_rounds(ctx, id)?;
+    if rounds < max || approved_patch(ctx, item)?.is_some() {
+        return Ok(());
+    }
+    Err(AppError::conflict(format!(
+        "{id}: review rounds are used up ({rounds} ended in `changes`, [review] max_rounds is {max}). Allow one \
+         more with `klobuk config set review.max_rounds {}`, then retry; or `klobuk merge skip {id}`",
+        rounds + 1
+    )))
 }
 
 /// Processes queued items in FIFO order (`once` = at most one), looking at every item waiting for
@@ -1263,7 +1295,8 @@ fn file_flaky_issues(ctx: &Ctx, item: &MergeItem, gate: &str, tests: &[ForeignTe
 }
 
 /// Push + pull request, or a local fast-forward. With `park_if_dirty` (an approved review) a main
-/// checkout with uncommitted changes leaves the item in `reviewing` for a later tick instead of failing it.
+/// checkout with uncommitted changes leaves the item parked in `reviewing` for a later tick instead of
+/// failing it (`park`).
 fn integrate(
     ctx: &Ctx,
     item: &MergeItem,
@@ -1277,11 +1310,21 @@ fn integrate(
     if ctx.config.merge.target == "github" {
         return open_pr(ctx, item, run, wt, mode);
     }
+    // looked at before `merging`, so that a parked item does not move on every tick
+    if park_if_dirty {
+        let dirty = dirty_main(ctx, &item.branch);
+        if !dirty.is_empty() {
+            return park(ctx, item, &dirty);
+        }
+        unpark(ctx, item)?;
+    }
     set(
         ctx,
         item.id,
         MergePatch {
             state: Some(MergeState::Merging),
+            // a merged item with an error reads as a red main
+            last_error: Some(None),
             ..MergePatch::default()
         },
     )?;
@@ -1300,21 +1343,8 @@ fn integrate(
     }
     let new_head = match vcs.ff_merge(&ctx.root, &item.branch) {
         Ok(h) => h,
-        Err(VcsError::Dirty(files)) if park_if_dirty => {
-            eprintln!(
-                "klobuk merge: {} is approved but {default_branch} has uncommitted changes ({}); staying in reviewing",
-                item.issue_id,
-                files.join(", ")
-            );
-            return set(
-                ctx,
-                item.id,
-                MergePatch {
-                    state: Some(MergeState::Reviewing),
-                    ..MergePatch::default()
-                },
-            );
-        }
+        // the checkout got dirty between the look above and the fast-forward
+        Err(VcsError::Dirty(files)) if park_if_dirty => return park(ctx, item, &files),
         Err(e) => {
             // main moved on after the rebase (another item merged first): nothing is wrong with the
             // branch, so it goes back to the queue to be rebased and gated again
@@ -1331,6 +1361,70 @@ fn integrate(
         }
     };
     finalize_merged(ctx, item, run, new_head, mode)
+}
+
+/// The uncommitted files that would stop the fast-forward of `branch`, by the rule of `ff_merge`:
+/// every changed tracked file outside `.factory/`, else those the branch changes too. A check that
+/// fails finds nothing, and the fast-forward then says what is wrong.
+fn dirty_main(ctx: &Ctx, branch: &str) -> Vec<String> {
+    let factory = format!("{FACTORY_DIR}/");
+    let outside: Vec<String> = crate::git::uncommitted_tracked(&ctx.root)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.path)
+        .filter(|p| !p.starts_with(&factory))
+        .collect();
+    if !outside.is_empty() {
+        return outside;
+    }
+    GitCli
+        .dirty_overlap(&ctx.root, "HEAD", branch)
+        .unwrap_or_default()
+}
+
+/// Leaves an approved item in `reviewing` for a later tick. It writes only when the item was not
+/// parked on the same `files` already.
+fn park(ctx: &Ctx, item: &MergeItem, files: &[String]) -> Result<MergeItem, AppError> {
+    let error = format!("{PARKED_ERROR}{}", listed(files));
+    let current = find(ctx, &item.issue_id)?;
+    if current.state == MergeState::Reviewing && current.last_error.as_ref() == Some(&error) {
+        return Ok(current);
+    }
+    eprintln!("klobuk merge: {} is {error}", item.issue_id);
+    let updated = set(
+        ctx,
+        item.id,
+        MergePatch {
+            state: Some(MergeState::Reviewing),
+            last_error: Some(Some(error)),
+            ..MergePatch::default()
+        },
+    )?;
+    ctx.store.append_event(&NewEvent {
+        kind: PARKED.into(),
+        issue_id: Some(item.issue_id.clone()),
+        run_id: item.run_id.clone(),
+        actor: Some(LANE_ORCHESTRATOR.into()),
+        payload: serde_json::json!({ "merge_id": item.id, "files": files, "branch": item.branch }),
+    })?;
+    Ok(updated)
+}
+
+/// Records that a parked item goes on; nothing for an item that was not parked.
+fn unpark(ctx: &Ctx, item: &MergeItem) -> Result<(), AppError> {
+    let parked = find(ctx, &item.issue_id)?
+        .last_error
+        .is_some_and(|e| e.starts_with(PARKED_ERROR));
+    if parked {
+        ctx.store.append_event(&NewEvent {
+            kind: UNPARKED.into(),
+            issue_id: Some(item.issue_id.clone()),
+            run_id: item.run_id.clone(),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: serde_json::json!({ "merge_id": item.id, "branch": item.branch }),
+        })?;
+    }
+    Ok(())
 }
 
 /// Whether the default branch of the main checkout is no longer at the commit the item was rebased

@@ -28,7 +28,7 @@ use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
     age, answer_question, first_line, fit, money, move_selection, offset_of, parse_time, stopped_reply_input,
-    text_width, trunc, wrap_text, LoopInfo, Need, NeedSource, Snapshot,
+    text_width, trunc, wrap_text, LoopInfo, Need, NeedSource, Snapshot, PARKED_ADVICE,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -106,6 +106,7 @@ impl NowRow {
     pub fn advice(&self) -> String {
         match self {
             NowRow::Loop => "Enter explains why the loop is not running, S starts it".to_string(),
+            NowRow::Need(n) if n.is_parked() => PARKED_ADVICE.to_string(),
             NowRow::Need(n) => format!("this row takes {}", n.act.hint()),
             NowRow::Running(_) => "it is running".to_string(),
         }
@@ -521,6 +522,23 @@ fn title(text: String, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(format!(" {text}"), theme.bold()))
 }
 
+/// Whether `need` is a failed or blocked merge that a retry would refuse.
+fn spent(snap: &Snapshot, need: &Need) -> bool {
+    matches!(need.source, NeedSource::Merge(_)) && !need.is_parked() && snap.rounds_spent(&need.issue)
+}
+
+/// What the end of a NEEDS YOU row offers, and the line under a row that no single key settles.
+fn row_step(snap: &Snapshot, need: &Need) -> (String, Option<String>) {
+    if need.is_parked() {
+        let step = format!("{PARKED_ADVICE}; the next tick merges it");
+        ("Enter open".into(), Some(step))
+    } else if spent(snap, need) {
+        ("raise limit".into(), Some(snap.raise_rounds_step()))
+    } else {
+        (need.act.hint(), None)
+    }
+}
+
 /// Draws the four sections into `area`, one cell in from the left.
 pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let width = area.width as usize;
@@ -616,6 +634,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         // a review issue names what it reviews; the text of the row gives up the columns
         let name = snap.id_label(&n.issue);
         let name_w = id_w.max(text_width(&name));
+        let (hint, step) = row_step(snap, n);
         lines.push(
             Line::from(vec![
                 Span::raw(format!(" {}", select_marker(i))),
@@ -627,10 +646,18 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
                     fit(&n.text, text_w.saturating_sub(name_w - id_w).max(8))
                 )),
                 Span::styled(fit(&waited, AGE_W), waited_style),
-                Span::styled(n.act.hint(), theme.key()),
+                Span::styled(hint, theme.key()),
             ])
             .style(row_style(i)),
         );
+        if let Some(step) = step {
+            let indent = 1 + 2 + 2 + id_w + 2;
+            let step = format!("you must act: {step}");
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(trunc(&step, width.saturating_sub(indent).max(8)), theme.warn()),
+            ]));
+        }
     }
     lines.push(Line::raw(""));
 
@@ -770,7 +797,7 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         },
         KeyCode::Char('a') => answer(snap, row),
         KeyCode::Char('v') => verify(row),
-        KeyCode::Char('r') => retry(row),
+        KeyCode::Char('r') => retry(snap, row),
         KeyCode::Char('x') => abort(row),
         KeyCode::Char('b') => match row {
             Some(NowRow::Need(n)) => budget_input(snap, n.issue),
@@ -822,6 +849,7 @@ fn answer(snap: &Snapshot, row: Option<NowRow>) -> Action {
             NeedSource::BlockedRun | NeedSource::Run(RunState::Stalled) => Action::OpenAnswer(n.issue),
             NeedSource::Question(question) => answer_question(snap, n.issue, question),
             NeedSource::Reply(_) => stopped_reply_input(snap, n.issue),
+            _ if n.is_parked() => Action::Status(format!("{}: {PARKED_ADVICE}", n.issue)),
             _ => Action::Status(format!(
                 "{}: a answers a question; this row takes {}",
                 n.issue,
@@ -867,8 +895,12 @@ fn abort(row: Option<NowRow>) -> Action {
 }
 
 /// `r`: re-queue a failed or blocked merge item.
-fn retry(row: Option<NowRow>) -> Action {
+fn retry(snap: &Snapshot, row: Option<NowRow>) -> Action {
     match row {
+        Some(NowRow::Need(n)) if n.is_parked() => Action::Status(format!("{}: {PARKED_ADVICE}", n.issue)),
+        Some(NowRow::Need(n)) if spent(snap, &n) => {
+            Action::Status(format!("{}: {}", n.issue, snap.raise_rounds_step()))
+        }
         Some(NowRow::Need(n)) if matches!(n.source, NeedSource::Merge(_)) => Action::Retry(n.issue),
         Some(row) => Action::Status(format!(
             "{}: r retries a failed or blocked merge; {}",

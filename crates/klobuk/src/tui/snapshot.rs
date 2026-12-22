@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use klobuk_core::brief::{parse_verdict, Verdict};
 use klobuk_core::config::GateWhen;
 use klobuk_core::config_edit::{editable_keys, lookup};
 use klobuk_core::limits::{Reading, Window, WindowKind};
@@ -22,8 +23,9 @@ use time::{OffsetDateTime, UtcOffset};
 use super::app::Action;
 use super::overlays::InputTarget;
 use super::theme::Mark;
+use crate::commands::merge::{PARKED, PARKED_ERROR};
 use crate::commands::remind::{one_wait_per_ask, owner_asks, Ask};
-use crate::commands::repo::{uncommitted, Uncommitted};
+use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
@@ -182,6 +184,8 @@ pub struct Snapshot {
     /// The newest verdict (a DECISION of a review issue's lane) on each live issue: what the review
     /// step of a queue item shows.
     pub verdicts: BTreeMap<IssueId, Comment>,
+    /// How many `changes` verdicts each live issue has had: what `[review] max_rounds` counts.
+    pub changes_rounds: BTreeMap<IssueId, usize>,
     /// Tracked files of the main checkout with uncommitted changes; `None` when a merge cannot trip
     /// over any.
     pub uncommitted: Option<Uncommitted>,
@@ -223,6 +227,42 @@ impl Snapshot {
             .iter()
             .chain(&self.inbox)
             .any(|c| c.id == comment && c.body.trim_start().starts_with("SCOPE:"))
+    }
+
+    /// The files of main that stop the approved `item`; `None` for any item that is not parked.
+    pub fn parked_files(&self, item: &MergeItem) -> Option<Vec<String>> {
+        let parked = item.state == MergeState::Reviewing
+            && item
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(PARKED_ERROR));
+        if !parked {
+            return None;
+        }
+        // `events` is newest first
+        let files = self
+            .events
+            .iter()
+            .find(|e| e.kind == PARKED && e.payload["merge_id"] == item.id)
+            .and_then(|e| serde_json::from_value(e.payload["files"].clone()).ok());
+        Some(files.unwrap_or_default())
+    }
+
+    /// Whether a retry of `id` would be refused: `[review] max_rounds` verdicts asked for changes and
+    /// the newest one did not approve.
+    pub fn rounds_spent(&self, id: &IssueId) -> bool {
+        let rounds = self.changes_rounds.get(id).copied().unwrap_or(0);
+        let approved = self
+            .verdicts
+            .get(id)
+            .is_some_and(|c| matches!(parse_verdict(&c.body), Some(Verdict::Approve)));
+        rounds > 0 && rounds >= self.review_max_rounds as usize && !approved
+    }
+
+    /// What the owner does about an item whose rounds are used up.
+    pub fn raise_rounds_step(&self) -> String {
+        let max = self.review_max_rounds;
+        format!("raise review.max_rounds (limit {max} reached), fix, then r")
     }
 
     /// The row of a stopped worker of `id` that waits for a reply.
@@ -574,6 +614,21 @@ pub struct Need {
     pub act: Act,
 }
 
+/// What the owner does about a parked item.
+pub const PARKED_ADVICE: &str = "commit or stash the files in the repository root";
+
+/// Why a parked item waits, naming the first files and counting the rest.
+pub fn parked_reason(files: &[String]) -> String {
+    format!("main has uncommitted changes: {}", listed_first(files, 2))
+}
+
+impl Need {
+    /// A merge item that is approved and waits for a clean main. No key acts on it.
+    pub fn is_parked(&self) -> bool {
+        self.source == NeedSource::Merge(MergeState::Reviewing)
+    }
+}
+
 /// The first non-empty line of `s`, trimmed.
 pub fn first_line(s: &str) -> Option<&str> {
     s.lines().map(str::trim).find(|l| !l.is_empty())
@@ -721,6 +776,23 @@ pub fn compute_needs(snap: &Snapshot) -> Vec<Need> {
         match rows.iter_mut().find(|r| r.issue == need.issue) {
             None => rows.push(need),
             Some(row) => row.since = row.since.clone().min(need.since),
+        }
+    }
+    // the queue rules of `remind` know no parked item: it is `reviewing`, and no key acts on it
+    for item in &snap.queue {
+        let Some(files) = snap.parked_files(item) else {
+            continue;
+        };
+        if rows.iter().all(|r| r.issue != item.issue_id) {
+            rows.push(Need {
+                issue: item.issue_id.clone(),
+                source: NeedSource::Merge(MergeState::Reviewing),
+                label: "merge waiting".into(),
+                text: parked_reason(&files),
+                since: item.updated_at.clone(),
+                // never printed for a parked row: see `Need::is_parked`
+                act: Act::Retry,
+            });
         }
     }
     // RFC 3339 UTC strings sort by time; the issue id keeps ties stable.
@@ -1051,6 +1123,7 @@ pub fn load_snapshot(
     let mut questions = Vec::new();
     let mut blockers = Vec::new();
     let mut verdicts: BTreeMap<IssueId, Comment> = BTreeMap::new();
+    let mut changes_rounds: BTreeMap<IssueId, usize> = BTreeMap::new();
     for issue in issues
         .iter()
         .filter(|i| !matches!(i.status, Status::Done | Status::Cancelled))
@@ -1067,6 +1140,14 @@ pub fn load_snapshot(
             .max_by_key(|c| c.id)
         {
             verdicts.insert(issue.id.clone(), verdict.clone());
+        }
+        let rounds = comments
+            .iter()
+            .filter(|c| c.kind == CommentType::Decision && lanes.contains(&c.author))
+            .filter(|c| matches!(parse_verdict(&c.body), Some(Verdict::Changes(_))))
+            .count();
+        if rounds > 0 {
+            changes_rounds.insert(issue.id.clone(), rounds);
         }
         let open = unanswered_questions(&comments);
         blockers.extend(
@@ -1229,6 +1310,7 @@ pub fn load_snapshot(
             })
             .collect(),
         verdicts,
+        changes_rounds,
         uncommitted,
         validations: BTreeMap::new(),
         review_max_rounds: cfg.review.max_rounds,
