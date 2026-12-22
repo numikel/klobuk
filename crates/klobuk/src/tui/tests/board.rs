@@ -960,8 +960,8 @@ fn at_120_columns_the_detail_panel_shows_the_whole_issue_next_to_the_list() {
         "crates/klobuk/src/file2.rs",
         "+5 more",
         "Acceptance",
-        "☐ scope add/rm keep the rest of the list",
-        "☐ gates pass",
+        "[ ] scope add/rm keep the rest of the list",
+        "[ ] gates pass",
         "Latest",
         "11:56 run blocked",
         "11:41 QUESTION Keep the old --scope flag",
@@ -1036,7 +1036,7 @@ fn below_120_columns_enter_opens_the_detail_full_screen_and_escape_returns() {
         "Depends on",
         "Scope",
         "Acceptance",
-        "☐ gates pass",
+        "[ ] gates pass",
         "Latest",
         "Esc",
     ] {
@@ -1450,7 +1450,7 @@ fn the_kanban_keeps_the_detail_panel_at_120_columns_and_not_below() {
         "Depends on",
         "Scope",
         "Acceptance",
-        "☐ works",
+        "[ ] works",
         "Latest",
     ] {
         assert!(t.contains(needle), "{needle:?}:\n{t}");
@@ -1722,4 +1722,104 @@ fn a_stopped_worker_shows_a_label_that_fits_and_its_whole_reason() {
     for word in ["ffmpeg is missing", "install it"] {
         assert!(shown.contains(word), "{word}:\n{shown}");
     }
+}
+
+// ---- the ticks of the acceptance criteria -------------------------------------------------------
+
+fn criterion(text: &str, kind: Option<(CheckKind, Option<&str>)>) -> Acceptance {
+    Acceptance {
+        text: text.into(),
+        verify: None,
+        tick: kind.map(|(kind, detail)| Tick {
+            check: Check {
+                kind,
+                detail: detail.map(str::to_string),
+            },
+            round: 2,
+            at: "2026-11-06T11:40:12Z".into(),
+            run_id: "run-review".into(),
+        }),
+    }
+}
+
+/// The full detail of a done issue with these criteria.
+fn reviewed(criteria: Vec<Acceptance>) -> App {
+    let mut snap = round4();
+    let i = snap.issues.iter_mut().find(|i| i.id == id("asf-27")).unwrap();
+    i.status = Status::Done;
+    i.acceptance = criteria;
+    let mut a = board_app(snap);
+    board::select(&mut a.board, &a.snap, &id("asf-27"));
+    a.handle_key(code(KeyCode::Enter));
+    a
+}
+
+#[test]
+fn the_detail_of_a_done_issue_shows_every_kind_of_tick_and_how_it_was_checked() {
+    let a = reviewed(vec![
+        criterion("prints a greeting", Some((CheckKind::Read, None))),
+        criterion("exports notes", Some((CheckKind::Ran, Some("cargo test export")))),
+        criterion("rejects empty input", Some((CheckKind::Failing, None))),
+        criterion("gates pass", Some((CheckKind::NotRun, Some("queue gate")))),
+        criterion("documented", None),
+    ]);
+    let t = render_to_text(&a, 100, 34);
+    let shown: Vec<&str> = t
+        .lines()
+        .map(|l| l.trim_matches(['│', ' ']))
+        .skip_while(|l| !l.starts_with("Acceptance"))
+        .take_while(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "Acceptance · review round 2 · 2026-11-06 11:40",
+            "[x] prints a greeting",
+            "read in the diff",
+            "[x] exports notes",
+            "ran: cargo test export",
+            "[!] rejects empty input",
+            "failing",
+            "[-] gates pass",
+            "not run: queue gate",
+            "[ ] documented",
+        ],
+        "{t}"
+    );
+    assert!(!t.contains("PgUp"), "everything fits:\n{t}");
+}
+
+#[test]
+fn a_detail_longer_than_the_window_scrolls_with_page_down_and_up() {
+    let many = (1..=20)
+        .map(|n| {
+            criterion(
+                &format!("criterion {n:02}"),
+                Some((CheckKind::Ran, Some("cargo test"))),
+            )
+        })
+        .collect();
+    let mut a = reviewed(many);
+    let top = render_to_text(&a, 100, 20);
+    assert!(
+        top.contains("criterion 01") && !top.contains("criterion 20"),
+        "{top}"
+    );
+    assert!(top.contains("PgUp/PgDn scroll"), "{top}");
+    for _ in 0..9 {
+        a.handle_key(code(KeyCode::PageDown));
+        render_to_text(&a, 100, 20);
+    }
+    let end = render_to_text(&a, 100, 20);
+    assert!(
+        end.contains("criterion 20") && end.contains("Esc back to the list"),
+        "{end}"
+    );
+    // the last page stays put: one page up moves at once
+    a.handle_key(code(KeyCode::PageUp));
+    assert!(!render_to_text(&a, 100, 20).contains("Esc back to the list"));
+    // leaving and opening the details again starts at the top
+    a.handle_key(code(KeyCode::Esc));
+    a.handle_key(code(KeyCode::Enter));
+    assert_eq!(render_to_text(&a, 100, 20), top);
 }

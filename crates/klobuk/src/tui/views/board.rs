@@ -7,6 +7,7 @@
 //! same way. An epic is never an issue row or a card: it is a group header only, and it is not counted in
 //! the status counts.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use klobuk_core::cost::{rollup, Costs};
@@ -82,6 +83,8 @@ pub struct State {
     pub detail: bool,
     /// The detail fills the whole area (Enter); Esc comes back.
     full: bool,
+    /// Lines of the full detail scrolled out of sight; drawing it keeps the value in range.
+    scroll: Cell<u16>,
     filter: String,
     /// Keys are text for the filter (`/` starts it, Enter keeps it, Esc clears it).
     typing: bool,
@@ -99,6 +102,7 @@ impl Default for State {
             done_open: false,
             detail: true,
             full: false,
+            scroll: Cell::new(0),
             filter: String::new(),
             typing: false,
             folds: BTreeMap::new(),
@@ -176,6 +180,15 @@ pub const BINDINGS: &[Binding] = &[
         BOARD,
         NORMAL,
         Slot::Hint,
+    ),
+    b(
+        "PgUp/PgDn",
+        "scroll",
+        "scroll the full details by ten lines",
+        Group::Board,
+        BOARD,
+        NORMAL,
+        Slot::None,
     ),
     b(
         "b",
@@ -591,10 +604,15 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
     } else {
         list_key(key, snap, state)
     };
+    // another issue, or details opened again, start at the top
+    let after = selected_issue(snap, state);
+    if after != before || matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+        state.scroll.set(0);
+    }
     if action != Action::None {
         return action;
     }
-    match selected_issue(snap, state) {
+    match after {
         Some(id) if before.as_ref() != Some(&id) => Action::LoadDetail(id),
         _ => Action::None,
     }
@@ -612,6 +630,17 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
     };
     if moved {
         return Action::None;
+    }
+    if state.full {
+        let page = match key.code {
+            KeyCode::PageDown => Some(state.scroll.get().saturating_add(SCROLL_PAGE)),
+            KeyCode::PageUp => Some(state.scroll.get().saturating_sub(SCROLL_PAGE)),
+            _ => None,
+        };
+        if let Some(top) = page {
+            state.scroll.set(top);
+            return Action::None;
+        }
     }
     let sel = selected_issue(snap, state);
     let epic = sel
@@ -846,13 +875,13 @@ fn render_epics(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, t
     let at = state.selected.min(listing.rows.len().saturating_sub(1));
     let id = listing.id_at(at);
     if state.full && id.is_some() {
-        render_detail(frame, rest, snap, id.as_ref(), true, theme);
+        render_detail(frame, rest, snap, id.as_ref(), Some(&state.scroll), theme);
         return;
     }
     if rest.width >= PANEL_MIN_WIDTH && !listing.rows.is_empty() {
         let [list, panel] = Layout::horizontal([Constraint::Percentage(60), Constraint::Fill(1)]).areas(rest);
         render_list(frame, list, snap, &listing, at, theme);
-        render_detail(frame, panel, snap, id.as_ref(), false, theme);
+        render_detail(frame, panel, snap, id.as_ref(), None, theme);
     } else {
         render_list(frame, rest, snap, &listing, at, theme);
     }
@@ -864,14 +893,14 @@ fn render_kanban(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, 
     let cursor = kanban.cursor(state);
     let id = cursor.map(|at| kanban.id_at(at));
     if state.full && id.is_some() {
-        render_detail(frame, rest, snap, id.as_ref(), true, theme);
+        render_detail(frame, rest, snap, id.as_ref(), Some(&state.scroll), theme);
         return;
     }
     if rest.width >= PANEL_MIN_WIDTH && id.is_some() {
         let [board, panel] =
             Layout::horizontal([Constraint::Percentage(KANBAN_SHARE), Constraint::Fill(1)]).areas(rest);
         render_columns(frame, board, snap, state, &kanban, theme);
-        render_detail(frame, panel, snap, id.as_ref(), false, theme);
+        render_detail(frame, panel, snap, id.as_ref(), None, theme);
     } else {
         render_columns(frame, rest, snap, state, &kanban, theme);
     }
@@ -1316,13 +1345,16 @@ fn issue_line(
 
 // ---- the detail ------------------------------------------------------------------------------------
 
-/// The bordered detail of `id` (the panel next to the list, or the whole area when `full`).
+/// Lines one PageUp / PageDown moves the full detail by.
+const SCROLL_PAGE: u16 = 10;
+
+/// The bordered detail of `id`: the panel next to the list, or the whole area when `scroll` is given.
 fn render_detail(
     frame: &mut Frame,
     area: Rect,
     snap: &Snapshot,
     id: Option<&IssueId>,
-    full: bool,
+    scroll: Option<&Cell<u16>>,
     theme: &Theme,
 ) {
     let width = (area.width as usize).saturating_sub(4);
@@ -1333,7 +1365,7 @@ fn render_detail(
             theme.dim(),
         )],
     };
-    if full {
+    if scroll.is_some() {
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
             Span::styled("Esc", theme.key()),
@@ -1347,7 +1379,17 @@ fn render_detail(
             l
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines).block(Block::bordered()), area);
+    let mut block = Block::bordered();
+    let mut top = 0;
+    if let Some(scroll) = scroll {
+        let below = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
+        if below > 0 {
+            block = block.title_bottom(" PgUp/PgDn scroll ");
+        }
+        top = scroll.get().min(u16::try_from(below).unwrap_or(u16::MAX));
+        scroll.set(top);
+    }
+    frame.render_widget(Paragraph::new(lines).block(block).scroll((top, 0)), area);
 }
 
 /// The text of the detail, `width` columns wide: identity, title, the run, dependencies, scope,
@@ -1435,16 +1477,38 @@ fn detail_lines(snap: &Snapshot, id: &IssueId, width: usize, theme: &Theme) -> V
     out.extend(field("Scope", scope, theme));
 
     out.push(Line::raw(""));
-    out.push(Line::styled("Acceptance", theme.bold()));
+    match review_label(&i.acceptance) {
+        Some(review) => {
+            // the TUI shows its clocks without the zone
+            let review = review.trim_end_matches(" UTC").replace(", ", " · ");
+            let head = format!("Acceptance · {review}");
+            out.extend(
+                wrap_text(&head, width)
+                    .into_iter()
+                    .map(|l| Line::styled(l, theme.bold())),
+            );
+        }
+        None => out.push(Line::styled("Acceptance", theme.bold())),
+    }
     if i.acceptance.is_empty() {
         out.push(Line::styled(" (none)", theme.dim()));
     }
     for a in &i.acceptance {
-        for (n, l) in wrap_text(&a.text, width.saturating_sub(3))
-            .into_iter()
-            .enumerate()
-        {
-            out.push(Line::from(format!("{}{l}", if n == 0 { " ☐ " } else { "   " })));
+        let text_width = width.saturating_sub(5);
+        for (n, l) in wrap_text(&a.text, text_width).into_iter().enumerate() {
+            let lead = if n == 0 {
+                format!(" {} ", a.mark())
+            } else {
+                "     ".to_string()
+            };
+            out.push(Line::from(format!("{lead}{l}")));
+        }
+        if let Some(t) = &a.tick {
+            let how = wrap_text(&t.check.how(), text_width);
+            out.extend(
+                how.into_iter()
+                    .map(|l| Line::styled(format!("     {l}"), theme.dim())),
+            );
         }
     }
 
