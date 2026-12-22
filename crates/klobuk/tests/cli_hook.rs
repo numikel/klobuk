@@ -1882,3 +1882,78 @@ fn only_the_owner_answers_a_request() {
     permit(&f, id.parse().unwrap(), &["once"]);
     assert_decision(child, allow());
 }
+
+/// `klobuk --lane human [--repo <repo>] run permit <id> once` started in `dir` by a session that
+/// dropped its variables; whether it was accepted.
+fn permit_from(f: &Fixture, dir: &Path, id: i64) -> bool {
+    Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .arg("--repo")
+        .arg(f.repo.path())
+        .args(["--lane", "human", "run", "permit", &id.to_string(), "once"])
+        .current_dir(dir)
+        .env_remove("KLOBUK_RUN")
+        .env_remove("KLOBUK_ISSUE")
+        .env(common::ENV_PRIVATE_FILE, f.wt.join("no-private-file.toml"))
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn waiting_request(f: &Fixture) -> i64 {
+    store(f)
+        .request_permission(&f.run_id, "Bash", r#"{"command":"make orchard"}"#)
+        .unwrap()
+        .id
+}
+
+#[test]
+fn an_answer_is_taken_only_inside_the_repository_and_outside_its_worktrees() {
+    let f = fixture(None);
+    let id = waiting_request(&f);
+    let outside = tempfile::tempdir().unwrap();
+    assert!(!permit_from(&f, outside.path(), id), "outside the repository");
+    let spare = f.repo.path().join(".worktrees/spare");
+    std::fs::create_dir_all(&spare).unwrap();
+    assert!(
+        !permit_from(&f, &spare, id),
+        "a worktree not named after an issue"
+    );
+    assert!(!permit_from(&f, &f.repo.path().join(".worktrees"), id));
+    assert_eq!(store(&f).pending_permissions().unwrap().len(), 1);
+    let sub = f.repo.path().join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert!(
+        permit_from(&f, &sub, id),
+        "a folder of the repository is the owner's"
+    );
+}
+
+#[test]
+fn a_worktrees_dir_written_another_way_is_still_the_workers_place() {
+    for case in ["absolute", "with dots"] {
+        let f = fixture(None);
+        let id = waiting_request(&f);
+        let written = match case {
+            "absolute" => f
+                .repo
+                .path()
+                .join(".worktrees")
+                .to_string_lossy()
+                .replace('\\', "/"),
+            _ => ".factory/../.worktrees".to_string(),
+        };
+        let cfg = f.repo.path().join(".factory/config.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let old = "worktrees_dir = \".worktrees\"";
+        assert!(text.contains(old), "the template names the worktrees directory");
+        let new = format!("worktrees_dir = \"{written}\"");
+        std::fs::write(&cfg, text.replace(old, &new)).unwrap();
+        assert!(!permit_from(&f, &f.wt, id), "{case}");
+        assert_eq!(store(&f).pending_permissions().unwrap().len(), 1, "{case}");
+        assert!(
+            permit_from(&f, f.repo.path(), id),
+            "{case}: the root still answers"
+        );
+    }
+}

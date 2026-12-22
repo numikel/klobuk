@@ -1,6 +1,5 @@
 //! `klobuk run …` — allocation plan and worker lifecycle.
 
-use klobuk_core::lane;
 use klobuk_core::scheduler::{self, AllocationPlan, RunCounts, SchedulerInput};
 use klobuk_core::{
     permission_lines, permission_summary, visible_controls, IssueFilter, IssueId, IssueStore,
@@ -180,30 +179,32 @@ fn list_permissions(ctx: &Ctx) -> Result<Rendered, AppError> {
     Rendered::new(&waiting, text)
 }
 
-/// Whether the current directory is in the worktree of an issue, whatever `--lane` says.
-fn in_a_worktree(ctx: &Ctx) -> bool {
-    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let Ok(cwd) = std::env::current_dir() else {
-        return true;
-    };
-    let dir = &ctx.config.repo.worktrees_dir;
-    lane::resolve(None, None, &real(&cwd), &real(&ctx.root), dir).map_or(true, |l| l != LANE_ORCHESTRATOR)
+/// Whether the current directory is inside the repository and outside its worktrees directory, both
+/// resolved on disk. A directory that cannot be resolved is a no.
+fn in_the_owners_place(ctx: &Ctx) -> bool {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let worktrees = ctx.root.join(&ctx.config.repo.worktrees_dir);
+    let cwd = std::env::current_dir().ok().and_then(|d| real(&d));
+    match (cwd, real(&ctx.root), real(&worktrees)) {
+        (Some(cwd), Some(root), Some(worktrees)) => cwd.starts_with(root) && !cwd.starts_with(worktrees),
+        _ => false,
+    }
 }
 
 /// `klobuk run permit <nr> once|run|deny`. Like every `run` command it is refused inside a worker run;
-/// it is refused in a worktree too, so a session that only dropped its variables does not answer its own
-/// request. This is not proof against a worker that also leaves the worktree: the deny rules of its
-/// settings and its permission prompt stand before that.
+/// it is taken only from the repository outside its worktrees, so a session that only dropped its
+/// variables does not answer its own request. This is not proof against a worker that also moves to the
+/// repository root: the deny rules of its settings and its permission prompt stand before that.
 fn permit(
     ctx: &Ctx,
     id: i64,
     answer: Option<PermitAnswer>,
     reason: Option<&str>,
 ) -> Result<Rendered, AppError> {
-    if !matches!(ctx.lane.as_str(), LANE_HUMAN | LANE_ORCHESTRATOR) || in_a_worktree(ctx) {
+    if !matches!(ctx.lane.as_str(), LANE_HUMAN | LANE_ORCHESTRATOR) || !in_the_owners_place(ctx) {
         return Err(AppError::forbidden(format!(
-            "a permission request is the owner's to answer, from the repository root; this call is \
-             in a worktree or speaks as `{}`",
+            "a permission request is the owner's to answer, from the repository and outside its \
+             worktrees directory; this call is elsewhere or speaks as `{}`",
             ctx.lane
         )));
     }

@@ -118,6 +118,9 @@ pub(crate) fn update_run(store: &SqliteStore, id: &str, p: &RunPatch) -> Result<
             ],
         )
         .map_err(backend)?;
+        if state.is_terminal() {
+            end_permissions(tx, id)?;
+        }
         if state != cur.state {
             append_event_tx(
                 tx,
@@ -513,6 +516,18 @@ fn require_permission(c: &Connection, id: i64) -> Result<Permission, StoreError>
 fn hook_waits(seen_at: &str) -> bool {
     OffsetDateTime::parse(seen_at, &Rfc3339)
         .is_ok_and(|t| (OffsetDateTime::now_utc() - t).whole_seconds() <= PERMISSION_STALE_S)
+}
+
+/// A run that ended keeps neither grants nor waiting requests: a run sent back keeps its id. The
+/// `permission.answered` event still says what a grant was.
+fn end_permissions(c: &Connection, run_id: &str) -> Result<(), StoreError> {
+    c.execute(
+        "UPDATE permissions SET state = CASE state WHEN 'pending' THEN 'unanswered' ELSE 'allowed' END,
+         settled_at = COALESCE(settled_at, ?2) WHERE run_id = ?1 AND state IN ('pending','allowed_run')",
+        params![run_id, now_rfc3339()],
+    )
+    .map_err(backend)?;
+    Ok(())
 }
 
 pub(crate) fn request_permission(

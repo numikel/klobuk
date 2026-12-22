@@ -229,3 +229,34 @@ fn a_store_written_by_the_previous_schema_migrates_and_keeps_its_rows() {
         PermissionState::Pending
     );
 }
+
+/// A run that ended and was sent back (review changes, a failed gate, a conflict) keeps its id.
+#[test]
+fn an_ended_run_sent_back_starts_without_its_grants_and_requests() {
+    for end in [RunState::Succeeded, RunState::Failed, RunState::Aborted] {
+        let (s, run) = store_with_run();
+        let granted = ask(&s, &run, "Bash", INPUT);
+        s.answer_permission(granted.id, &PermissionAnswer::ForRun, "human")
+            .unwrap();
+        let open = ask(&s, &run, "Write", INPUT);
+        for state in [end, RunState::Working] {
+            let patch = RunPatch {
+                state: Some(state),
+                ..RunPatch::default()
+            };
+            s.update_run(&run.id, &patch).unwrap();
+        }
+        assert!(s.pending_permissions().unwrap().is_empty(), "{end}");
+        assert_eq!(
+            s.permission(open.id).unwrap().unwrap().state,
+            PermissionState::Unanswered,
+            "{end}"
+        );
+        let again = ask(&s, &run, "Bash", INPUT);
+        assert_eq!(
+            (again.state, again.covered_by),
+            (PermissionState::Pending, None),
+            "{end}"
+        );
+    }
+}

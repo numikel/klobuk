@@ -580,6 +580,13 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
             deny.push(rule);
         }
     }
+    // `onFailure`: without Git Bash, Claude Code on Windows blocks a call whose hook failed while it is
+    // unset; a hook that fails or times out has to leave the session its own prompt
+    let mut permission_hook = hook(
+        format!("{bin} hook permission"),
+        permission_timeout_s(s.permission_wait_minutes, s.hook_timeout_s),
+    );
+    permission_hook["onFailure"] = "continue".into();
     json!({
         "permissions": { "allow": allow, "deny": deny },
         "hooks": {
@@ -587,12 +594,8 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
                 { "matcher": "Edit|Write|MultiEdit", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] },
                 { "matcher": "AskUserQuestion", "hooks": [hook(format!("{bin} hook pre-tool"), QUESTION_HOOK_TIMEOUT_S)] }
             ],
-            // no `onFailure`: a hook that fails or times out leaves the session its own prompt
             "PermissionRequest": [
-                { "matcher": "*", "hooks": [hook(
-                    format!("{bin} hook permission"),
-                    permission_timeout_s(s.permission_wait_minutes, s.hook_timeout_s),
-                )] }
+                { "matcher": "*", "hooks": [permission_hook] }
             ],
             "PostToolUse": [
                 { "matcher": "*", "hooks": [hook(format!("{bin} hook post-tool"), s.hook_timeout_s)] }
@@ -844,8 +847,9 @@ mod tests {
             "D:/bin/klobuk.exe hook permission"
         );
         assert_eq!(permission["hooks"][0]["timeout"], 60 * 60 + 30);
-        assert!(
-            permission["hooks"][0].get("onFailure").is_none(),
+        // unset, a failed hook blocks the call on Windows without Git Bash
+        assert_eq!(
+            permission["hooks"][0]["onFailure"], "continue",
             "a failure must not deny"
         );
         // the deny rules stand beside the hook, which cannot approve what one of them refuses
@@ -903,7 +907,7 @@ mod tests {
             .filter(|d| *d == &Value::String(lane.clone()))
             .count();
         assert_eq!(n, 1, "{v}");
-        // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule, 1 permit rule)
+        // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule, 4 permit rules)
         assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 8);
     }
 }

@@ -244,8 +244,11 @@ fn a_request_that_stopped_waiting_takes_no_answer_and_is_not_swapped_silently() 
         assert_eq!(a.handle_key(k), Action::None, "{k:?}");
         assert_eq!((shown(&a), typed(&a)), (7, None), "{k:?}");
     }
-    a.handle_key(code(KeyCode::Right));
-    assert_eq!(shown(&a), 9);
+    for k in [code(KeyCode::Right), code(KeyCode::Left), key('h'), key('l')] {
+        let mut a = gone();
+        a.handle_key(k);
+        assert_eq!(shown(&a), 9, "{k:?}");
+    }
     let mut a = gone();
     a.handle_key(code(KeyCode::Esc));
     assert!(closed(&a));
@@ -260,7 +263,14 @@ fn a_request_that_stopped_waiting_takes_no_answer_and_is_not_swapped_silently() 
 #[test]
 fn a_long_input_wraps_and_scrolls_and_keeps_every_character() {
     let long = format!("BEGIN{}  two  spaces {}THEEND", "a".repeat(900), "b ".repeat(900));
-    let mut a = window(vec![command(7, &long)]);
+    for others in [vec![], vec![command(9, "make meadow")]] {
+        let mut requests = vec![command(7, &long)];
+        requests.extend(others);
+        scrolls_through(window(requests));
+    }
+}
+
+fn scrolls_through(mut a: App) {
     let t = screen(&a);
     assert!(t.contains("BEGIN") && !t.contains("THEEND"), "{t}");
     assert!(t.contains("more lines below"), "{t}");
@@ -287,10 +297,13 @@ fn a_long_input_wraps_and_scrolls_and_keeps_every_character() {
     }
     // and while the reason is typed
     a.handle_key(key('n'));
-    a.handle_key(code(KeyCode::PageDown));
-    assert!(!screen(&a).contains("tool: Bash"), "{}", screen(&a));
-    a.handle_key(code(KeyCode::PageUp));
-    assert!(screen(&a).contains("BEGIN"));
+    for (down, up) in [(KeyCode::Down, KeyCode::Up), (KeyCode::PageDown, KeyCode::PageUp)] {
+        a.handle_key(code(down));
+        assert!(!screen(&a).contains("tool: Bash"), "{down:?}:\n{}", screen(&a));
+        a.handle_key(code(up));
+        assert!(screen(&a).contains("tool: Bash"), "{up:?}:\n{}", screen(&a));
+    }
+    assert_eq!((shown(&a), typed(&a)), (7, Some(String::new())));
 }
 
 #[test]

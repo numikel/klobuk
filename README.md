@@ -528,7 +528,7 @@ is stored and shows up as its own item, `permission request`, in the TUI, in the
 | Answer | CLI | TUI key | Effect |
 | --- | --- | --- | --- |
 | Allow once | `klobuk run permit 7 once` | `y` | this one call runs |
-| Allow for this run | `klobuk run permit 7 run` | `s` | this call and every identical one of the same run; gone when the run ends |
+| Allow for this run | `klobuk run permit 7 run` | `s` | this call and every identical one of the same run; gone when the run ends, also for a run later sent back for a fix |
 | Deny | `klobuk run permit 7 deny "use the script"` | `n`, then the reason and `Enter` | the call does not run and the worker reads your sentence |
 
 "Identical" means the same tool and the same input. For `Bash` the `description` field is left out of the
@@ -538,7 +538,7 @@ allowed without asking and is still recorded.
 `a` in the TUI opens the request with its whole input; long input scrolls, and `←`/`→` switch between
 pending requests. Control characters and invisible characters are written out (`‹U+001B›`, `⏎` for a
 line break). `klobuk run permit` without arguments lists the waiting requests. Only you or the
-orchestrator can answer: the command is refused inside a worker, and the worker settings deny it.
+orchestrator can answer, from the repository outside its worktrees: the command is refused inside a worker, and the worker settings deny it.
 
 The hook waits `permission_wait_minutes` (default 60; `0`: as long as it takes). The setting is read at
 every request; the timeout written into the settings of a session is the one of the time it started.
