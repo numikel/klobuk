@@ -478,18 +478,33 @@ so is a session before a reply or review findings are typed into it. Until then 
 run as `restarted`. When the session cannot be reopened, the run fails with the reason and a new start
 goes on from the branch; a run over its budget stays stopped and you get a BLOCKER instead.
 
-When a worker asks a question (AskUserQuestion in its pane) or hits a permission prompt, its run
-becomes `blocked`, a BLOCKER comment with the last screen lines lands in your inbox, and every TUI
-view shows a banner `klobuk-N is waiting for your answer`. A non-blocking question is a QUESTION
-comment addressed to `human`; `klobuk issue finish` refuses until it has an ANSWER. Answer from the
-TUI or from the shell. The factory records every `AskUserQuestion` dialog itself: a QUESTION with all
-its options when it opens and an ANSWER with the choice (or the typed text) when it returns, however
-you answered; picking the grant option of a `SCOPE:` request adds the paths to the issue's scope. In
-the TUI, `a` opens the question with its options. `↑`/`↓` move the
-highlight and the window stays open; a digit or `Enter` answers (on a one-question dialog and a
-permission prompt `y`/`n` are sent too); `t` types a reply; `Esc` closes without sending. Where the
-options have previews, only `Enter` on the highlighted option answers, so move with the arrows. From
-the shell:
+A worker asks you with Claude Code's `AskUserQuestion` tool. `[worker] questions` says where the
+question is answered:
+
+- `"klobuk"` (the default): klobuk holds the question itself. No window is drawn in the pane and
+  nothing is typed into it. The run shows as waiting for you, and the factory records each question
+  as a QUESTION comment. In the TUI, `a` (Now, Inbox, Agents) opens it with its header and every
+  option with its description: `↑`/`↓` move, a digit or `Enter` picks, `Space` ticks where several
+  options are allowed, `t` types an answer of your own, `Esc` closes without sending. The questions of
+  one call are answered one after another and handed over together. From the shell, answer each with
+  `klobuk issue comment mp-3 --type ANSWER --reply-to <n> --body "..."`. Picking the grant option of a
+  `SCOPE:` request adds the paths to the issue's scope. **A question held this way cannot be answered
+  from your phone through Remote Control of the worker's session.**
+- `"dialog"`: Claude Code draws its own window in the worker's pane, which you can also answer from
+  your phone through Remote Control. `a` in the TUI shows the pane: `↑`/`↓` move the highlight and the
+  window stays open; a digit or `Enter` answers (on a one-question dialog and a permission prompt
+  `y`/`n` are sent too); `t` types a reply; `Esc` closes without sending. Where the options have
+  previews, only `Enter` on the highlighted option answers, so move with the arrows.
+
+With `"klobuk"`, a worker waits `question_wait_minutes` (default 60; `0`: as long as it takes). After
+that it is told to commit its work and end its turn; the questions stay open and klobuk types the
+answers into the session once you give them. The setting is read at every question, so a change also
+holds for sessions that already run.
+
+A permission prompt is always drawn in the pane: the run becomes `blocked`, a BLOCKER comment with the
+last screen lines lands in your inbox, and every TUI view shows a banner
+`klobuk-N is waiting for your answer`. A non-blocking question is a QUESTION comment addressed to
+`human`; `klobuk issue finish` refuses until it has an ANSWER. From the shell:
 
 ```bash
 klobuk run reply mp-3 "Use the existing Tokenizer; do not add a dependency."
@@ -644,9 +659,9 @@ klobuk issue comment mp-3 --type STATUS --body "Parser done, tests green."
 
 Types: `QUESTION`, `ANSWER`, `DECISION`, `HANDOFF`, `BLOCKER`, `STATUS`, `FYI`. `--to` is an
 issue id, `all` or `human`. Questions never get lost: a question that changes the deliverable is
-asked with Claude Code's `AskUserQuestion` tool in the pane (the run shows up as `blocked`, the factory
-records the question and your answer; answer with `klobuk run keys <id> 1` or `klobuk run reply`), a
-worker that cannot go on posts a BLOCKER and stops, and `klobuk issue finish` is refused while a
+asked with Claude Code's `AskUserQuestion` tool (the run shows up as waiting, and the factory records
+the question and your answer), a worker that cannot go on posts a BLOCKER and stops, and
+`klobuk issue finish` is refused while a
 QUESTION to `human` has no ANSWER. Decisions a worker takes on its own are posted as DECISION comments, not buried in
 the report. `klobuk issue inbox` shows the unread ones for the current lane and
 advances a read cursor (`--peek` does not). Hand-offs addressed to an issue are copied into the
@@ -705,6 +720,8 @@ name = "klobuk-default"      # `klobuk method list`; repo-local ones live in .fa
 runtime = "herdr"         # herdr | fake
 # model = "sonnet"
 budget_usd = 5.0          # per issue; from statusLine cost estimate
+questions = "klobuk"      # klobuk: answer in the TUI or with klobuk; dialog: in the worker's window
+question_wait_minutes = 60 # klobuk only: then the worker ends its turn (0: wait as long as it takes)
 stall_minutes = 15
 max_wall_minutes = 90
 max_tool_calls = 1000

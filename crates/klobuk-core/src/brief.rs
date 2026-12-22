@@ -789,6 +789,9 @@ mod tests {
         assert_eq!(pre["hooks"][0]["type"], "command");
         assert_eq!(pre["hooks"][0]["command"], "D:/bin/klobuk.exe hook pre-tool");
         assert_eq!(pre["hooks"][0]["timeout"], 30);
+        // the hook of a question waits for its answer: longer than any `question_wait_minutes`
+        let ask = &v["hooks"]["PreToolUse"][1]["hooks"][0];
+        assert_eq!(ask["timeout"], QUESTION_HOOK_TIMEOUT_S);
         // counting sees every tool (docs: `"*"` matches all); enforcement above keeps its edit-only matcher
         assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
         assert_eq!(
