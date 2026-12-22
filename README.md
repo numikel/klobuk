@@ -473,7 +473,7 @@ and reopens the session itself: the same conversation, the settings and options 
 same worktree, run and attempt; cost and tool calls go on. A worker that was in the middle of its work
 is told once to check `git status` and `git diff` and carry on. One that was waiting for you is told
 nothing: its question stays open and you answer it as before. A reviewer is reopened the same way, and
-so is a session before a reply, keys or review findings are typed into it. Until then the TUI shows the
+so is a session before a reply or review findings are typed into it. Until then the TUI shows the
 run as `restarted`. When the session cannot be reopened, the run fails with the reason and a new start
 goes on from the branch; a run over its budget stays stopped and you get a BLOCKER instead.
 

@@ -1983,7 +1983,6 @@ impl<'a> Worker<'a> {
         std::fs::create_dir_all(&runs_dir)?;
         // settings.json keeps the full path (hooks must not depend on PATH); every text an agent reads and
         // may copy into a comment says `klobuk` when it can
-        let klobuk_bin = crate::ctx::klobuk_bin();
         let klobuk_text = klobuk_cmd();
         let report_rel = format!("{FACTORY_DIR}/{RUNS_DIR}/{}/report.md", issue.id);
         let brief = render_brief(&BriefInput {
@@ -2974,22 +2973,22 @@ impl<'a> Worker<'a> {
                 .store
                 .last_run_event(&run.id, GO_ON)?
                 .is_none_or(|e| e.seq < reopened.seq);
-        if !due {
-            return Ok((!transitions.is_empty()).then_some(transitions));
-        }
-        // held for the usage limits: nothing else is typed meanwhile
-        if self.ctx.pause().is_some() {
-            return Ok(Some(transitions));
+        let done = |transitions: Vec<Transition>| (!transitions.is_empty()).then_some(transitions);
+        if !due || run.state == RunState::OverBudget {
+            return Ok(done(transitions));
         }
         let h = Self::handle(&run)?;
-        let state = self.rt.info(&h).map(|a| a.state);
-        // a session that works again, or that asks the owner meanwhile, needs no telling; one the
-        // runtime cannot place yet is looked at again
-        let tell = match state {
+        // a session that works again, or that asks the owner meanwhile, needs no telling; one that is
+        // gone or sits on a prompt is for the rest of the pass, and the telling stays due
+        let tell = match self.rt.info(&h).map(|a| a.state) {
             Ok(AgentState::Idle | AgentState::Done) => !self.waits_for_owner(&run)?,
             Ok(AgentState::Working) => false,
-            _ => return Ok(Some(transitions)),
+            _ => return Ok(done(transitions)),
         };
+        // held for the usage limits: nothing else is typed meanwhile
+        if tell && self.ctx.pause().is_some() {
+            return Ok(Some(transitions));
+        }
         // written before the send: a crash in it must not turn into a prompt on every tick
         self.ctx.store.append_event(&NewEvent {
             kind: GO_ON.into(),
@@ -8131,6 +8130,37 @@ mod tests {
         assert_eq!(run_of(&fx, &run).state, RunState::OverBudget);
         let comments = fx.ctx.store.comments(&run.issue_id).unwrap();
         assert!(comments.iter().any(|c| c.body.contains("could not be reopened")));
+    }
+
+    #[test]
+    fn a_prompt_still_due_does_not_hide_what_happened_to_the_pane_since() {
+        for gone in [true, false] {
+            let fx = fixture();
+            let run = started(&fx);
+            fx.ctx
+                .store
+                .append_event(&NewEvent {
+                    kind: REOPENED.into(),
+                    issue_id: Some(run.issue_id.clone()),
+                    run_id: Some(run.id.clone()),
+                    actor: None,
+                    payload: json!({ "go_on": true }),
+                })
+                .unwrap();
+            if gone {
+                fake(&fx)
+                    .close_workspace(run.workspace_id.as_deref().unwrap())
+                    .unwrap();
+            } else {
+                fake(&fx)
+                    .script(json!({ "info": [{ "state": "blocked" }] }))
+                    .unwrap();
+            }
+            tick_watch(&fx);
+            let state = run_of(&fx, &run).state;
+            let expected = if gone { RunState::Failed } else { RunState::Blocked };
+            assert_eq!(state, expected, "gone: {gone}");
+        }
     }
 
     #[test]
