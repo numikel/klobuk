@@ -580,8 +580,8 @@ struct Assessment {
     /// A gate run is in flight, or the check of main after a merge is still owed. Such a run is not
     /// over until it has been concluded, even when no issue is open any more.
     gate_busy: bool,
-    /// This serve will start a worker next tick: `--dispatch` is on and the allocation plan has a
-    /// slot. Without `--dispatch` nothing here ever starts work, so a plan slot is no progress.
+    /// This serve will start a worker next tick: `--dispatch` is on, the allocation plan has a slot
+    /// and the one-session rule lets it start (a pause is `paused`). Without `--dispatch` nothing here ever starts work, so a plan slot is no progress.
     can_start: bool,
     /// The loop is paused for the usage limits: that it starts nothing is no dead end.
     paused: bool,
@@ -629,11 +629,14 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
     let busy = gate_busy
         || runs.iter().any(|r| run_is_busy(r.state))
         || ctx.store.merge_queue()?.iter().any(|m| merge_is_busy(m.state));
-    // The plan shells out to git, so only ask for it when its answer decides "stuck".
+    let paused = ctx.brake().pause().is_some();
+    // The plan shells out to git, so only ask for it when its answer decides "stuck". A slot is not
+    // enough: without a usage reading a waiting worker holds back the next start. A pause is left out,
+    // `decide` judges it by itself.
     let can_start = if !dispatch || open.is_empty() || busy {
         false
     } else {
-        !super::run::current_plan(ctx)?.slots.is_empty()
+        !super::run::current_plan(ctx)?.slots.is_empty() && (paused || ctx.may_start_session()?)
     };
     Ok(Assessment {
         open,
@@ -647,7 +650,7 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
         busy,
         gate_busy,
         can_start,
-        paused: ctx.brake().pause().is_some(),
+        paused,
         questions_waiting: questions_waiting(ctx)?,
         waits: owner_waits(ctx)?,
     })

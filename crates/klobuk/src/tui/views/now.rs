@@ -703,7 +703,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
     }
     lines.push(Line::raw(""));
 
-    lines.push(up_next_line(snap, theme));
+    lines.push(up_next_line(snap, width, theme));
     lines.push(done_line(snap, width, theme));
 
     // Scroll so the selected row stays on screen when the sections are taller than the area.
@@ -719,7 +719,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
     frame.render_widget(Paragraph::new(shown), area);
 }
 
-fn up_next_line(snap: &Snapshot, theme: &Theme) -> Line<'static> {
+fn up_next_line(snap: &Snapshot, width: usize, theme: &Theme) -> Line<'static> {
     let next = up_next(snap);
     let head = Span::styled(format!(" UP NEXT ({})", next.count), theme.bold());
     if next.count == 0 {
@@ -729,22 +729,38 @@ fn up_next_line(snap: &Snapshot, theme: &Theme) -> Line<'static> {
             Span::styled("nothing is waiting to start", theme.dim()),
         ]);
     }
-    let mut text = next
-        .ids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if next.count > next.ids.len() {
-        text.push_str(" …");
-    }
-    if let Some(dep) = &next.waits_for {
-        text.push_str(&format!(" waiting for {dep}"));
-    }
+    // the first `ids` ids, with the shared dependency when `dep`
+    let listed = |ids: usize, dep: bool| {
+        let mut text = next
+            .ids
+            .iter()
+            .take(ids)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if ids > 0 && next.count > ids {
+            text.push_str(" …");
+        }
+        if let Some(on) = next.waits_for.as_ref().filter(|_| dep) {
+            text.push_str(&format!(" waiting for {on}"));
+        }
+        text
+    };
     let waiting = snap.run_counts().waiting;
+    let mut text = listed(next.ids.len(), true);
     if waiting >= snap.max_waiting {
         let held = workers_waiting(waiting);
-        text.push_str(&format!(" · none starts: {held} (max {})", snap.max_waiting));
+        let reason = format!("none starts: {held} (max {})", snap.max_waiting);
+        // the reason is shown nowhere else in this view: the ids and the dependency make room for it
+        let used =
+            text_width(&format!(" UP NEXT ({})   ", next.count)) + text_width(" · ") + text_width(&reason);
+        let room = width.saturating_sub(used);
+        let fewer = |dep: bool| (1..=next.ids.len()).rev().map(move |ids| (ids, dep));
+        text = fewer(true)
+            .chain(fewer(false))
+            .map(|(ids, dep)| listed(ids, dep))
+            .find(|t| text_width(t) <= room)
+            .map_or_else(|| reason.clone(), |t| format!("{t} · {reason}"));
     }
     Line::from(vec![head, Span::raw(format!("   {text}"))])
 }

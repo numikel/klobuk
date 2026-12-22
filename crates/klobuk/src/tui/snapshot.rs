@@ -481,9 +481,10 @@ impl Snapshot {
         }
     }
 
-    /// Worker and reviewer runs that hold a slot, counted by the scheduler's own function, so the
-    /// header can never disagree with `klobuk run plan`. `runs` is every run that has not ended, which
-    /// is more than that: stalled and over-budget runs hold no slot.
+    /// The active worker and reviewer runs, counted by the scheduler's own function, so the header
+    /// can never disagree with `klobuk run plan`. `workers` includes the waiting ones, which hold no
+    /// slot ([`scheduler::RunCounts::working`]). `runs` is every run that has not ended, which is more
+    /// than that: stalled and over-budget runs are not counted.
     pub fn run_counts(&self) -> scheduler::RunCounts {
         scheduler::count_active_runs(&self.issues, &self.runs, &self.waiting_runs)
     }

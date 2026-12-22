@@ -3285,3 +3285,34 @@ fn max_waiting_runs_stop_new_workers_until_one_goes_on() {
     let res = repo.ok(&["serve", "--once", "--dispatch"]);
     assert_eq!(res["started"], serde_json::json!([b.clone()]), "{res}");
 }
+
+#[test]
+fn without_a_reading_a_waiting_worker_parks_the_loop_although_the_plan_has_a_slot() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    // a start by hand is not held back by the missing reading
+    repo.ok(&["run", "start", &a]);
+    let b = repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
+    stop_and_wait_for_the_owner(&repo, &a);
+
+    let (v, code) = last_line_json(
+        &repo,
+        &[
+            "serve",
+            "--until-done",
+            "--dispatch",
+            "--exit-when-waiting",
+            "--max-ticks",
+            "3",
+            "--interval",
+            "1",
+        ],
+    );
+    assert_eq!(v["result"]["reason"], "stuck", "{v}");
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["result"]["waiting"][0]["issue"], a.as_str(), "{v}");
+    assert_eq!(repo.ok(&["issue", "show", &b])["issue"]["status"], "ready");
+    let plan = repo.ok(&["run", "plan"]);
+    assert_eq!(plan["slots"][0]["issue"], b.as_str(), "{plan}");
+}

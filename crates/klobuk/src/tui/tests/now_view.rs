@@ -210,6 +210,34 @@ fn up_next_and_the_header_say_when_too_many_workers_wait() {
 }
 
 #[test]
+fn the_reason_that_none_starts_stays_whole_at_the_minimum_width() {
+    let asking = ["asf-306", "asf-307", "asf-308"];
+    let mut issues: Vec<Issue> = asking
+        .iter()
+        .map(|i| issue(i, "asks", Status::InProgress))
+        .collect();
+    for n in 310..322 {
+        issues.push(issue(&format!("asf-{n}"), "Later", Status::Backlog));
+    }
+    let mut s = desk(issues);
+    s.deps = (310..322).map(|n| dep(&format!("asf-{n}"), "asf-308")).collect();
+    s.runs = asking.iter().map(|i| run(i, RunState::Blocked, 0.0)).collect();
+    s.waiting_runs = s.runs.iter().map(|r| r.id.clone()).collect();
+    s.max_waiting = 3;
+    let t = render_to_text(&App::new(s.clone()), MIN_WIDTH, 30);
+    assert!(
+        t.contains("UP NEXT (12)   asf-310, asf-311 … · none starts: 3 workers wait for you (max 3)"),
+        "{t}"
+    );
+    // where there is room nothing is shortened
+    let t = render_to_text(&App::new(s), 120, 30);
+    assert!(
+        t.contains("asf-310, asf-311, asf-312 … waiting for asf-308 · none starts: 3 workers"),
+        "{t}"
+    );
+}
+
+#[test]
 fn done_today_lists_ids_closed_on_the_local_date_newest_first_and_truncates_with_an_ellipsis() {
     let closed = |n: u32, at: &str| {
         let mut i = issue(&format!("asf-{n}"), "done", Status::Done);
