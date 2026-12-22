@@ -718,3 +718,45 @@ fn the_commands_commit_staged_deletions_and_renames() {
         "`rm --cached` keeps the file on disk"
     );
 }
+
+// ---- the log of configuration changes (asf-271) ----------------------------------------------------
+
+/// The `config.changed` events of the store, oldest first.
+fn changes(r: &Repo) -> Vec<klobuk_core::Event> {
+    use klobuk_core::IssueStore;
+    let store = klobuk_store::SqliteStore::open(&r.path().join(".factory/factory.db")).unwrap();
+    let mut events = store.events_since(0, usize::MAX).unwrap();
+    events.retain(|e| e.kind == "config.changed");
+    events
+}
+
+#[test]
+fn a_change_through_the_cli_records_one_event_with_who_key_old_and_new() {
+    let r = Repo::initialised();
+    r.ok(&[
+        "config",
+        "set",
+        "limits.weekly_reserve_pct",
+        "20",
+        "--lane",
+        "orchestrator",
+    ]);
+
+    let events = changes(&r);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].actor.as_deref(), Some("orchestrator"));
+    assert!(!events[0].ts.is_empty());
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({"key": "limits.weekly_reserve_pct", "old": 10, "new": 20})
+    );
+}
+
+#[test]
+fn a_set_that_changes_nothing_records_nothing() {
+    let r = Repo::initialised();
+    r.ok(&["config", "set", "limits.weekly_reserve_pct", "10"]);
+    r.ok(&["config", "set", "worker.budget_usd", "5"]);
+    r.err(&["config", "set", "limits.weekly_reserve_pct", "99"]);
+    assert_eq!(changes(&r).len(), 0);
+}

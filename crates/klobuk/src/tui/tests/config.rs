@@ -797,3 +797,49 @@ fn refused_unset_leaves_the_file_byte_identical() {
 fn footer_text(t: &str) -> String {
     t.lines().last().unwrap_or("").to_string()
 }
+
+#[test]
+fn a_change_from_the_view_records_one_event_by_human_and_a_no_op_none() {
+    use crate::tui::edit_config;
+    use klobuk_core::IssueStore;
+    let (dir, _) = config_dir(Config::default_toml());
+    let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+    let mut a = at(Config::default_toml(), "review.required");
+
+    let action = a.handle_key(key(' '));
+    let msg = edit_config(dir.path(), &store, &action).unwrap();
+    assert!(msg.starts_with("review.required: "), "{msg}");
+
+    // the same value again, a refused value and an action that edits nothing record nothing
+    edit_config(dir.path(), &store, &action).unwrap();
+    let refused = Action::SetConfig("scheduler.max_parallel".into(), "0".into());
+    assert!(edit_config(dir.path(), &store, &refused)
+        .unwrap()
+        .starts_with("error"));
+    assert_eq!(edit_config(dir.path(), &store, &Action::Tick), None);
+
+    let events = store.events_since(0, 10).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, "config.changed");
+    assert_eq!(events[0].actor.as_deref(), Some("human"));
+    assert_eq!(
+        events[0].payload,
+        serde_json::json!({"key": "review.required", "old": false, "new": true})
+    );
+}
+
+#[test]
+fn putting_a_key_back_to_its_default_is_recorded() {
+    use crate::tui::edit_config;
+    use klobuk_core::IssueStore;
+    let (dir, _) = config_dir("[worker]\nmodel = \"sonnet\"\n");
+    let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+
+    edit_config(dir.path(), &store, &Action::UnsetConfig("worker.model".into())).unwrap();
+
+    let events = store.events_since(0, 10).unwrap();
+    assert_eq!(
+        events.iter().map(|e| e.payload.clone()).collect::<Vec<_>>(),
+        [serde_json::json!({"key": "worker.model", "old": "sonnet", "new": null})]
+    );
+}

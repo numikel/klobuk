@@ -637,6 +637,11 @@ klobuk config set worker.model sonnet
 klobuk config set planner.model opus
 ```
 
+`klobuk config set` and the Config view of the TUI record every change of a value in the store: when,
+who (`human` from the TUI, the lane the command runs as otherwise), the key, the old and the new
+value. The Log view lists them. A save that changes no value records nothing. Editing
+`config.toml` by hand is not logged: Klobuk does not try to detect it.
+
 A sensible split: planning and review on a stronger model (`opus` or `sonnet`), implementation on
 `sonnet` or `haiku`.
 

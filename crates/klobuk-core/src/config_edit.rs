@@ -7,6 +7,31 @@
 use toml_edit::{Decor, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::config::{Config, ConfigError};
+use crate::model::NewEvent;
+
+/// The kind of the event one change of a setting records.
+pub const CHANGE_EVENT: &str = "config.changed";
+
+/// Keys whose value must never reach the event log. This list is the only place that decides it.
+/// No setting holds a secret today; a key that ever does goes here, and then no change of it is logged.
+const NEVER_LOGGED: &[&str] = &[];
+
+/// The event of `actor` changing `key` from `old` to `new`; `None` when nothing changed or the key
+/// is in [`NEVER_LOGGED`].
+pub fn change_event(
+    key: &str,
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+    actor: &str,
+) -> Option<NewEvent> {
+    (old != new && !NEVER_LOGGED.contains(&key)).then(|| NewEvent {
+        kind: CHANGE_EVENT.to_string(),
+        issue_id: None,
+        run_id: None,
+        actor: Some(actor.to_string()),
+        payload: serde_json::json!({"key": key, "old": old, "new": new}),
+    })
+}
 
 /// Keys the CLI and the TUI may change, with a one-line description each. The order is the order of
 /// the Config view (models, budgets, flow, notifications); [`FIELDS`] lists the same keys in it.

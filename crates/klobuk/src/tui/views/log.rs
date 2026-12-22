@@ -13,9 +13,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
+use klobuk_core::config_edit::CHANGE_EVENT;
 use klobuk_core::run::{ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 
+use crate::commands::config::display;
 use crate::commands::merge::GATES_REUSED;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::{b, Binding, Group, Slot, HELP_MOVE, HELP_OPEN, NORMAL};
@@ -690,6 +692,17 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             };
             said(Sym::Needs, head, &[])
         }
+        CHANGE_EVENT => said(
+            Sym::Waiting,
+            format!(
+                "config {} {} -> {} ({})",
+                text(e, "key").unwrap_or("?"),
+                display(&e.payload["old"]),
+                display(&e.payload["new"]),
+                e.actor.as_deref().unwrap_or("someone")
+            ),
+            &[],
+        ),
         "store.imported" => said(Sym::Waiting, "store imported from the JSONL export", &[]),
         // the gating line says it, and `run verified` is the verification's own line
         GATES_REUSED | RUN_VERIFIED => None,

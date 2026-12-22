@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use klobuk_core::*;
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyEventKind};
 
+use crate::commands::config::{log_change, value_of};
 use crate::commands::serve::{request_loop_stop, start_loop};
 use crate::ctx::{Ctx, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
@@ -69,6 +70,32 @@ pub(crate) fn config_set_status(root: &Path, key: &str, value: &str) -> String {
 /// [`config_set_status`] (a refused key leaves the file byte-identical).
 pub(crate) fn config_unset_status(root: &Path, key: &str) -> String {
     config_edit_status(root, key, |text| klobuk_core::config_edit::unset_key(text, key))
+}
+
+/// Carries out `SetConfig` / `UnsetConfig` and records a changed value in the store as the human's;
+/// returns the status line, `None` for any other action.
+pub(crate) fn edit_config(root: &Path, store: &impl IssueStore, action: &Action) -> Option<String> {
+    let before = read_config_text(root).ok();
+    let (key, status) = match action {
+        Action::SetConfig(key, value) => (key, config_set_status(root, key, value)),
+        Action::UnsetConfig(key) => (key, config_unset_status(root, key)),
+        _ => return None,
+    };
+    let value = |text: &Option<String>| {
+        let config = Config::from_toml(text.as_deref()?).ok()?;
+        value_of(&config, key).ok()
+    };
+    let after = read_config_text(root).ok();
+    // a refused edit and a save of the same text leave nothing to record
+    if before == after {
+        return Some(status);
+    }
+    let old = value(&before).unwrap_or_default();
+    let new = value(&after).unwrap_or_default();
+    Some(match log_change(store, LANE_HUMAN, key, &old, &new) {
+        Ok(()) => status,
+        Err(e) => format!("{status} · not logged: {e}"),
+    })
 }
 
 /// Status line for a sent key sequence: `sent 2 enter to asf-27`.
@@ -438,8 +465,9 @@ fn execute(action: Action, ctx: &Ctx, worker: &Worker<'_>) -> Result<Option<Stri
             let usd = parse_usd(&typed)?;
             Some(crate::commands::run::raise_budget(ctx, &id, usd)?.text())
         }
-        Action::SetConfig(key, value) => Some(config_set_status(&ctx.root, &key, &value)),
-        Action::UnsetConfig(key) => Some(config_unset_status(&ctx.root, &key)),
+        action @ (Action::SetConfig(..) | Action::UnsetConfig(_)) => {
+            edit_config(&ctx.root, &ctx.store, &action)
+        }
         Action::MarkRead(id) => {
             let n = ctx.store.mark_read(LANE_HUMAN, &id)?;
             Some(format!("{id}: {n} message(s) marked read"))

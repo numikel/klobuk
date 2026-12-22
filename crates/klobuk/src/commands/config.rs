@@ -1,19 +1,20 @@
 //! `klobuk config show` and `klobuk config set <key> <value>`.
 //!
-//! Both work on `.factory/config.toml` only; neither opens the issue store. `set` is the text edit of
+//! `show` works on `.factory/config.toml` only. `set` is the text edit of
 //! `klobuk_core::config_edit::set_key`, written back as UTF-8 without BOM and with LF endings, and only
-//! when the edit succeeded — a refused key or value leaves the file byte-identical.
+//! when the edit succeeded — a refused key or value leaves the file byte-identical. A change of a
+//! value is then recorded in the store ([`log_change`], shared with the TUI Config view).
 
 use std::path::PathBuf;
 
-use klobuk_core::config_edit::{apply_note, editable_keys, lookup, set_key};
-use klobuk_core::Config;
+use klobuk_core::config_edit::{apply_note, change_event, editable_keys, lookup, set_key};
+use klobuk_core::{Config, IssueStore, StoreError};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::repo::{uncommitted, Uncommitted};
 use crate::cli::{Cli, ConfigCmd};
-use crate::ctx::{start_dir, CONFIG_FILE, FACTORY_DIR};
+use crate::ctx::{start_dir, Ctx, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, ErrorCode, Rendered};
 
@@ -40,16 +41,30 @@ fn read_config(cli: &Cli) -> Result<(PathBuf, String), AppError> {
 }
 
 /// The value of the dotted `key` in `config`; `null` for an unset optional such as `worker.model`.
-fn value_of(config: &Config, key: &str) -> Result<Value, AppError> {
+pub(crate) fn value_of(config: &Config, key: &str) -> Result<Value, AppError> {
     let root = serde_json::to_value(config).map_err(|e| AppError::new(ErrorCode::Backend, e.to_string()))?;
     Ok(lookup(&root, key).cloned().unwrap_or(Value::Null))
 }
 
-fn display(value: &Value) -> String {
+pub(crate) fn display(value: &Value) -> String {
     match value {
         Value::Null => "(unset)".to_string(),
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+/// Records that `actor` changed `key` from `old` to `new`; a value that stayed records nothing.
+pub(crate) fn log_change(
+    store: &impl IssueStore,
+    actor: &str,
+    key: &str,
+    old: &Value,
+    new: &Value,
+) -> Result<(), StoreError> {
+    match change_event(key, old, new, actor) {
+        Some(event) => store.append_event(&event).map(drop),
+        None => Ok(()),
     }
 }
 
@@ -96,8 +111,14 @@ fn set(cli: &Cli, key: &str, value: &str) -> Result<Rendered, AppError> {
     let edited = set_key(&text, key, value)?;
     let config = Config::from_toml(&edited)?;
     let new = value_of(&config, key)?;
+    // opened before the write: a store that cannot be opened refuses the change instead of losing its record
+    let ctx = Ctx::load(cli)?;
     let file = format!("{FACTORY_DIR}/{CONFIG_FILE}");
     std::fs::write(root.join(&file), edited.as_bytes())?;
+    // the file is written: a failed record is said, it does not fail the command
+    if let Err(e) = log_change(&ctx.store, &ctx.author(), key, &old, &new) {
+        eprintln!("klobuk: the change of {key} is saved but not logged: {e}");
+    }
     // the file is written: a failed check is said, it does not fail the command
     let uncommitted = match uncommitted(&root, &config, &[]) {
         Ok(found) => found.and_then(|u| u.only(|f| f == file)),

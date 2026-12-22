@@ -1157,3 +1157,40 @@ fn a_reviewer_that_was_lost_says_so() {
     assert!(shown[0].contains("reviewer was lost"), "{shown:?}");
     assert!(!shown[0].contains('{'), "{shown:?}");
 }
+
+#[test]
+fn a_config_change_reads_as_key_old_new_and_who_and_is_filtered() {
+    let change = |seq, key: &str, old: serde_json::Value, new: serde_json::Value| {
+        let mut e = ev(
+            seq,
+            "2026-11-06T11:00:00Z",
+            "config.changed",
+            None,
+            serde_json::json!({"key": key, "old": old, "new": new}),
+        );
+        e.actor = Some("human".into());
+        e
+    };
+    let s = log_desk(vec![
+        change(2, "limits.weekly_reserve_pct", 30.into(), 20.into()),
+        change(1, "worker.model", serde_json::Value::Null, "sonnet".into()),
+    ]);
+    assert_eq!(
+        lines(&s),
+        [
+            format!(
+                "{} config limits.weekly_reserve_pct 30 -> 20 (human)",
+                Sym::Waiting.glyph()
+            ),
+            format!(
+                "{} config worker.model (unset) -> sonnet (human)",
+                Sym::Waiting.glyph()
+            ),
+        ]
+    );
+    let mut a = log_app(s);
+    for c in "/weekly".chars() {
+        a.handle_key(key(c));
+    }
+    assert!(render_to_text(&a, 120, 30).contains("1 of 2 events"));
+}
