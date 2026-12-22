@@ -3316,3 +3316,47 @@ fn without_a_reading_a_waiting_worker_parks_the_loop_although_the_plan_has_a_slo
     let plan = repo.ok(&["run", "plan"]);
     assert_eq!(plan["slots"][0]["issue"], b.as_str(), "{plan}");
 }
+
+#[test]
+fn until_done_waits_for_a_pending_permission_request_and_names_it() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    repo.ok(&["run", "start", &a]);
+    let store = SqliteStore::open(&repo.path().join(".factory/factory.db")).unwrap();
+    let run = store.runs(None, true).unwrap()[0].clone();
+    let asked = store
+        .request_permission(&run.id, "Bash", r#"{"command":"make orchard"}"#)
+        .unwrap();
+
+    let res = repo.ok(&["serve", "--once"]);
+    assert_eq!(res["questions_waiting"], 1, "{res}");
+
+    // nothing is eventful for a waiting loop, so it prints no line: watch what it tells the owner
+    let mut child = repo
+        .klobuk()
+        .args(["serve", "--until-done", "--interval", "1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let told = || {
+        notifications(&repo)
+            .iter()
+            .any(|n| n.to_string().contains("permission"))
+    };
+    let deadline = std::time::Instant::now() + WAIT;
+    while !told() && std::time::Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        store.touch_permission(asked.id).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        told(),
+        "the owner is told of the request: {:?}",
+        notifications(&repo)
+    );
+    assert!(running, "the loop waits for the answer");
+}

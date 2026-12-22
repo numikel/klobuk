@@ -357,6 +357,7 @@ fn wait_kind(source: &NeedSource) -> WaitKind {
         NeedSource::BlockedRun => WaitKind::RunBlocked,
         NeedSource::Question(_) => WaitKind::Question,
         NeedSource::Reply(_) => WaitKind::RunBlocked,
+        NeedSource::Permission(_) => WaitKind::Permission,
         NeedSource::Run(RunState::Failed) => WaitKind::RunFailed,
         NeedSource::Run(RunState::Stalled) => WaitKind::RunStalled,
         NeedSource::Run(_) => WaitKind::RunOverBudget,
@@ -869,7 +870,9 @@ fn explain_loop(snap: &Snapshot) -> Action {
 fn answer(snap: &Snapshot, row: Option<NowRow>) -> Action {
     match row {
         Some(NowRow::Need(n)) => match n.source {
-            NeedSource::BlockedRun | NeedSource::Run(RunState::Stalled) => Action::OpenAnswer(n.issue),
+            NeedSource::BlockedRun | NeedSource::Permission(_) | NeedSource::Run(RunState::Stalled) => {
+                Action::OpenAnswer(n.issue)
+            }
             NeedSource::Question(question) => answer_question(snap, n.issue, question),
             NeedSource::Reply(_) => stopped_reply_input(snap, n.issue),
             _ if n.is_parked() => Action::Status(format!("{}: {PARKED_ADVICE}", n.issue)),

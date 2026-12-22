@@ -135,7 +135,7 @@ fn blocked_runs(states: impl IntoIterator<Item = RunState>) -> usize {
 }
 
 /// What waits for the operator: QUESTIONs to `human` nobody has answered (on issues that are not
-/// finished) plus runs in `blocked` (an agent sitting on a prompt).
+/// finished), pending permission requests and runs in `blocked` (an agent sitting on a prompt).
 fn questions_waiting(ctx: &Ctx) -> Result<usize, AppError> {
     let mut n = 0;
     for issue in ctx
@@ -147,6 +147,13 @@ fn questions_waiting(ctx: &Ctx) -> Result<usize, AppError> {
         n += unanswered_questions(&ctx.store.comments(&issue.id)?).len();
     }
     let runs = ctx.store.runs(None, true)?;
+    let requests = ctx.store.pending_permissions()?;
+    n += requests.len();
+    // a blocked run with a request is that request, not one more thing
+    let runs: Vec<_> = runs
+        .into_iter()
+        .filter(|r| r.state != RunState::Blocked || requests.iter().all(|p| p.run_id != r.id))
+        .collect();
     // a stopped worker that asked is counted with its question already
     let counted = remind::owner_asks(&ctx.store, &runs)?
         .values()
@@ -173,6 +180,7 @@ impl OwnerWait {
         match self.kind {
             WaitKind::RunBlocked if self.reply => "waits for your reply",
             WaitKind::Question => "question",
+            WaitKind::Permission => "permission request",
             WaitKind::RunBlocked => "worker waits for input",
             WaitKind::RunStalled => "worker stalled",
             WaitKind::RunOverBudget => "worker over budget",
@@ -194,6 +202,9 @@ impl OwnerWait {
             line.push_str(&format!(
                 " (`klobuk run reply {id} \"<text>\"`; the worker goes on after it)"
             ));
+        }
+        if self.kind == WaitKind::Permission {
+            line.push_str(" (`klobuk run permit` shows it in full)");
         }
         line
     }

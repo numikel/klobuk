@@ -190,6 +190,13 @@ pub enum Mode {
         buf: String,
         target: InputTarget,
     },
+    /// One permission request in full, scrolled `scroll` lines down; `reason` is `Some` while the
+    /// sentence of a denial is typed.
+    Permission {
+        request: i64,
+        scroll: u16,
+        reason: Option<String>,
+    },
     /// The questions klobuk holds itself: no pane is involved.
     Questions(Asking),
     Confirm {
@@ -305,6 +312,8 @@ impl Mode {
             Mode::Normal => ModeKind::Normal,
             Mode::Input { .. } => ModeKind::Input,
             Mode::Confirm { .. } => ModeKind::Confirm,
+            Mode::Permission { reason: None, .. } => ModeKind::Permission,
+            Mode::Permission { .. } => ModeKind::PermissionReason,
             Mode::Answer { text: None, .. } => ModeKind::Answer,
             Mode::Answer { text: Some(_), .. } => ModeKind::AnswerText,
             Mode::Questions(a) if a.text.is_none() => ModeKind::Questions,
@@ -533,6 +542,79 @@ pub const BINDINGS: &[Binding] = &[
         &[M::AnswerText],
         Slot::Hint,
     ),
+    // ---- Permission request ----
+    b(
+        "y",
+        "once",
+        "allow this call once",
+        Group::Window,
+        ANY,
+        &[M::Permission],
+        Slot::Hint,
+    ),
+    b(
+        "s",
+        "this run",
+        "allow this exact tool and input for the rest of the run",
+        Group::Window,
+        ANY,
+        &[M::Permission],
+        Slot::Hint,
+    ),
+    b(
+        "n",
+        "deny",
+        "deny, with a reason the worker receives",
+        Group::Window,
+        ANY,
+        &[M::Permission],
+        Slot::Hint,
+    ),
+    b(
+        "Left / Right",
+        "switch",
+        "show the previous or next pending request (h / l work too)",
+        Group::Window,
+        ANY,
+        &[M::Permission],
+        Slot::Hint,
+    ),
+    b(
+        "j / k",
+        "scroll",
+        "scroll a long input (arrows, PageUp / PageDown, g / G work too)",
+        Group::Window,
+        ANY,
+        &[M::Permission],
+        Slot::Hint,
+    ),
+    b(
+        "Esc",
+        "close",
+        "close without answering",
+        Group::Window,
+        ANY,
+        &[M::Permission],
+        Slot::Hint,
+    ),
+    b(
+        "Enter",
+        "deny",
+        "deny with the typed reason",
+        Group::Window,
+        ANY,
+        &[M::PermissionReason],
+        Slot::Hint,
+    ),
+    b(
+        "Esc",
+        "back",
+        "go back to the request",
+        Group::Window,
+        ANY,
+        &[M::PermissionReason],
+        Slot::Hint,
+    ),
     // ---- Questions klobuk holds ----
     b(
         "j / k",
@@ -692,6 +774,8 @@ fn scrolled(key: &KeyEvent, scroll: u16, max: u16) -> Option<u16> {
 pub fn handle_key(mode: Mode, key: KeyEvent, scroll_max: u16) -> (Option<Mode>, Action) {
     match mode {
         Mode::Normal => (None, Action::None),
+        // see `permission_key`, which the app calls
+        mode @ Mode::Permission { .. } => (Some(mode), Action::None),
         Mode::Input {
             prompt,
             mut buf,
@@ -985,6 +1069,191 @@ pub struct Screen<'a> {
     pub scroll_max: &'a Cell<u16>,
 }
 
+/// The keys of the permission window; `pending` is what waits now. A request that stopped waiting
+/// takes no answer, and only Left or Right moves to another one.
+pub fn permission_key(
+    mode: Mode,
+    key: KeyEvent,
+    scroll_max: u16,
+    pending: &[Permission],
+) -> (Option<Mode>, Action) {
+    let Mode::Permission {
+        request,
+        mut scroll,
+        mut reason,
+    } = mode
+    else {
+        return (Some(mode), Action::None);
+    };
+    let keep = |request, scroll, reason| {
+        let mode = Mode::Permission {
+            request,
+            scroll,
+            reason,
+        };
+        (Some(mode), Action::None)
+    };
+    if is_chord(&key) {
+        return keep(request, scroll, reason);
+    }
+    let waits = pending.iter().any(|p| p.id == request);
+    if let Some(text) = &mut reason {
+        match key.code {
+            KeyCode::Esc => reason = None,
+            KeyCode::Enter => {
+                let why = text.trim().to_string();
+                if waits && !why.is_empty() {
+                    return (None, Action::Permit(request, PermissionAnswer::Deny(why)));
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                scroll = scrolled(&key, scroll, scroll_max).unwrap_or(scroll);
+            }
+            _ => {
+                edit_line(text, &key);
+            }
+        }
+        return keep(request, scroll, reason);
+    }
+    let answer = |a| (None, Action::Permit(request, a));
+    match key.code {
+        KeyCode::Esc => (None, Action::None),
+        KeyCode::Char('y') if waits => answer(PermissionAnswer::Once),
+        KeyCode::Char('s') if waits => answer(PermissionAnswer::ForRun),
+        KeyCode::Char('n') if waits => keep(request, scroll, Some(String::new())),
+        KeyCode::Right | KeyCode::Char('l') => {
+            let next = pending.iter().find(|p| p.id > request).or(pending.first());
+            match next {
+                Some(p) if p.id != request => keep(p.id, 0, None),
+                _ => keep(request, scroll, None),
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            let back = pending.iter().rev().find(|p| p.id < request).or(pending.last());
+            match back {
+                Some(p) if p.id != request => keep(p.id, 0, None),
+                _ => keep(request, scroll, None),
+            }
+        }
+        _ => {
+            if waits {
+                scroll = scrolled(&key, scroll, scroll_max).unwrap_or(scroll);
+            }
+            keep(request, scroll, None)
+        }
+    }
+}
+
+/// `text` in rows of at most `width` columns, cut between characters: every space stays, so what is
+/// approved is what is shown.
+fn hard_wrap(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    let mut one = [0; 4];
+    for c in text.chars() {
+        let w = text_width(c.encode_utf8(&mut one));
+        if used + w > width && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().expect("a row").push(c);
+        used += w;
+    }
+    rows
+}
+
+/// The window of one permission request: the tool, the whole input and the three answers.
+#[allow(clippy::too_many_arguments)]
+fn permission_overlay(
+    frame: &mut Frame,
+    area: Rect,
+    request: i64,
+    scroll: u16,
+    reason: Option<&str>,
+    snap: &Snapshot,
+    theme: &Theme,
+    scroll_max: &Cell<u16>,
+) {
+    let popup = area.centered(Constraint::Max(110), Constraint::Percentage(90));
+    let at = snap.permissions.iter().position(|p| p.id == request);
+    let heading = match at {
+        Some(n) => format!(
+            " permission request #{request} · {} · {} of {} ",
+            snap.permissions[n].issue_id,
+            n + 1,
+            snap.permissions.len()
+        ),
+        None => format!(" permission request #{request} "),
+    };
+    let block = Block::bordered()
+        .title(heading)
+        .title_style(theme.bold())
+        .border_style(theme.warn());
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let keys: Vec<Line> = match (at, reason) {
+        (None, _) => vec![Line::styled(" Esc  close", theme.dim())],
+        (Some(_), Some(text)) => {
+            // the end of the text, where the cursor is
+            let room = (inner.width as usize).saturating_sub(10);
+            let skip = text.chars().count().saturating_sub(room);
+            let tail: String = text.chars().skip(skip).collect();
+            vec![
+                Line::from(format!(" reason: {tail}▏")),
+                Line::styled(" Enter  deny with this reason   Esc  back", theme.dim()),
+            ]
+        }
+        (Some(_), None) => [
+            " y  allow this call once",
+            " s  allow this exact tool and input for the rest of this run",
+            " n  deny with a reason the worker receives",
+            " Esc  close without answering",
+        ]
+        .into_iter()
+        .map(|l| Line::styled(l, theme.bold()))
+        .collect(),
+    };
+    let [body, more, foot] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(keys.len() as u16),
+    ])
+    .areas(inner);
+    let width = (body.width as usize).max(8);
+    let text = match at {
+        Some(n) => {
+            let p = &snap.permissions[n];
+            let mut text = vec![format!("tool: {}", visible_controls(&p.tool)), String::new()];
+            text.extend(permission_lines(&p.input));
+            text
+        }
+        None => vec![
+            "This request no longer waits: it was answered, or its hook gave up.".into(),
+            match snap.permissions.len() {
+                0 => String::new(),
+                n => format!("Left / Right shows the {n} that wait."),
+            },
+        ],
+    };
+    let lines: Vec<String> = text.iter().flat_map(|l| hard_wrap(l, width)).collect();
+    let height = body.height as usize;
+    let top = clamp_scroll(scroll_max, lines.len(), height, scroll);
+    let below = lines.len().saturating_sub(top as usize + height);
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(top as usize)
+        .take(height)
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(shown), body);
+    if below > 0 {
+        let note = format!("▼ {below} more lines below");
+        frame.render_widget(Paragraph::new(Line::styled(note, theme.warn())), more);
+    }
+    frame.render_widget(Paragraph::new(keys), foot);
+}
+
 /// Draws the open window `mode`.
 pub fn render(frame: &mut Frame, s: &Screen, mode: &Mode) {
     match mode {
@@ -996,6 +1265,20 @@ pub fn render(frame: &mut Frame, s: &Screen, mode: &Mode) {
         } => {
             answer_overlay(frame, s.body, id, screen, text.as_deref(), walk, s.snap, s.theme);
         }
+        Mode::Permission {
+            request,
+            scroll,
+            reason,
+        } => permission_overlay(
+            frame,
+            s.body,
+            *request,
+            *scroll,
+            reason.as_deref(),
+            s.snap,
+            s.theme,
+            s.scroll_max,
+        ),
         Mode::Questions(asking) => questions_overlay(frame, s.body, asking, s.snap, s.theme),
         Mode::Comment { comment, scroll } => {
             comment_modal(frame, s.body, comment, *scroll, s.theme, s.scroll_max);

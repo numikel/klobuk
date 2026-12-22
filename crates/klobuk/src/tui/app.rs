@@ -111,6 +111,8 @@ pub enum Action {
     Answer(IssueId, i64, String),
     /// The answers to the questions klobuk holds: QUESTION comment and text, together.
     AnswerHeld(IssueId, Vec<(i64, String)>),
+    /// Answer a permission request (`klobuk run permit <nr> …`).
+    Permit(i64, PermissionAnswer),
     /// Rerun verification of the issue's run in the background (`klobuk run verify <id>`).
     Verify(IssueId),
     /// Re-queue the issue's failed or blocked merge item in the background (`klobuk merge retry <id>`).
@@ -462,6 +464,23 @@ impl App {
         }
     }
 
+    fn permission_window(&self, action: &Action) -> Option<Mode> {
+        let (Action::OpenAnswer(id)
+        | Action::OpenInput {
+            target: InputTarget::Reply(id),
+            ..
+        }) = action
+        else {
+            return None;
+        };
+        self.scroll_max.set(u16::MAX);
+        Some(Mode::Permission {
+            request: self.snap.permission_of(id)?,
+            scroll: 0,
+            reason: None,
+        })
+    }
+
     fn question_window(&self, action: &Action) -> Option<Mode> {
         let (id, question) = match action {
             Action::OpenAnswer(id) => (id, None),
@@ -489,6 +508,11 @@ impl App {
     /// Carries out what a view or a window asked for inside the app and returns what is left for the
     /// event loop.
     fn dispatch(&mut self, action: Action) -> Action {
+        // every way to answer a worker with a pending permission request leads to the request first
+        if let Some(window) = self.permission_window(&action) {
+            self.overlays.push(window);
+            return Action::None;
+        }
         // every way to answer such a worker leads to the window of its questions, except to its pane
         // while a permission prompt waits there
         if let Some(window) = self.question_window(&action) {
@@ -545,7 +569,13 @@ impl App {
             return Action::Quit;
         }
         if let Some(top) = self.overlays.pop() {
-            let (keep, action) = overlays::handle_key(top, key, self.scroll_max.get());
+            let (keep, action) = match top {
+                // needs to know what still waits
+                Mode::Permission { .. } => {
+                    overlays::permission_key(top, key, self.scroll_max.get(), &self.snap.permissions)
+                }
+                top => overlays::handle_key(top, key, self.scroll_max.get()),
+            };
             self.overlays.extend(keep);
             return self.dispatch(action);
         }

@@ -64,6 +64,10 @@ pub enum ModeKind {
     Questions,
     /// The same while a free-text answer is typed.
     QuestionsText,
+    /// The window of one permission request.
+    Permission,
+    /// The same while the reason of a denial is typed.
+    PermissionReason,
     /// The full-comment modal of the Inbox.
     Comment,
     Help,
@@ -73,7 +77,7 @@ pub enum ModeKind {
 
 impl ModeKind {
     #[cfg(test)]
-    pub const ALL: [ModeKind; 10] = [
+    pub const ALL: [ModeKind; 12] = [
         ModeKind::Normal,
         ModeKind::Input,
         ModeKind::Confirm,
@@ -81,6 +85,8 @@ impl ModeKind {
         ModeKind::AnswerText,
         ModeKind::Questions,
         ModeKind::QuestionsText,
+        ModeKind::Permission,
+        ModeKind::PermissionReason,
         ModeKind::Comment,
         ModeKind::Help,
         ModeKind::Gate,
@@ -163,6 +169,8 @@ pub const EVERY_MODE: &[ModeKind] = &[
     ModeKind::AnswerText,
     ModeKind::Questions,
     ModeKind::QuestionsText,
+    ModeKind::Permission,
+    ModeKind::PermissionReason,
     ModeKind::Comment,
     ModeKind::Help,
     ModeKind::Gate,

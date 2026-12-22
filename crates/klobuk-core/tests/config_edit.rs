@@ -229,7 +229,7 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
         ),
         (
             "worker.permission_wait_minutes",
-            "Permission wait (min)",
+            "Permit wait (min)",
             ConfigGroup::Flow,
         ),
         ("serve.interval_s", "Loop interval (s)", ConfigGroup::Flow),

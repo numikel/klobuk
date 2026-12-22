@@ -397,6 +397,21 @@ pub(crate) fn post_answer(
     Ok(format!("answered #{question} on {id}"))
 }
 
+/// The owner's answer to a permission request, as `klobuk run permit` gives it.
+pub(crate) fn permit(
+    store: &impl IssueStore,
+    request: i64,
+    answer: &PermissionAnswer,
+) -> Result<String, AppError> {
+    let p = store.answer_permission(request, answer, LANE_HUMAN)?;
+    let what = match p.state {
+        PermissionState::AllowedRun => "allowed for the rest of the run",
+        PermissionState::Denied => "denied",
+        _ => "allowed once",
+    };
+    Ok(format!("{}: request #{request} {what}", p.issue_id))
+}
+
 /// Posts the answers of one question window, one [`post_answer`] each.
 pub(crate) fn post_answers(
     store: &impl IssueStore,
@@ -444,6 +459,7 @@ fn execute(action: Action, ctx: &Ctx, worker: &Worker<'_>) -> Result<Option<Stri
         | Action::OpenOnBoard(_) => None,
         Action::Answer(id, question, text) => Some(post_answer(&ctx.store, &id, question, &text)?),
         Action::AnswerHeld(id, answers) => Some(post_answers(&ctx.store, &id, &answers)?),
+        Action::Permit(request, answer) => Some(permit(&ctx.store, request, &answer)?),
         Action::Focus(id) => {
             let run = worker.run_for(&id)?;
             if let (Some(pane), Some(name)) = (&run.pane_id, &run.agent_name) {

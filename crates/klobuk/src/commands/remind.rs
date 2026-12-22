@@ -396,6 +396,7 @@ pub(crate) fn collect(ctx: &Ctx, index: &EventIndex, now: OffsetDateTime) -> Res
         queue: &queue,
         questions: &questions,
         blockers: &blockers,
+        permissions: &store.pending_permissions()?,
         index,
     });
     let waits = one_wait_per_ask(waits, &owner_asks(store, &runs)?);

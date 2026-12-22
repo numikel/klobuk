@@ -1,11 +1,14 @@
 //! `klobuk run …` — allocation plan and worker lifecycle.
 
 use klobuk_core::scheduler::{self, AllocationPlan, RunCounts, SchedulerInput};
-use klobuk_core::{IssueFilter, IssueId, IssueStore, RunState};
+use klobuk_core::{
+    permission_lines, permission_summary, visible_controls, IssueFilter, IssueId, IssueStore,
+    PermissionAnswer, PermissionState, RunState, LANE_HUMAN, LANE_ORCHESTRATOR,
+};
 use serde::Serialize;
 
 use super::repo::{blocked_merge, check_uncommitted, warning_text};
-use crate::cli::{Cli, RunCmd};
+use crate::cli::{Cli, PermitAnswer, RunCmd};
 use crate::ctx::Ctx;
 use crate::git;
 use crate::output::{AppError, Rendered};
@@ -107,6 +110,12 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
             let note = raised.map(|b| format!("; {}", b.text())).unwrap_or_default();
             Rendered::new(&r, format!("sent to {} ({}){note}", r.issue_id, r.state))
         }
+        RunCmd::Permit { id: None, .. } => list_permissions(&ctx),
+        RunCmd::Permit {
+            id: Some(id),
+            answer,
+            reason,
+        } => permit(&ctx, *id, *answer, reason.as_deref()),
         RunCmd::Budget { id, usd } => {
             let b = raise_budget(&ctx, id, *usd)?;
             let text = b.text();
@@ -144,6 +153,65 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
             Rendered::new(&w, text)
         }
     }
+}
+
+/// `klobuk run permit`: every waiting request with its whole input.
+fn list_permissions(ctx: &Ctx) -> Result<Rendered, AppError> {
+    let waiting = ctx.store.pending_permissions()?;
+    let text = if waiting.is_empty() {
+        "no permission request waits".to_string()
+    } else {
+        waiting
+            .iter()
+            .map(|p| {
+                format!(
+                    "#{} {} {} (asked {})\n    {}",
+                    p.id,
+                    p.issue_id,
+                    visible_controls(&p.tool),
+                    p.asked_at,
+                    permission_lines(&p.input).join("\n    ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Rendered::new(&waiting, text)
+}
+
+/// `klobuk run permit <nr> once|run|deny`. Like every `run` command it is refused inside a worker run;
+/// a session that stands in a worktree is refused too, so no worker answers its own request.
+fn permit(
+    ctx: &Ctx,
+    id: i64,
+    answer: Option<PermitAnswer>,
+    reason: Option<&str>,
+) -> Result<Rendered, AppError> {
+    if !matches!(ctx.lane.as_str(), LANE_HUMAN | LANE_ORCHESTRATOR) {
+        return Err(AppError::forbidden(format!(
+            "a permission request is the owner's to answer, not the lane `{}`",
+            ctx.lane
+        )));
+    }
+    let answer = match (answer, reason.map(str::trim).filter(|r| !r.is_empty())) {
+        (Some(PermitAnswer::Once), None) => PermissionAnswer::Once,
+        (Some(PermitAnswer::Run), None) => PermissionAnswer::ForRun,
+        (Some(PermitAnswer::Deny), Some(why)) => PermissionAnswer::Deny(why.to_string()),
+        (Some(PermitAnswer::Deny), None) => {
+            return Err(AppError::usage(
+                "deny needs the reason the worker receives: klobuk run permit <nr> deny \"<reason>\"",
+            ))
+        }
+        _ => return Err(AppError::usage("only deny takes a reason")),
+    };
+    let p = ctx.store.answer_permission(id, &answer, &ctx.author())?;
+    let what = match p.state {
+        PermissionState::AllowedRun => "allowed for the rest of the run",
+        PermissionState::Denied => "denied",
+        _ => "allowed once",
+    };
+    let text = format!("{}: {} — {what}", p.issue_id, permission_summary(&p));
+    Rendered::new(&p, text)
 }
 
 /// What `klobuk run budget` did to the latest run of an issue.

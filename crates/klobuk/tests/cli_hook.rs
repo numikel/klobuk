@@ -1593,3 +1593,283 @@ fn a_run_that_is_over_is_not_promised_a_later_answer() {
         assert!(reason.contains(part), "{part}: {reason}");
     }
 }
+
+// ---- `PermissionRequest`: the hook waits for the owner's answer in the store (asf-239) ----------
+
+/// The documented input of the event, with an invented call.
+fn permission_input(tool: &str, tool_input: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": "sess-1",
+        "transcript_path": "C:/x/sess-1.jsonl",
+        "cwd": "D:/x",
+        "permission_mode": "auto",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": tool,
+        "tool_input": tool_input,
+        "permission_suggestions": []
+    })
+}
+
+fn bash(command: &str, description: &str) -> serde_json::Value {
+    permission_input(
+        "Bash",
+        serde_json::json!({ "command": command, "description": description }),
+    )
+}
+
+/// Starts the hook and leaves it running; `minute_ms` is how long a minute of
+/// `permission_wait_minutes` lasts.
+fn spawn_permission(f: &Fixture, input: &serde_json::Value, minute_ms: &str) -> Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_klobuk"));
+    c.args(["hook", "permission"])
+        .current_dir(&f.wt)
+        .env_remove("KLOBUK_ISSUE")
+        .env("KLOBUK_RUN", &f.run_id)
+        .env(common::ENV_PRIVATE_FILE, f.wt.join("no-private-file.toml"))
+        .env("KLOBUK_TEST_MINUTE_MS", minute_ms)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    child
+}
+
+fn pending(f: &Fixture, count: usize) -> Vec<Permission> {
+    until("the request to wait", || {
+        store(f).pending_permissions().unwrap().len() == count
+    });
+    store(f).pending_permissions().unwrap()
+}
+
+/// What the ended hook printed; an empty text is "no decision".
+fn printed(mut child: Child) -> String {
+    until("the hook to end", || child.try_wait().unwrap().is_some());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Nothing but `behavior` (and a denial's `message`): no `updatedInput`, and no `updatedPermissions`
+/// that would add a rule to the session.
+fn assert_decision(child: Child, decision: serde_json::Value) {
+    let v: serde_json::Value = serde_json::from_str(&printed(child)).expect("a JSON decision");
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision }
+        })
+    );
+}
+
+fn allow() -> serde_json::Value {
+    serde_json::json!({ "behavior": "allow" })
+}
+
+fn permit(f: &Fixture, id: i64, answer: &[&str]) {
+    let id = id.to_string();
+    let mut args = vec!["--lane", "human", "run", "permit", id.as_str()];
+    args.extend(answer);
+    f.repo.ok(&args);
+}
+
+#[test]
+fn a_permission_request_is_recorded_and_allowed_once() {
+    let f = fixture(None);
+    let input = bash("make orchard", "Build the orchard");
+    let child = spawn_permission(&f, &input, "60000");
+    let asked = pending(&f, 1);
+    assert_eq!(asked[0].run_id, f.run_id);
+    assert_eq!(asked[0].tool, "Bash");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&asked[0].input).unwrap(),
+        input["tool_input"]
+    );
+    assert!(!asked[0].asked_at.is_empty());
+    permit(&f, asked[0].id, &["once"]);
+    assert_decision(child, allow());
+
+    let again = spawn_permission(&f, &input, "60000");
+    let asked_again = pending(&f, 1);
+    assert_ne!(asked_again[0].id, asked[0].id, "once is once");
+    permit(&f, asked_again[0].id, &["once"]);
+    assert_decision(again, allow());
+}
+
+#[test]
+fn a_denial_hands_the_owners_sentence_to_the_worker() {
+    let f = fixture(None);
+    let child = spawn_permission(&f, &bash("make orchard", "x"), "60000");
+    let asked = pending(&f, 1);
+    permit(&f, asked[0].id, &["deny", "prune with the script instead"]);
+    assert_decision(
+        child,
+        serde_json::json!({
+            "behavior": "deny",
+            "message": "klobuk: the owner denied this call: prune with the script instead"
+        }),
+    );
+}
+
+#[test]
+fn a_grant_for_the_run_answers_the_same_call_at_once_records_it_and_ends_with_the_run() {
+    let f = fixture(None);
+    let child = spawn_permission(&f, &bash("make orchard", "first words"), "60000");
+    let first = pending(&f, 1)[0].clone();
+    permit(&f, first.id, &["run"]);
+    assert_decision(child, allow());
+
+    // another description, same command: nobody is asked
+    assert_decision(
+        spawn_permission(&f, &bash("make orchard", "other words"), "60000"),
+        allow(),
+    );
+    let covered = store(&f).permission(first.id + 1).unwrap().unwrap();
+    assert_eq!(covered.covered_by, Some(first.id));
+    assert_eq!(covered.state, PermissionState::Allowed);
+
+    // another command asks
+    let other = spawn_permission(&f, &bash("make orchard-all", "x"), "60000");
+    let asked = pending(&f, 1);
+    permit(&f, asked[0].id, &["once"]);
+    assert_decision(other, allow());
+
+    store(&f)
+        .update_run(
+            &f.run_id,
+            &RunPatch {
+                state: Some(RunState::Succeeded),
+                ..RunPatch::default()
+            },
+        )
+        .unwrap();
+    let late = spawn_permission(&f, &bash("make orchard", "x"), "60000");
+    assert_eq!(printed(late), "", "the grant ended with the run");
+}
+
+#[test]
+fn with_no_answer_in_time_the_hook_says_nothing() {
+    let f = fixture(Some((
+        "permission_wait_minutes = 60",
+        "permission_wait_minutes = 3",
+    )));
+    let child = spawn_permission(&f, &bash("make orchard", "x"), "200");
+    assert_eq!(printed(child), "");
+    let row = store(&f).permission(1).unwrap().unwrap();
+    assert_eq!(row.state, PermissionState::Unanswered);
+    let (code, ecode, _) = f.repo.err(&["run", "permit", "1", "once"]);
+    assert_eq!((code, ecode.as_str()), (3, "conflict"));
+}
+
+#[test]
+fn an_unreadable_store_gives_no_decision() {
+    let f = fixture(None);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(f.repo.path().join(format!(".factory/factory.db{suffix}")));
+    }
+    std::fs::write(f.repo.path().join(".factory/factory.db"), "not a database").unwrap();
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    let (code, out, _) = hook(&f.wt, "permission", &env, &bash("make orchard", "x"));
+    assert_eq!((code, out.as_str()), (0, ""));
+}
+
+#[test]
+fn the_windows_claude_code_asks_the_user_with_are_left_alone() {
+    let f = fixture(None);
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    for tool in ["AskUserQuestion", "ExitPlanMode"] {
+        let input = permission_input(tool, serde_json::json!({ "questions": [] }));
+        let (code, out, _) = hook(&f.wt, "permission", &env, &input);
+        assert_eq!((code, out.as_str()), (0, ""), "{tool}");
+    }
+    assert!(store(&f).permission(1).unwrap().is_none());
+}
+
+#[test]
+fn a_call_that_ran_after_the_sessions_own_prompt_closes_its_request() {
+    let f = fixture(None);
+    let input = bash("make orchard", "x");
+    let child = spawn_permission(&f, &input, "60000");
+    pending(&f, 1);
+    let mut ran = input.clone();
+    ran["hook_event_name"] = "PostToolUse".into();
+    ran["tool_use_id"] = "toolu_9".into();
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    hook(&f.wt, "post-tool", &env, &ran);
+    assert_eq!(printed(child), "");
+    assert!(store(&f).pending_permissions().unwrap().is_empty());
+}
+
+#[test]
+fn an_interrupt_closes_the_waiting_requests() {
+    let f = fixture(None);
+    let child = spawn_permission(&f, &bash("make orchard", "x"), "60000");
+    pending(&f, 1);
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    hook(
+        &f.wt,
+        "stop",
+        &env,
+        &serde_json::json!({ "hook_event_name": "Interrupt", "session_id": "sess-1" }),
+    );
+    assert_eq!(printed(child), "");
+}
+
+#[test]
+fn only_the_owner_answers_a_request() {
+    let f = fixture(None);
+    let child = spawn_permission(
+        &f,
+        &bash("printf '\u{1b}[2J' && make orchard", "clear\u{7}"),
+        "60000",
+    );
+    let id = pending(&f, 1)[0].id.to_string();
+
+    // inside a worker run no `run` command works at all
+    let out = Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["run", "permit", &id, "once"])
+        .current_dir(f.repo.path())
+        .env("KLOBUK_RUN", &f.run_id)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    // and a session that only lost the variable still stands in a worktree
+    let out = Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["run", "permit", &id, "once"])
+        .current_dir(&f.wt)
+        .env_remove("KLOBUK_RUN")
+        .env_remove("KLOBUK_ISSUE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(store(&f).pending_permissions().unwrap().len(), 1);
+
+    let (code, ecode, _) = f.repo.err(&["run", "permit", &id, "deny"]);
+    assert_eq!((code, ecode.as_str()), (2, "usage"));
+    let (code, ecode, _) = f.repo.err(&["run", "permit", &id, "once", "why"]);
+    assert_eq!((code, ecode.as_str()), (2, "usage"));
+
+    // the list shows the whole input, control characters written out
+    let out = Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["run", "permit"])
+        .current_dir(f.repo.path())
+        .env_remove("KLOBUK_RUN")
+        .env_remove("KLOBUK_ISSUE")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("command: printf '‹U+001B›[2J' && make orchard"),
+        "{text}"
+    );
+    assert!(text.contains("description: clear‹U+0007›"), "{text}");
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{7}'), "{text:?}");
+
+    permit(&f, id.parse().unwrap(), &["once"]);
+    assert_decision(child, allow());
+}

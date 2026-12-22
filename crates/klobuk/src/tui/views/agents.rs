@@ -249,7 +249,11 @@ fn activity(snap: &Snapshot, run: &Run) -> String {
             .needs_you
             .iter()
             .find(|n| {
-                n.issue == run.issue_id && matches!(n.source, NeedSource::BlockedRun | NeedSource::Reply(_))
+                n.issue == run.issue_id
+                    && matches!(
+                        n.source,
+                        NeedSource::BlockedRun | NeedSource::Reply(_) | NeedSource::Permission(_)
+                    )
             })
             .map(|n| n.since.as_str())
             .or(run.last_seen_at.as_deref())

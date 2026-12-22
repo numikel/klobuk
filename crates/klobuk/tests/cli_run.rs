@@ -3432,3 +3432,26 @@ fn the_advised_run_reply_answers_every_held_question_and_types_nothing() {
     assert_eq!(answers["Which size?"], "the usual one");
     assert_eq!(pane_ops(&f), before);
 }
+
+#[test]
+fn a_prompt_that_is_a_pending_permission_request_gets_no_generic_blocker() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let run = active_run(&f);
+    let asked = store(&f)
+        .request_permission(&run.id, "Bash", r#"{"command":"make orchard"}"#)
+        .unwrap();
+    fake(&f)
+        .script(serde_json::json!({ "info": [{"state": "blocked"}], "screen": "Allow Bash(make)? (y/n)" }))
+        .unwrap();
+    let res = f.repo.ok(&["run", "watch"]);
+    assert_eq!(res["transitions"], serde_json::json!([]), "{res}");
+    assert_eq!(active_run(&f).state, RunState::Working);
+    assert_eq!(blockers(&f), 0);
+
+    // the hook gave up: the screen, the blocker and the keys are today's path again
+    store(&f).close_permission(asked.id).unwrap();
+    let res = f.repo.ok(&["run", "watch"]);
+    assert_eq!(res["transitions"][0]["to"], "blocked", "{res}");
+    assert_eq!(blockers(&f), 1);
+}

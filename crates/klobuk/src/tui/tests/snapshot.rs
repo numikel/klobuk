@@ -306,6 +306,7 @@ fn the_reminders_and_the_snapshot_agree_on_what_waits_for_the_human() {
                     NeedSource::BlockedRun => WaitKind::RunBlocked,
                     NeedSource::Question(_) => WaitKind::Question,
                     NeedSource::Reply(_) => WaitKind::RunBlocked,
+                    NeedSource::Permission(_) => WaitKind::Permission,
                     NeedSource::Run(RunState::Failed) => WaitKind::RunFailed,
                     NeedSource::Run(RunState::Stalled) => WaitKind::RunStalled,
                     NeedSource::Run(_) => WaitKind::RunOverBudget,

@@ -93,6 +93,7 @@ mod loop_state;
 mod now_rows;
 mod now_view;
 mod parked;
+mod permission;
 mod queue;
 mod queue_history;
 mod queue_steps;

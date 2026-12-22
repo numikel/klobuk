@@ -530,7 +530,7 @@ const FIELDS: &[ConfigField] = &[
     },
     ConfigField {
         key: "worker.permission_wait_minutes",
-        label: "Permission wait (min)",
+        label: "Permit wait (min)",
         group: ConfigGroup::Flow,
         kind: FieldKind::Number,
         help: "then the session's own prompt (0: wait)",

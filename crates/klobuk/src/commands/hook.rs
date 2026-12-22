@@ -1,4 +1,4 @@
-//! `klobuk hook pre-tool|post-tool|stop|status` — Claude Code hooks run inside a worker session.
+//! `klobuk hook pre-tool|post-tool|stop|permission|status` — Claude Code hooks run inside a worker session.
 //!
 //! Contract (verified live, see memory `asf-herdr-cli-facts`): JSON on stdin, decisions as JSON on
 //! stdout with exit 0. A hook that cannot find its run context, or hits an internal error, prints
@@ -110,6 +110,7 @@ fn inner(cli: &Cli, cmd: &HookCmd) -> Result<String, AppError> {
         }
         HookCmd::Stop => stop(&ctx, &run, &input),
         HookCmd::Status => status(&ctx, &run, &input),
+        HookCmd::Permission => permission(&ctx, &run, &input),
     }
 }
 
@@ -397,6 +398,15 @@ const ASK_SEEN_EVERY: Duration = Duration::from_secs(30);
 /// Replaces the milliseconds of a minute of `question_wait_minutes`, so a test need not wait minutes.
 const ENV_TEST_MINUTE_MS: &str = "KLOBUK_TEST_MINUTE_MS";
 
+/// How long a waiting hook waits for `minutes` of the config; `None` (for `0`) as long as it takes.
+fn wait_limit(minutes: u64) -> Option<Duration> {
+    let minute = std::env::var(ENV_TEST_MINUTE_MS)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60_000);
+    (minutes > 0).then(|| Duration::from_millis(minutes.saturating_mul(minute)))
+}
+
 /// `[worker] questions = "klobuk"`: records the questions, waits until each has an ANSWER in the store
 /// and hands the answers back as the input of the tool, which then draws no window. Nothing of the
 /// pane or of the runtime is asked. No transaction is held while it waits.
@@ -406,11 +416,7 @@ fn ask_in_klobuk(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError
         return Ok(String::new());
     };
     let minutes = ctx.config.worker.question_wait_minutes;
-    let minute = std::env::var(ENV_TEST_MINUTE_MS)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60_000);
-    let limit = (minutes > 0).then(|| Duration::from_millis(minutes.saturating_mul(minute)));
+    let limit = wait_limit(minutes);
     let started = Instant::now();
     let (mut marked, mut seen) = (started, started);
     let mut waiting = false;
@@ -526,10 +532,103 @@ fn mark_dialogs_read(ctx: &Ctx, run: &Run) -> Result<(), AppError> {
     Ok(())
 }
 
+/// A store that fails for this long ends the wait of a permission request: no answer can arrive.
+const PERMISSION_STORE_PATIENCE: Duration = Duration::from_secs(30);
+
+/// `PermissionRequest`: records the call the session asks permission for and waits for the owner's
+/// answer. No output is "no decision": Claude Code then asks in its own prompt. Deny rules are
+/// evaluated by Claude Code before any hook and are not this hook's to lift, so an allow carries
+/// nothing that changes the input or the rules of the session.
+fn permission(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
+    let Some(tool) = input["tool_name"].as_str() else {
+        return Ok(String::new());
+    };
+    // these two ask the user something themselves; the run that is over has nobody to ask for
+    if matches!(tool, "AskUserQuestion" | "ExitPlanMode") || run.state.is_terminal() {
+        return Ok(String::new());
+    }
+    let asked = ctx
+        .store
+        .request_permission(&run.id, tool, &input["tool_input"].to_string())?;
+    let limit = wait_limit(ctx.config.worker.permission_wait_minutes);
+    let started = Instant::now();
+    let (mut marked, mut seen, mut read_at) = (started, started, started);
+    let mut settled = asked;
+    while settled.state == PermissionState::Pending {
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            // closes only a request still pending: an answer given in this instant counts
+            ctx.store.close_permission(settled.id)?;
+            settled = ctx.store.permission(settled.id)?.unwrap_or(settled);
+            break;
+        }
+        std::thread::sleep(ASK_POLL);
+        match ctx.store.permission(settled.id) {
+            Ok(Some(now)) => {
+                settled = now;
+                read_at = Instant::now();
+            }
+            Ok(None) => return Ok(String::new()),
+            Err(e) if read_at.elapsed() >= PERMISSION_STORE_PATIENCE => return Err(e.into()),
+            Err(e) => eprintln!("klobuk hook: {e} (retried)"),
+        }
+        if marked.elapsed() >= ASK_MARK_EVERY {
+            marked = Instant::now();
+            note_alive(&ctx.root, run);
+            if let Err(e) = ctx.store.touch_permission(settled.id) {
+                eprintln!("klobuk hook: {e} (retried)");
+            }
+        }
+        if seen.elapsed() >= ASK_SEEN_EVERY {
+            seen = Instant::now();
+            let patch = RunPatch {
+                last_seen_at: Some(now_rfc3339()),
+                ..RunPatch::default()
+            };
+            if let Err(e) = ctx.store.update_run(&run.id, &patch) {
+                eprintln!("klobuk hook: {e} (retried)");
+            }
+        }
+    }
+    let decision = match settled.state {
+        PermissionState::Allowed | PermissionState::AllowedRun => json!({ "behavior": "allow" }),
+        PermissionState::Denied => json!({
+            "behavior": "deny",
+            "message": format!(
+                "klobuk: the owner denied this call: {}",
+                settled.reason.unwrap_or_default()
+            )
+        }),
+        PermissionState::Pending | PermissionState::Unanswered => return Ok(String::new()),
+    };
+    Ok(json!({
+        "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision }
+    })
+    .to_string())
+}
+
+/// The request of a call that ran, or of an interrupted turn, waits for nobody any more: it was
+/// answered in the session's own prompt, or its hook is gone.
+fn settle_requests(ctx: &Ctx, run: &Run, call: Option<&Value>) -> Result<(), AppError> {
+    // a read first: every tool call comes here, and almost none has a request waiting
+    if ctx
+        .store
+        .pending_permissions()?
+        .iter()
+        .all(|p| p.run_id != run.id)
+    {
+        return Ok(());
+    }
+    let call = call.and_then(|i| Some((i["tool_name"].as_str()?, i["tool_input"].to_string())));
+    ctx.store
+        .close_permissions(&run.id, call.as_ref().map(|(t, i)| (*t, i.as_str())))?;
+    Ok(())
+}
+
 /// The owner interrupted the turn (Esc): a dialog that was open is closed without a choice.
 fn record_interrupt(ctx: &Ctx, run: &Run) -> Result<(), AppError> {
     // Esc ends a waiting hook with it
     hold_release(&ctx.root, run);
+    settle_requests(ctx, run, None)?;
     if dialog_record(&ctx.store, run)? != DialogRecord::Open {
         return Ok(());
     }
@@ -645,6 +744,10 @@ fn blocker(ctx: &Ctx, run: &Run, body: String) -> Result<(), AppError> {
 }
 
 fn post_tool(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
+    // a failure here must not stop the counting below
+    if let Err(e) = settle_requests(ctx, run, Some(input)) {
+        eprintln!("klobuk hook: {} (ignored)", e.message);
+    }
     let session = input
         .get("session_id")
         .and_then(Value::as_str)

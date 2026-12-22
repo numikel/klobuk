@@ -139,6 +139,8 @@ pub struct Snapshot {
     pub agents: BTreeMap<IssueId, AgentInfo>,
     /// Unread comments addressed to the human (peeked).
     pub inbox: Vec<Comment>,
+    /// The permission requests that wait for the owner now, oldest first.
+    pub permissions: Vec<Permission>,
     /// Every unanswered QUESTION to the human on a live issue, read or not, oldest first.
     pub questions: Vec<Comment>,
     /// Merge items that have not reached a terminal state.
@@ -292,6 +294,11 @@ impl Snapshot {
 
     /// The row of a stopped worker of `id` that waits for a reply.
     /// Whether the run of `id` waits on a permission prompt raised while klobuk holds its questions.
+    /// The oldest pending permission request of `id`.
+    pub fn permission_of(&self, id: &IssueId) -> Option<i64> {
+        self.permissions.iter().find(|p| &p.issue_id == id).map(|p| p.id)
+    }
+
     pub fn blocked_on_prompt(&self, id: &IssueId) -> bool {
         self.run_for(id).is_some_and(|r| {
             r.state == RunState::Blocked && r.exit_reason.as_deref() == Some(PERMISSION_PROMPT)
@@ -310,6 +317,7 @@ impl Snapshot {
         Some(match n.source {
             NeedSource::Question(_) | NeedSource::BlockedRun => format!("{} waits for your answer", n.issue),
             NeedSource::Reply(_) => format!("{} waits for your reply", n.issue),
+            NeedSource::Permission(_) => format!("{} waits for your permission", n.issue),
             _ => format!("{} {}", n.issue, n.label),
         })
     }
@@ -632,6 +640,8 @@ pub enum NeedSource {
     Reply(i64),
     /// A merge item in `failed` or `blocked`.
     Merge(MergeState),
+    /// A permission request, by its number.
+    Permission(i64),
 }
 
 /// One thing that needs the human.
@@ -763,6 +773,11 @@ fn need_of(w: Wait) -> Option<Need> {
             "merge blocked",
             "no error recorded",
         ),
+        WaitKind::Permission => (
+            NeedSource::Permission(w.waiting.key.strip_prefix("permission:")?.parse().ok()?),
+            "permission request",
+            "a permission request waits",
+        ),
         WaitKind::IssueBlocked | WaitKind::Blocker => return None,
     };
     let text = match w.waiting.reason {
@@ -795,6 +810,7 @@ pub fn compute_needs(snap: &Snapshot) -> Vec<Need> {
         questions: &snap.questions,
         blockers: &snap.blockers,
         index: &index,
+        permissions: &snap.permissions,
     });
     let mut rows: Vec<Need> = Vec::new();
     for need in one_wait_per_ask(waits, &snap.owner_asks)
@@ -994,7 +1010,10 @@ pub fn held_asks(store: &impl IssueStore, runs: &[Run]) -> Result<BTreeMap<Issue
 
 /// `a` on a row of an issue: the answer overlay for a blocked run; anything else says why not.
 pub fn answer_blocked(snap: &Snapshot, id: IssueId) -> Action {
-    if snap.reply_need(&id).is_some() {
+    if snap.permission_of(&id).is_some() {
+        // the app opens the window of the request
+        Action::OpenAnswer(id)
+    } else if snap.reply_need(&id).is_some() {
         stopped_reply_input(snap, id)
     } else if snap.run_for(&id).is_some_and(|r| r.state == RunState::Blocked) {
         Action::OpenAnswer(id)
@@ -1023,6 +1042,9 @@ pub fn stopped_reply_input(snap: &Snapshot, id: IssueId) -> Action {
 /// `a` on a QUESTION: the answer window while its worker shows a dialog, the reply when the worker
 /// stopped, else a typed answer. Typed text never changes the scope of a `SCOPE:` request.
 pub fn answer_question(snap: &Snapshot, id: IssueId, question: i64) -> Action {
+    if snap.permission_of(&id).is_some() {
+        return Action::OpenAnswer(id);
+    }
     if snap.reply_need(&id).is_some() {
         return stopped_reply_input(snap, id);
     }
@@ -1378,6 +1400,7 @@ pub fn load_snapshot(
         all_runs,
         agents,
         inbox: store.inbox(LANE_HUMAN, true, false)?,
+        permissions: store.pending_permissions()?,
         questions,
         queue: merge_all
             .iter()

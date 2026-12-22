@@ -150,6 +150,8 @@ fn posted_for(c: &Comment, since: &str) -> bool {
 fn need_comment<'a>(snap: &'a Snapshot, need: &Need) -> Option<&'a Comment> {
     match need.source {
         NeedSource::Question(id) => snap.questions.iter().chain(&snap.inbox).find(|c| c.id == id),
+        // a request is a record of its own, not a comment
+        NeedSource::Permission(_) => None,
         // the record of the open dialog has every option; the BLOCKER has the last screen lines
         NeedSource::BlockedRun if snap.open_dialogs.contains_key(&need.issue) => {
             let id = snap.open_dialogs[&need.issue][0];
@@ -398,6 +400,7 @@ pub fn summarize(snap: &Snapshot, need: &Need) -> Summary {
 fn need_kind(need: &Need) -> &'static str {
     match need.source {
         _ if need.is_parked() => "WAITING",
+        NeedSource::Permission(_) => "PERMISSION",
         NeedSource::BlockedRun | NeedSource::Question(_) => "QUESTION",
         NeedSource::Reply(_) if need.label == "question" => "QUESTION",
         NeedSource::Reply(_) => "BLOCKER",
@@ -422,6 +425,7 @@ fn hint_parts(snap: &Snapshot, need: &Need) -> Vec<Part> {
             Some(Part::Key("a", "answer")),
         ],
         NeedSource::Question(_) => vec![enter("full question"), Some(Part::Key("a", "answer"))],
+        NeedSource::Permission(_) => vec![Some(Part::Key("a", "see it in full and answer"))],
         NeedSource::Reply(_) => vec![
             enter("full comment"),
             Some(Part::Key("a", "reply")),
@@ -453,6 +457,7 @@ fn takes(need: &Need) -> &'static str {
         NeedSource::BlockedRun
         | NeedSource::Question(_)
         | NeedSource::Reply(_)
+        | NeedSource::Permission(_)
         | NeedSource::Run(RunState::Stalled) => "a answer",
         NeedSource::Run(RunState::OverBudget) => "x in the Now view (abort)",
         _ if need.is_parked() => PARKED_ADVICE,
@@ -834,6 +839,7 @@ fn with_whole_dialog(snap: &Snapshot, need: &Need, mut first: Comment) -> Commen
 fn open(snap: &Snapshot, row: &Row) -> Action {
     match row {
         Row::Comment(c) => Action::OpenComment(c.clone()),
+        Row::Need(n) if matches!(n.source, NeedSource::Permission(_)) => Action::OpenAnswer(n.issue.clone()),
         Row::Need(n) => need_comment(snap, n).cloned().map_or_else(
             || Action::Status(format!("{}: there is no comment to open for this item", n.issue)),
             |c| Action::OpenComment(with_whole_dialog(snap, n, c)),
@@ -846,7 +852,7 @@ fn open(snap: &Snapshot, row: &Row) -> Action {
 fn answer(snap: &Snapshot, row: &Row) -> Action {
     match need_of(snap, row) {
         Some(n) => match n.source {
-            NeedSource::BlockedRun | NeedSource::Run(RunState::Stalled) => {
+            NeedSource::BlockedRun | NeedSource::Permission(_) | NeedSource::Run(RunState::Stalled) => {
                 Action::OpenAnswer(n.issue.clone())
             }
             NeedSource::Question(question) => answer_question(snap, n.issue.clone(), question),

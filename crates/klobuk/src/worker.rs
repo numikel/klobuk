@@ -2265,6 +2265,7 @@ impl<'a> Worker<'a> {
             deny: &w.deny,
             scope: &issue.file_scope,
             hook_timeout_s: HOOK_TIMEOUT_S,
+            permission_wait_minutes: self.ctx.config.worker.permission_wait_minutes,
         });
         settings["statusLine"]["refreshInterval"] = STATUS_REFRESH_S.into();
         let settings_path = runs_dir.join("settings.json");
@@ -2903,6 +2904,7 @@ impl<'a> Worker<'a> {
             deny: &deny,
             scope: &[],
             hook_timeout_s: HOOK_TIMEOUT_S,
+            permission_wait_minutes: self.ctx.config.worker.permission_wait_minutes,
         });
         if let Some(hooks) = settings.get_mut("hooks").and_then(|h| h.as_object_mut()) {
             hooks.remove("Stop");
@@ -4344,6 +4346,13 @@ impl<'a> Worker<'a> {
                     transitions.extend(self.recover_limit(run, &handle, end)?);
                     continue;
                 }
+            }
+            // the prompt on the screen is a request in the store, which the owner sees as such: no
+            // generic BLOCKER until its hook gives up
+            if info.as_ref().is_some_and(|i| i.state == AgentState::Blocked)
+                && store.pending_permissions()?.iter().any(|p| p.run_id == run.id)
+            {
+                continue;
             }
             if let Some(t) = self.held_answers(run, &issue, info.as_ref())? {
                 transitions.extend(t);

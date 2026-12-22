@@ -414,6 +414,8 @@ pub enum HookCmd {
     PostTool,
     /// Stop: block once until `klobuk issue finish` ran.
     Stop,
+    /// PermissionRequest: record the call, wait for the owner's answer and return it.
+    Permission,
     /// statusLine: record cost from Claude's estimate, enforce budget.
     Status,
 }
@@ -487,6 +489,13 @@ pub enum LaneCmd {
     },
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermitAnswer {
+    Once,
+    Run,
+    Deny,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum RunCmd {
     /// Deterministic allocation plan: which ready issues can start now and why the rest wait.
@@ -509,6 +518,16 @@ pub enum RunCmd {
         /// Raise the run's budget to this many USD first (like `run budget`), then send the prompt.
         #[arg(long, value_name = "USD")]
         budget: Option<f64>,
+    },
+    /// Answer a permission request of a worker; without arguments, list the waiting ones.
+    Permit {
+        /// Number of the request, as the list, the reminders and the TUI show it.
+        #[arg(requires = "answer")]
+        id: Option<i64>,
+        /// once: this call; run: this and every identical call of the run; deny: refuse it.
+        answer: Option<PermitAnswer>,
+        /// With deny: the sentence the worker receives as the reason.
+        reason: Option<String>,
     },
     /// Set the budget (USD) of the issue's latest run; an `over_budget` run goes back to `working`.
     Budget { id: IssueId, usd: f64 },
