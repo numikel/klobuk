@@ -17,7 +17,10 @@ use crate::cli::{Cli, HookCmd};
 use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
 use crate::tui::snapshot::unanswered_questions;
-use crate::worker::{dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, klobuk_cmd, note_alive};
+use crate::worker::{
+    dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, dialog_record, klobuk_cmd, note_alive,
+    open_dialog_questions, DialogRecord, DIALOG_RETURNED,
+};
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
 
@@ -94,6 +97,10 @@ fn inner(cli: &Cli, cmd: &HookCmd) -> Result<String, AppError> {
                 record_answers(&ctx, &run, &input)?;
             }
             post_tool(&ctx, &run, &input)
+        }
+        // the `Interrupt` hook runs the same command
+        HookCmd::Stop if input["hook_event_name"] == "Interrupt" => {
+            record_interrupt(&ctx, &run).map(|()| String::new())
         }
         HookCmd::Stop => stop(&ctx, &run, &input),
         HookCmd::Status => status(&ctx, &run, &input),
@@ -339,6 +346,21 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The owner interrupted the turn (Esc): a dialog that was open is closed without a choice.
+fn record_interrupt(ctx: &Ctx, run: &Run) -> Result<(), AppError> {
+    if dialog_record(&ctx.store, run)? != DialogRecord::Open {
+        return Ok(());
+    }
+    ctx.store.append_event(&NewEvent {
+        kind: DIALOG_CLOSED.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some("hook".into()),
+        payload: json!({ "ids": open_dialog_questions(&ctx.store, run)?, "interrupted": true }),
+    })?;
+    Ok(())
+}
+
 /// The ANSWER of each recorded question, once the dialog returned: the chosen label(s) or the typed
 /// text, however it was given. A granted `SCOPE:` request extends the scope as the human lane. A
 /// question the dialog left without a choice stays open.
@@ -346,6 +368,13 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
     let Some(asked) = dialog_call(ctx, run, &input["tool_use_id"])? else {
         return Ok(());
     };
+    ctx.store.append_event(&NewEvent {
+        kind: DIALOG_RETURNED.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some("hook".into()),
+        payload: json!({ "tool_use_id": input["tool_use_id"] }),
+    })?;
     let response = &input["tool_response"];
     let typed = response["response"].as_str().filter(|s| !s.trim().is_empty());
     let mut unanswered = Vec::new();

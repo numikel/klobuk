@@ -140,7 +140,7 @@ pub fn take_screen(screen: &mut String, walk: &mut Walk, text: String) {
             text != w.before
                 && match dialog_step(&text) {
                     DialogStep::Question { answered, .. } => answered >= w.answered,
-                    DialogStep::Review { .. } | DialogStep::Single => true,
+                    DialogStep::Review { .. } | DialogStep::Single | DialogStep::Unmarked => true,
                 }
         } else {
             w.looks -= 1;
@@ -629,6 +629,8 @@ fn handle_answer_key(
         // A chord is never an answer: Ctrl+3 must not send "3" to the worker.
         _ if is_chord(&key) => return keep(id, screen, walk),
         KeyCode::Esc => return (None, Action::None),
+        // a typed reply cannot be aimed at one of the unmarked questions
+        KeyCode::Char('t') if dialog_step(&screen) == DialogStep::Unmarked => return keep(id, screen, walk),
         KeyCode::Char('t') => {
             let mode = Mode::Answer {
                 id,
@@ -710,6 +712,8 @@ fn handle_answer_key(
                 }
             }
         }
+        // which question a key would answer is unknown: nothing is sent
+        DialogStep::Unmarked => keep(id, screen, walk),
         // One question, the review page, or a screen the overlay does not know: the one-key flow.
         DialogStep::Single | DialogStep::Review { .. } => (None, Action::Keys(id, vec![name])),
     }
@@ -954,6 +958,10 @@ fn dialog_note(screen: &str, walk: &Walk, theme: &Theme) -> Option<Line<'static>
             "options with previews: digits do not answer, ↑/↓ then Enter",
             theme.bold(),
         )),
+        DialogStep::Unmarked => Some(Line::styled(
+            "several questions: answer them in the pane · k key mode",
+            theme.warn(),
+        )),
         DialogStep::Review { .. } => Some(Line::styled(
             "review page: 1 or Enter submits the answers, 2 cancels",
             theme.bold(),
@@ -982,6 +990,16 @@ fn hint_row(theme: &Theme, pairs: &[(String, &str)]) -> Line<'static> {
 /// The hint row outside key mode and text entry: the arrows move, the keys named "answer" close the
 /// window (or go on to the next question). A box too narrow for the long wording gets the short one.
 fn answer_hints(theme: &Theme, screen: &str, tabbed: bool, width: u16) -> Line<'static> {
+    if dialog_step(screen) == DialogStep::Unmarked {
+        return hint_row(
+            theme,
+            &[
+                ("↑/↓".into(), "move"),
+                ("k".into(), "raw keys"),
+                ("Esc".into(), "close, send nothing"),
+            ],
+        );
+    }
     let n = option_count(screen);
     let answer = if has_previews(screen) {
         "Enter".to_string()

@@ -848,3 +848,32 @@ fn a_typed_reply_survives_a_pane_refresh_during_a_walk() {
         Action::Reply(id("asf-2"), "x".into())
     );
 }
+
+// ---- the layout of Claude Code 2.1.354 (asf-314), sample content -----------------------------------
+
+const NEW_ONE: &str = "────────\n  Ask · Colour\n  │ Which colour should the header use?\n  ❯ 1. Blue\n       (Recommended) Matches the logo.\n    2. Green\n       Matches the footer.\n    3. Type something else\n  ↑/↓ to navigate · enter to select · esc to cancel\n────────";
+const NEW_TABS: &str = "────────\n  Ask  Colour   Font   Size   Submit\n  │ Which colour should the header use?\n  ❯ 1. Blue\n       (Recommended) Matches the logo.\n    2. Green\n       Matches the footer.\n    3. Type something else\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n────────";
+
+#[test]
+fn a_one_question_dialog_of_the_new_layout_takes_one_key() {
+    for (k, expected) in [(key('2'), "2"), (code(KeyCode::Enter), "enter")] {
+        let mut a = open_overlay();
+        a.set_screen(NEW_ONE.into());
+        assert_eq!(keys_of(a.handle_key(k)), [expected]);
+        assert!(matches!(a.mode(), Mode::Normal));
+    }
+}
+
+#[test]
+fn several_questions_of_the_new_layout_are_answered_in_the_pane() {
+    let mut a = open_overlay();
+    a.set_screen(NEW_TABS.into());
+    let t = render_to_text(&a, 120, 30);
+    assert!(t.contains("answer them in the pane"), "{t}");
+    assert!(!t.contains("Enter answer") && !t.contains("type a reply"), "{t}");
+    for k in [key('1'), key('y'), key('n'), key('t'), code(KeyCode::Enter)] {
+        assert_eq!(a.handle_key(k), Action::None);
+        assert!(matches!(a.mode(), Mode::Answer { text: None, .. }));
+    }
+    assert_eq!(keys_of(a.handle_key(code(KeyCode::Down))), ["down"]);
+}

@@ -206,6 +206,9 @@ pub const API_RESEND: &str = "run.api_resend";
 /// reason (see [`is_environmental`]). Its payload has the `head` the gates ran on and the `gate`.
 pub const VERIFY_RERUN: &str = "run.verify_rerun";
 
+/// Event the hook records when the AskUserQuestion call `tool_use_id` returned; payload `{tool_use_id}`.
+pub(crate) const DIALOG_RETURNED: &str = "dialog.returned";
+
 /// Every event of one of `kinds` that belongs to `id`, oldest first.
 // shortcut: full event scan per call (the store has no query by issue and kind), upgrade to one when
 // events > ~50k or ticks slow; callers scan once per send-back, once per agent found idle on an API
@@ -269,6 +272,59 @@ pub(crate) fn open_dialog_questions(store: &impl IssueStore, run: &Run) -> Resul
         .filter_map(|q| q["id"].as_i64())
         .filter(|id| open.contains(id) && !closed.contains(id))
         .collect())
+}
+
+/// What the hook's signals say about the newest dialog of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialogRecord {
+    /// Asked, and no signal that it ended: still open, or the signal never came.
+    Open,
+    /// The owner interrupted it (Esc): the `Interrupt` hook ran.
+    Cancelled,
+    /// It returned, the turn ended, or klobuk found it closed. Also: the run asked nothing yet.
+    Ended,
+}
+
+pub(crate) fn dialog_record(store: &impl IssueStore, run: &Run) -> Result<DialogRecord, AppError> {
+    let Some(asked) = store.last_run_event(&run.id, DIALOG_ASKED)? else {
+        return Ok(DialogRecord::Ended);
+    };
+    if store
+        .last_run_event(&run.id, DIALOG_RETURNED)?
+        .is_some_and(|e| e.seq > asked.seq && e.payload["tool_use_id"] == asked.payload["tool_use_id"])
+        || store
+            .last_run_event(&run.id, "run.stop")?
+            .is_some_and(|e| e.seq > asked.seq)
+    {
+        return Ok(DialogRecord::Ended);
+    }
+    Ok(match store.last_run_event(&run.id, DIALOG_CLOSED)? {
+        Some(e) if e.seq > asked.seq && e.payload["interrupted"] == true => DialogRecord::Cancelled,
+        Some(e) if e.seq > asked.seq => DialogRecord::Ended,
+        _ => DialogRecord::Open,
+    })
+}
+
+/// The lines at the bottom of a pane a dialog's key hints stand in, wrapped by a narrow pane or not.
+const DIALOG_FOOTER_LINES: usize = 6;
+
+/// The last non-blank lines of the pane as one lower-case line.
+fn footer(screen: &str) -> String {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(DIALOG_FOOTER_LINES)..]
+        .iter()
+        .flat_map(|l| l.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether the pane ends in a question dialog: its key hints (`Enter to select ... Esc to cancel`, in
+/// either case; a permission prompt has no `to select`) or the review page of several questions.
+fn shows_question_dialog(screen: &str) -> bool {
+    let bottom = footer(screen);
+    (bottom.contains("to select") && bottom.contains("to cancel"))
+        || (bottom.contains("submit answers") && matches!(dialog_step(screen), DialogStep::Review { .. }))
 }
 
 /// The record of one AskUserQuestion call of `run`, by its `tool_use_id`: a newer call may be pending.
@@ -1538,6 +1594,9 @@ pub(crate) enum DialogStep {
     },
     /// Every question is answered and the pane asks `Submit answers / Cancel`.
     Review { tabs: Vec<Tab> },
+    /// Several questions in the layout of Claude Code 2.1.354: its tab row does not say which are
+    /// answered, so klobuk cannot walk them.
+    Unmarked,
 }
 
 /// The tab row of a multi-question dialog: the question tabs (`☐` open, `☒` answered) followed by the
@@ -1658,7 +1717,11 @@ fn is_submit_option(line: &str) -> bool {
 /// every tab answered but no review page below it) is [`DialogStep::Single`]: the one-key flow.
 pub(crate) fn dialog_step(screen: &str) -> DialogStep {
     let Some(tabs) = tab_row(screen) else {
-        return DialogStep::Single;
+        return if footer(screen).contains("←/→ to switch") {
+            DialogStep::Unmarked
+        } else {
+            DialogStep::Single
+        };
     };
     match tabs.iter().position(|t| !t.answered) {
         Some(index) => {
@@ -2718,8 +2781,43 @@ impl<'a> Worker<'a> {
         Ok(owner_ask(run, &comments).map(|c| c.id))
     }
 
+    /// The state of the agent of `run`, corrected by what its hooks signalled: the runtime reads the
+    /// pane and can take an open dialog for an idle prompt. The pane is the fallback for a signal that
+    /// never came (an Esc before Claude Code 2.1.335, a session without the factory settings), and a
+    /// pane that cannot be read leaves the record standing.
+    fn agent_state(&self, run: &Run, h: &AgentHandle, seen: AgentState) -> Result<AgentState, AppError> {
+        let record = dialog_record(&self.ctx.store, run)?;
+        if record == DialogRecord::Ended || (record == DialogRecord::Cancelled && seen != AgentState::Blocked)
+        {
+            return Ok(seen);
+        }
+        let shown = self
+            .rt
+            .read(h, SCOPE_LIVE_LINES)
+            .map_or(true, |s| shows_question_dialog(&s));
+        Ok(match record {
+            DialogRecord::Open if shown => AgentState::Blocked,
+            // a stale screen: the owner has cancelled the dialog it still shows
+            DialogRecord::Cancelled if shown => AgentState::Idle,
+            _ => seen,
+        })
+    }
+
     fn send_text(&self, run: &Run, text: &str) -> Result<(), AppError> {
         let h = Self::handle(run)?;
+        // a prompt typed into a dialog would pick an option
+        if dialog_record(&self.ctx.store, run)? == DialogRecord::Open
+            && self
+                .rt
+                .read(&h, SCOPE_LIVE_LINES)
+                .is_ok_and(|s| shows_question_dialog(&s))
+        {
+            return Err(AppError::conflict(format!(
+                "not delivered: a question dialog of {id} is open; answer it with `klobuk run keys {id} <key>` \
+                 or in the pane",
+                id = run.issue_id
+            )));
+        }
         match self
             .rt
             .prompt(&h, text, &[], self.ctx.config.worker.prompt_timeout_ms)
@@ -3150,7 +3248,8 @@ impl<'a> Worker<'a> {
         }
         if submit {
             review = Some(self.submit_review(&h, wait)?);
-        } else if matches!(step, DialogStep::Question { .. }) {
+        } else if matches!(step, DialogStep::Question { .. } | DialogStep::Unmarked) {
+            // the hook records the answers when the dialog returns
             return Ok(run);
         }
         if answering {
@@ -3372,7 +3471,10 @@ impl<'a> Worker<'a> {
             let looked = self.rt.info(&handle);
             // only a runtime that answers can say a pane does not exist
             let pane_gone = matches!(looked, Err(RuntimeError::NotFound(_))) && self.rt.health().is_ok();
-            let info = looked.ok();
+            let mut info = looked.ok();
+            if let Some(i) = &mut info {
+                i.state = self.agent_state(run, &handle, i.state)?;
+            }
             // first of all: an agent stopped by the usage limit is idle without having finished, and
             // neither `auto_finish` nor the API-error resend may take it for something else
             let idle = info
@@ -3630,7 +3732,8 @@ impl<'a> Worker<'a> {
         if left.contains(&ask.id) {
             reason = format!("dialog closed without a choice: {reason}");
         }
-        if !left.is_empty() {
+        // the Interrupt hook may have recorded the close already
+        if !left.is_empty() && dialog_record(&self.ctx.store, run)? != DialogRecord::Cancelled {
             self.ctx.store.append_event(&NewEvent {
                 kind: DIALOG_CLOSED.into(),
                 issue_id: Some(run.issue_id.clone()),
@@ -7062,6 +7165,166 @@ mod tests {
             })
             .unwrap();
         assert_eq!(open_dialog_questions(&fx.ctx.store, &run).unwrap(), [second.id]);
+    }
+
+    // ---- a question dialog that is still open (asf-314) --------------------------------------------
+
+    // The layout Claude Code 2.1.354 draws (sample content).
+    const NEW_ONE: &str = "────────\n  Ask · Colour\n  │ Which colour should the header use?\n  ❯ 1. Blue\n       (Recommended) Matches the logo.\n    2. Green\n       Matches the footer.\n    3. Type something else\n  ↑/↓ to navigate · enter to select · esc to cancel\n────────";
+    const NEW_TABS: &str = "────────\n  Ask  Colour   Font   Size   Submit\n  │ Which colour should the header use?\n  ❯ 1. Blue\n       (Recommended) Matches the logo.\n    2. Green\n       Matches the footer.\n    3. Type something else\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel\n────────";
+    const PROMPT_BOX: &str = "● User declined to answer questions\n────────\n❯ \n────────\n  ? for shortcuts";
+
+    /// A working run whose hook recorded an open dialog and whose runtime reports `state` over `screen`.
+    fn asking(fx: &Fx, state: &str, screen: &str) -> Comment {
+        parked(fx, "idle");
+        let q = say(fx, "agent:asf-1", CommentType::Question, "Which colour?");
+        asked_dialog(fx, "t", &q);
+        shows(fx, state, screen);
+        q
+    }
+
+    fn shows(fx: &Fx, state: &str, screen: &str) {
+        FakeRuntime::new(fake_path(fx))
+            .script(json!({ "info": [{ "state": state }], "screen": screen }))
+            .unwrap();
+    }
+
+    fn signal(fx: &Fx, kind: &str, payload: serde_json::Value) {
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: kind.into(),
+                issue_id: Some(fx.issue.id.clone()),
+                run_id: Some(fx.run.id.clone()),
+                actor: Some("hook".into()),
+                payload,
+            })
+            .unwrap();
+    }
+
+    fn closed_events(fx: &Fx) -> usize {
+        events_in(&fx.ctx.store, &fx.issue.id, &[DIALOG_CLOSED])
+            .unwrap()
+            .len()
+    }
+
+    fn long_silent(fx: &Fx) {
+        let dir = silent_dir(fx);
+        for name in ["alive", "silent"] {
+            std::fs::write(dir.join(name), format!("{}\n2020-01-01T00:00:00Z", fx.run.id)).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_open_dialog_the_runtime_calls_idle_waits_for_the_answer() {
+        for screen in [NEW_ONE, NEW_TABS, TABS_FIRST] {
+            for state in ["idle", "done"] {
+                let fx = fixture();
+                asking(&fx, state, screen);
+                for _ in 0..2 {
+                    tick_watch(&fx);
+                    let run = now_run(&fx);
+                    assert_eq!(run.state, RunState::Blocked, "{state}: {screen}");
+                    assert_eq!(run.exit_reason, None, "{state}: {screen}");
+                }
+                assert_eq!(closed_events(&fx), 0, "{state}: {screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_dialog_past_the_silence_limits_keeps_its_session() {
+        let fx = fixture();
+        asking(&fx, "idle", NEW_ONE);
+        long_silent(&fx);
+        for _ in 0..2 {
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, RunState::Blocked);
+        }
+    }
+
+    #[test]
+    fn a_dialog_the_pane_no_longer_shows_was_closed_without_a_choice() {
+        // no signal came: a Claude Code without the Interrupt hook
+        let fx = fixture();
+        asking(&fx, "idle", PROMPT_BOX);
+        tick_watch(&fx);
+        let reason = now_run(&fx).exit_reason.unwrap();
+        assert!(reason.starts_with("dialog closed without a choice"), "{reason}");
+        assert_eq!(closed_events(&fx), 1);
+    }
+
+    #[test]
+    fn a_restored_session_with_a_recorded_dialog_is_still_given_up_on() {
+        let fx = fixture();
+        asking(&fx, "idle", PROMPT_BOX);
+        long_silent(&fx);
+        tick_watch(&fx);
+        let run = now_run(&fx);
+        assert_eq!(run.state, RunState::Failed);
+        assert!(run.exit_reason.unwrap().contains("factory settings"));
+    }
+
+    #[test]
+    fn a_signal_that_the_dialog_ended_wins_over_the_pane_and_the_runtime() {
+        let interrupted = |q: i64| (DIALOG_CLOSED, json!({ "ids": [q], "interrupted": true }));
+        let stopped = |_: i64| ("run.stop", json!({}));
+        for end in [&interrupted as &dyn Fn(i64) -> _, &stopped] {
+            let fx = fixture();
+            let q = asking(&fx, "blocked", NEW_ONE);
+            let (kind, payload) = end(q.id);
+            signal(&fx, kind, payload);
+            if kind == "run.stop" {
+                // a stale screen only: the runtime agrees that the turn is over
+                shows(&fx, "idle", NEW_ONE);
+            }
+            tick_watch(&fx);
+            let reason = now_run(&fx).exit_reason.unwrap();
+            assert!(
+                reason.starts_with("dialog closed without a choice"),
+                "{kind}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_returned_dialog_is_not_open_even_over_a_stale_screen() {
+        let fx = fixture();
+        asking(&fx, "idle", NEW_ONE);
+        signal(&fx, DIALOG_RETURNED, json!({ "tool_use_id": "t" }));
+        tick_watch(&fx);
+        assert_ne!(now_run(&fx).exit_reason, None);
+    }
+
+    #[test]
+    fn nothing_is_typed_as_a_prompt_into_an_open_dialog() {
+        for screen in [NEW_ONE, NEW_TABS] {
+            let fx = fixture();
+            asking(&fx, "idle", screen);
+            tick_watch(&fx);
+            let e = worker(&fx).reply(&fx.issue.id, "blue").unwrap_err();
+            assert!(e.message.contains("dialog"), "{}", e.message);
+            assert!(prompts(&fx).is_empty(), "{:?}", prompts(&fx));
+        }
+    }
+
+    #[test]
+    fn a_key_on_a_new_tab_row_answers_no_question_by_itself() {
+        let fx = fixture();
+        let q = asking(&fx, "idle", NEW_TABS);
+        tick_watch(&fx);
+        let run = worker(&fx).keys(&fx.issue.id, &["1".to_string()]).unwrap();
+        assert_eq!(run.state, RunState::Blocked);
+        assert_eq!(answers_to(&fx, q.id), 0);
+    }
+
+    #[test]
+    fn a_key_answers_a_one_question_dialog_of_the_new_layout() {
+        let fx = fixture();
+        asking(&fx, "idle", NEW_ONE);
+        tick_watch(&fx);
+        let run = worker(&fx).keys(&fx.issue.id, &["2".to_string()]).unwrap();
+        assert_eq!(run.state, RunState::Working);
     }
 
     fn silent_dir(fx: &Fx) -> PathBuf {

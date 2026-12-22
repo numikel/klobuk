@@ -564,6 +564,10 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
             ],
             "Stop": [
                 { "hooks": [hook(format!("{bin} hook stop"), s.hook_timeout_s)] }
+            ],
+            // Claude Code 2.1.335 and later: an Esc ends the turn without any other hook
+            "Interrupt": [
+                { "hooks": [hook(format!("{bin} hook stop"), s.hook_timeout_s)] }
             ]
         },
         "statusLine": { "type": "command", "command": format!("{bin} hook status") }
@@ -784,6 +788,10 @@ mod tests {
         assert_eq!(
             v["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
             "D:/bin/klobuk.exe hook post-tool"
+        );
+        assert_eq!(
+            v["hooks"]["Interrupt"][0]["hooks"][0]["command"],
+            "D:/bin/klobuk.exe hook stop"
         );
         assert!(v["hooks"]["Stop"][0].get("matcher").is_none());
         assert_eq!(

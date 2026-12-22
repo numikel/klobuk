@@ -3061,3 +3061,61 @@ fn a_run_waiting_for_the_gate_slot_is_no_session_to_read_limits_from() {
     assert!(text.contains("limits: not measured"), "{text}");
     assert!(!text.contains("limits: unknown"), "{text}");
 }
+
+// ---- the dialog signals of the worker's hooks (asf-314) --------------------------------------------
+
+/// Sends the hook input of one AskUserQuestion dialog event.
+fn dialog_hook(f: &F, command: &str, event: &str) -> String {
+    let input = serde_json::json!({ "questions": [{
+        "question": "Which colour?", "header": "Colour",
+        "options": [{ "label": "Blue", "description": "a" }, { "label": "Green", "description": "b" }]
+    }] });
+    let mut payload = serde_json::json!({
+        "session_id": "s", "transcript_path": "C:/x.jsonl", "hook_event_name": event,
+        "tool_name": "AskUserQuestion", "tool_use_id": "t1", "tool_input": input
+    });
+    if event == "PostToolUse" {
+        payload["tool_response"] = serde_json::json!({ "answers": { "Which colour?": "Blue" } });
+    }
+    if event == "Interrupt" {
+        payload = serde_json::json!({
+            "session_id": "s", "transcript_path": "C:/x.jsonl", "hook_event_name": event,
+            "source": "user", "reason": "permission_denied", "via": "terminal"
+        });
+    }
+    hook_call(f, command, &payload)
+}
+
+fn event_kinds(f: &F) -> Vec<String> {
+    let events = store(f).events_since(0, 500).unwrap();
+    events
+        .into_iter()
+        .map(|e| e.kind)
+        .filter(|k| k.starts_with("dialog."))
+        .collect()
+}
+
+#[test]
+fn an_interrupt_closes_the_open_dialog_and_blocks_nothing() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    // an Esc without a dialog leaves no record
+    assert_eq!(dialog_hook(&f, "stop", "Interrupt"), "");
+    assert!(event_kinds(&f).is_empty(), "{:?}", event_kinds(&f));
+    dialog_hook(&f, "pre-tool", "PreToolUse");
+    assert_eq!(dialog_hook(&f, "stop", "Interrupt"), "");
+    assert_eq!(event_kinds(&f), ["dialog.asked", "dialog.closed"]);
+    agent_reports(&f, "idle");
+    let res = watch_once(&f);
+    let detail = res["transitions"][0]["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("dialog closed without a choice"), "{res}");
+}
+
+#[test]
+fn a_returned_dialog_is_recorded_as_returned() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    dialog_hook(&f, "pre-tool", "PreToolUse");
+    dialog_hook(&f, "post-tool", "PostToolUse");
+    assert_eq!(event_kinds(&f), ["dialog.asked", "dialog.returned"]);
+}
