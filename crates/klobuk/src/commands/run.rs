@@ -1,5 +1,6 @@
 //! `klobuk run …` — allocation plan and worker lifecycle.
 
+use klobuk_core::lane;
 use klobuk_core::scheduler::{self, AllocationPlan, RunCounts, SchedulerInput};
 use klobuk_core::{
     permission_lines, permission_summary, visible_controls, IssueFilter, IssueId, IssueStore,
@@ -179,17 +180,30 @@ fn list_permissions(ctx: &Ctx) -> Result<Rendered, AppError> {
     Rendered::new(&waiting, text)
 }
 
+/// Whether the current directory is in the worktree of an issue, whatever `--lane` says.
+fn in_a_worktree(ctx: &Ctx) -> bool {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let Ok(cwd) = std::env::current_dir() else {
+        return true;
+    };
+    let dir = &ctx.config.repo.worktrees_dir;
+    lane::resolve(None, None, &real(&cwd), &real(&ctx.root), dir).map_or(true, |l| l != LANE_ORCHESTRATOR)
+}
+
 /// `klobuk run permit <nr> once|run|deny`. Like every `run` command it is refused inside a worker run;
-/// a session that stands in a worktree is refused too, so no worker answers its own request.
+/// it is refused in a worktree too, so a session that only dropped its variables does not answer its own
+/// request. This is not proof against a worker that also leaves the worktree: the deny rules of its
+/// settings and its permission prompt stand before that.
 fn permit(
     ctx: &Ctx,
     id: i64,
     answer: Option<PermitAnswer>,
     reason: Option<&str>,
 ) -> Result<Rendered, AppError> {
-    if !matches!(ctx.lane.as_str(), LANE_HUMAN | LANE_ORCHESTRATOR) {
+    if !matches!(ctx.lane.as_str(), LANE_HUMAN | LANE_ORCHESTRATOR) || in_a_worktree(ctx) {
         return Err(AppError::forbidden(format!(
-            "a permission request is the owner's to answer, not the lane `{}`",
+            "a permission request is the owner's to answer, from the repository root; this call is \
+             in a worktree or speaks as `{}`",
             ctx.lane
         )));
     }

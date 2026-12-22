@@ -1847,6 +1847,15 @@ fn only_the_owner_answers_a_request() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+    // and naming the owner's lane from there changes nothing
+    let out = Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["--lane", "human", "run", "permit", &id, "once"])
+        .current_dir(&f.wt)
+        .env_remove("KLOBUK_RUN")
+        .env_remove("KLOBUK_ISSUE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a worktree is a worker's place");
     assert_eq!(store(&f).pending_permissions().unwrap().len(), 1);
 
     let (code, ecode, _) = f.repo.err(&["run", "permit", &id, "deny"]);
