@@ -116,7 +116,8 @@ fn header_line(app: &App, width: usize) -> Line<'static> {
     }
     spans.push(Span::raw(format!(
         " · workers {}/{}",
-        counts.workers, s.max_parallel
+        counts.working(),
+        s.max_parallel
     )));
     // Reviewers have their own limit; they are named only when one runs, so a RUNNING list of
     // `workers + reviewers` rows can be read off the header.

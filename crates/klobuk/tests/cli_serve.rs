@@ -3175,3 +3175,113 @@ fn starting_serve_again_in_wait_mode_asks_the_probe_before_it_holds_the_pause() 
     );
     live.stop();
 }
+
+// ---- a worker that waits for the owner takes no slot (asf-320) ----
+
+/// The worker of `issue` stops with a BLOCKER and ends its turn; the next watch marks its run as
+/// waiting for the owner.
+fn stop_and_wait_for_the_owner(repo: &Repo, issue: &str) {
+    repo.ok(&[
+        "--lane",
+        issue,
+        "issue",
+        "comment",
+        issue,
+        "--type",
+        "BLOCKER",
+        "--to",
+        "human",
+        "--body",
+        "need the tool",
+    ]);
+    fake_runtime(repo)
+        .script(serde_json::json!({ "info": [{"state": "idle"}] }))
+        .unwrap();
+}
+
+fn deferred_reason(plan: &serde_json::Value, issue: &str) -> String {
+    plan["deferred"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["issue"] == issue)
+        .unwrap_or_else(|| panic!("{issue} is not deferred: {plan}"))["reason"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn run_state(repo: &Repo, issue: &str) -> String {
+    repo.ok(&["run", "show", issue])["run"]["state"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_waiting_worker_frees_its_slot_and_goes_on_although_the_slots_are_full() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    let a = repo.create_issue("a", &["--ready", "--priority", "0", "--scope", "src/a.rs"]);
+    usage_low(&repo);
+    let res = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(res["started"], serde_json::json!([a.clone()]), "{res}");
+
+    let same = repo.create_issue(
+        "same file",
+        &["--ready", "--priority", "1", "--scope", "src/a.rs"],
+    );
+    let c = repo.create_issue("c", &["--ready", "--scope", "src/c.rs"]);
+    stop_and_wait_for_the_owner(&repo, &a);
+    let res = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(res["started"], serde_json::json!([c.clone()]), "{res}");
+    assert_eq!(run_state(&repo, &a), "blocked");
+    let plan = repo.ok(&["run", "plan"]);
+    assert_eq!(plan["running"], 1, "{plan}");
+    assert_eq!(plan["waiting"], 1, "{plan}");
+    assert_eq!(deferred_reason(&plan, &same), "scope_conflict", "{plan}");
+
+    // the answer arrives while the only slot is taken: the worker goes on at once
+    repo.ok(&["run", "reply", &a, "installed"]);
+    assert_eq!(run_state(&repo, &a), "working");
+    let d = repo.create_issue("d", &["--ready", "--scope", "src/d.rs"]);
+    let res = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(res["started"], serde_json::json!([]), "{res}");
+    let plan = repo.ok(&["run", "plan"]);
+    assert_eq!(plan["running"], 2, "over the capacity for a while: {plan}");
+    assert_eq!(plan["capacity"], 1, "{plan}");
+    assert_eq!(deferred_reason(&plan, &d), "slots_full", "{plan}");
+}
+
+#[test]
+fn max_waiting_runs_stop_new_workers_until_one_goes_on() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    let cfg = repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, s.replace("max_waiting = 3", "max_waiting = 1")).unwrap();
+    git(repo.path(), &["commit", "-q", "-a", "-m", "max_waiting"]);
+    let a = repo.create_issue("a", &["--ready", "--priority", "0", "--scope", "src/a.rs"]);
+    usage_low(&repo);
+    repo.ok(&["serve", "--once", "--dispatch"]);
+
+    let b = repo.create_issue("b", &["--ready", "--scope", "src/b.rs"]);
+    stop_and_wait_for_the_owner(&repo, &a);
+    let res = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(res["started"], serde_json::json!([]), "{res}");
+    let plan = repo.ok(&["run", "plan"]);
+    assert_eq!(plan["waiting"], 1, "{plan}");
+    assert_eq!(plan["max_waiting"], 1, "{plan}");
+    assert_eq!(deferred_reason(&plan, &b), "waiting_full", "{plan}");
+    let out = repo.klobuk().args(["run", "plan"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("waiting for you 1/1"), "{text}");
+    assert!(text.contains("waiting_full"), "{text}");
+
+    repo.ok(&["run", "reply", &a, "installed"]);
+    // `a` works again and holds the one slot; with a second one `b` starts
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, s.replace("max_parallel = 1", "max_parallel = 2")).unwrap();
+    let res = repo.ok(&["serve", "--once", "--dispatch"]);
+    assert_eq!(res["started"], serde_json::json!([b.clone()]), "{res}");
+}

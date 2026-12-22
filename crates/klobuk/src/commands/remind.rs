@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use klobuk_core::limits::{pause_text, Pause};
 use klobuk_core::remind::{self, EventIndex, Wait, WaitInput, WaitKind, Waiting, EVENT_REMINDED};
 use klobuk_core::{
-    AgentRuntime, Comment, CommentType, IssueFilter, IssueId, IssueStore, NewEvent, Run, LANE_HUMAN,
-    LANE_ORCHESTRATOR,
+    AgentRuntime, Comment, CommentType, IssueFilter, IssueId, IssueStore, NewEvent, Run, RunState,
+    LANE_HUMAN, LANE_ORCHESTRATOR,
 };
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use crate::ctx::Ctx;
 use crate::output::AppError;
 use crate::tui::app::unanswered_questions;
-use crate::worker::owner_wait_of;
+use crate::worker::{open_dialog_questions, owner_wait_of, PERMISSION_PROMPT};
 
 /// How long `[notify] command` may run before it is killed.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -306,6 +306,22 @@ pub(crate) fn owner_asks(store: &impl IssueStore, runs: &[Run]) -> Result<BTreeM
         }
     }
     Ok(asks)
+}
+
+/// The ids of the runs among `runs` that wait for the owner: the worker ended its turn with a
+/// BLOCKER or QUESTION, or a question of its is open. Such a run takes no worker slot. One on a
+/// permission prompt is not among them, although it waits for a key.
+pub(crate) fn waiting_runs(store: &impl IssueStore, runs: &[Run]) -> Result<BTreeSet<String>, AppError> {
+    let mut waiting = BTreeSet::new();
+    for run in runs {
+        if run.state != RunState::Blocked || run.exit_reason.as_deref() == Some(PERMISSION_PROMPT) {
+            continue;
+        }
+        if owner_wait_of(store, run)?.is_some() || !open_dialog_questions(store, run)?.is_empty() {
+            waiting.insert(run.id.clone());
+        }
+    }
+    Ok(waiting)
 }
 
 /// One wait per comment: the stopped worker's run stands for its QUESTION, carries the comment (so the

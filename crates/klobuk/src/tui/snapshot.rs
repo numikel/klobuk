@@ -23,7 +23,7 @@ use super::app::Action;
 use super::overlays::InputTarget;
 use super::theme::Mark;
 use crate::commands::merge::{PARKED, PARKED_ERROR};
-use crate::commands::remind::{one_wait_per_ask, owner_asks, Ask};
+use crate::commands::remind::{one_wait_per_ask, owner_asks, waiting_runs, Ask};
 use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
@@ -126,6 +126,10 @@ pub struct Snapshot {
     /// The error of the latest failed probe; `None` while the runtime answers.
     pub runtime_reason: Option<String>,
     pub max_parallel: usize,
+    /// `[scheduler] max_waiting`.
+    pub max_waiting: usize,
+    /// The ids of the runs that wait for the owner (see [`waiting_runs`]): they take no worker slot.
+    pub waiting_runs: BTreeSet<String>,
     pub issues: Vec<Issue>,
     pub claims: Vec<Claim>,
     /// Active runs only.
@@ -481,7 +485,7 @@ impl Snapshot {
     /// header can never disagree with `klobuk run plan`. `runs` is every run that has not ended, which
     /// is more than that: stalled and over-budget runs hold no slot.
     pub fn run_counts(&self) -> scheduler::RunCounts {
-        scheduler::count_active_runs(&self.issues, &self.runs)
+        scheduler::count_active_runs(&self.issues, &self.runs, &self.waiting_runs)
     }
 
     /// The active run of `id`.
@@ -1310,6 +1314,7 @@ pub fn load_snapshot(
     // A failed check shows no warning: `klobuk repo doctor` says why.
     let uncommitted = uncommitted(&ctx.root, cfg, &issues).ok().flatten();
     let owner_asks = owner_asks(store, &runs)?;
+    let waiting_runs = waiting_runs(store, &runs)?;
     let held = held_asks(store, &runs)?;
     let mut open_dialogs = BTreeMap::new();
     for run in &runs {
@@ -1354,6 +1359,7 @@ pub fn load_snapshot(
         restored_panes,
         open_dialogs,
         owner_asks,
+        waiting_runs,
         repo_name: ctx
             .root
             .file_name()
@@ -1364,6 +1370,7 @@ pub fn load_snapshot(
         runtime_failures: runtime.failures,
         runtime_reason: runtime.reason,
         max_parallel: cfg.scheduler.max_parallel,
+        max_waiting: cfg.scheduler.max_waiting,
         issues,
         claims: store.active_claims()?,
         runs,

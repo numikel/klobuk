@@ -17,8 +17,12 @@ struct PlanView {
     plan: AllocationPlan,
     /// `[scheduler] max_parallel` from config.
     capacity: usize,
-    /// Active worker runs (they use up `capacity`; a claim without an active run does not).
+    /// Worker runs at work (they use up `capacity`; a claim without an active run does not).
     running: usize,
+    /// Worker runs that wait for the owner; they take no slot.
+    waiting: usize,
+    /// `[scheduler] max_waiting` from config: with this many `waiting` no new worker starts.
+    max_waiting: usize,
     /// `[review] max_parallel` from config.
     review_capacity: usize,
     /// Active reviewer runs (they use up `review_capacity`, never worker slots).
@@ -208,16 +212,17 @@ pub fn raise_budget(ctx: &Ctx, id: &IssueId, usd: f64) -> Result<BudgetRaised, A
     })
 }
 
-/// Active runs of the current store snapshot, workers apart from reviewers.
+/// Active runs of the current store snapshot, workers apart from reviewers, the waiting ones named.
 pub fn active_run_counts(ctx: &Ctx) -> Result<RunCounts, AppError> {
     let issues = ctx.store.list_issues(&IssueFilter::default())?;
     let runs = ctx.store.runs(None, true)?;
-    Ok(scheduler::count_active_runs(&issues, &runs))
+    let waiting = super::remind::waiting_runs(&ctx.store, &runs)?;
+    Ok(scheduler::count_active_runs(&issues, &runs, &waiting))
 }
 
 /// The allocation plan for the current store snapshot (also used by `run start --approve`).
 ///
-/// Claims decide scope conflicts; only active worker runs use up `[scheduler] max_parallel`.
+/// Claims decide scope conflicts; only worker runs at work use up `[scheduler] max_parallel`.
 pub fn current_plan(ctx: &Ctx) -> Result<AllocationPlan, AppError> {
     scheduler::validate_scope(&ctx.config.scheduler.hotspots)
         .map_err(|e| AppError::validation(format!("scheduler.hotspots: {e}")))?;
@@ -226,13 +231,17 @@ pub fn current_plan(ctx: &Ctx) -> Result<AllocationPlan, AppError> {
     let claims = ctx.store.active_claims()?;
     let runs = ctx.store.runs(None, true)?;
     let tracked = git::tracked_files(&ctx.root)?;
+    let waiting = super::remind::waiting_runs(&ctx.store, &runs)?;
+    let counts = scheduler::count_active_runs(&issues, &runs, &waiting);
     let input = SchedulerInput {
         issues: &issues,
         deps: &deps,
         claims: &claims,
         tracked_files: &tracked,
-        active_workers: scheduler::count_active_runs(&issues, &runs).workers,
+        active_workers: counts.working(),
+        waiting_workers: counts.waiting,
         max_parallel: ctx.config.scheduler.max_parallel,
+        max_waiting: ctx.config.scheduler.max_waiting,
         hotspots: &ctx.config.scheduler.hotspots,
     };
     Ok(scheduler::plan(&input, &ctx.config.repo.worktrees_dir)?)
@@ -243,14 +252,22 @@ fn plan(ctx: &Ctx) -> Result<Rendered, AppError> {
     let counts = active_run_counts(ctx)?;
     let view = PlanView {
         capacity: ctx.config.scheduler.max_parallel,
-        running: counts.workers,
+        running: counts.working(),
+        waiting: counts.waiting,
+        max_waiting: ctx.config.scheduler.max_waiting,
         review_capacity: ctx.config.review.max_parallel as usize,
         reviewers_running: counts.reviewers,
         plan,
     };
 
+    // like the reviewers in the TUI header, the waiting workers are named only when there is one
+    let waiting = if view.waiting > 0 {
+        format!(", waiting for you {}/{}", view.waiting, view.max_waiting)
+    } else {
+        String::new()
+    };
     let mut text = format!(
-        "plan {} — workers {}/{} running, reviewers {}/{} running\n",
+        "plan {} — workers {}/{} running{waiting}, reviewers {}/{} running\n",
         view.plan.inputs_hash, view.running, view.capacity, view.reviewers_running, view.review_capacity
     );
     if view.plan.slots.is_empty() {

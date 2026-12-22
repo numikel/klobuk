@@ -45,6 +45,8 @@ pub enum DeferReason {
     DepsOpen(Vec<IssueId>),
     ScopeConflict(IssueId),
     Claimed(String),
+    /// `[scheduler] max_waiting` runs wait for the owner: no new worker starts.
+    WaitingFull,
     SlotsFull,
     NoScope,
 }
@@ -70,23 +72,38 @@ pub struct SchedulerInput<'a> {
     /// an issue waiting in `validating` still has an unmerged branch.
     pub claims: &'a [Claim],
     pub tracked_files: &'a [String],
-    /// Worker runs that are active right now (see [`count_active_runs`]); only these use up
+    /// Worker runs that are at work right now (see [`RunCounts::working`]); only these use up
     /// `max_parallel`.
     pub active_workers: usize,
+    /// Worker runs that wait for the owner. They take no slot, but their claims still hold their
+    /// scope.
+    pub waiting_workers: usize,
     pub max_parallel: usize,
+    /// No new worker starts while this many wait for the owner.
+    pub max_waiting: usize,
     pub hotspots: &'a [String],
 }
 
 /// Active runs, split by the kind of issue they work on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunCounts {
-    /// Runs on issues that are not reviews; they count against `[scheduler] max_parallel`.
+    /// Runs on issues that are not reviews, the waiting ones included.
     pub workers: usize,
+    /// Those of `workers` that wait for the owner; they count against `[scheduler] max_waiting`
+    /// instead of `max_parallel`.
+    pub waiting: usize,
     /// Runs on review issues; they count against `[review] max_parallel`.
     pub reviewers: usize,
 }
 
-/// Whether a run occupies a slot: it is starting, working, blocked, finishing or verifying.
+impl RunCounts {
+    /// Worker runs that are at work: these count against `[scheduler] max_parallel`.
+    pub fn working(&self) -> usize {
+        self.workers - self.waiting
+    }
+}
+
+/// Whether a run is active: it is starting, working, blocked, finishing or verifying.
 fn run_is_active(state: RunState) -> bool {
     matches!(
         state,
@@ -98,10 +115,10 @@ fn run_is_active(state: RunState) -> bool {
     )
 }
 
-/// Counts the active runs, workers apart from reviewers. A claim without an active run (an issue in
-/// `validating`, a run that already succeeded) is not counted. A run whose issue is unknown counts
-/// as a worker.
-pub fn count_active_runs(issues: &[Issue], runs: &[Run]) -> RunCounts {
+/// Counts the active runs, workers apart from reviewers; `waiting` holds the ids of the runs that
+/// wait for the owner. A claim without an active run (an issue in `validating`, a run that already
+/// succeeded) is not counted. A run whose issue is unknown counts as a worker.
+pub fn count_active_runs(issues: &[Issue], runs: &[Run], waiting: &BTreeSet<String>) -> RunCounts {
     let reviews: HashSet<&IssueId> = issues
         .iter()
         .filter(|i| i.kind == IssueType::Review)
@@ -109,6 +126,7 @@ pub fn count_active_runs(issues: &[Issue], runs: &[Run]) -> RunCounts {
         .collect();
     let mut counts = RunCounts {
         workers: 0,
+        waiting: 0,
         reviewers: 0,
     };
     for r in runs.iter().filter(|r| run_is_active(r.state)) {
@@ -116,6 +134,7 @@ pub fn count_active_runs(issues: &[Issue], runs: &[Run]) -> RunCounts {
             counts.reviewers += 1;
         } else {
             counts.workers += 1;
+            counts.waiting += usize::from(waiting.contains(&r.id));
         }
     }
     counts
@@ -324,7 +343,9 @@ fn inputs_hash(input: &SchedulerInput<'_>) -> String {
         (c.issue_id.as_str(), c.worker.as_str()).hash(&mut h);
     }
     input.active_workers.hash(&mut h);
+    input.waiting_workers.hash(&mut h);
     input.max_parallel.hash(&mut h);
+    input.max_waiting.hash(&mut h);
     input.hotspots.hash(&mut h);
     input.tracked_files.hash(&mut h);
     format!("{:016x}", h.finish())
@@ -345,7 +366,7 @@ fn check_globs(input: &SchedulerInput<'_>) -> Result<(), SchedulerError> {
 
 /// Builds the allocation plan. Candidates are `ready`, non-epic issues ordered by priority
 /// (ascending), longest downstream chain (descending), then id. Deferred reasons are reported in
-/// the order `Claimed`, `DepsOpen`, `ScopeConflict`/`NoScope`, `SlotsFull`.
+/// the order `Claimed`, `DepsOpen`, `ScopeConflict`/`NoScope`, `WaitingFull`, `SlotsFull`.
 pub fn plan(input: &SchedulerInput<'_>, worktrees_dir: &str) -> Result<AllocationPlan, SchedulerError> {
     validate_dag(input.issues, input.deps)?;
     check_globs(input)?;
@@ -379,7 +400,8 @@ pub fn plan(input: &SchedulerInput<'_>, worktrees_dir: &str) -> Result<Allocatio
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // only active worker runs use up slots; `occupied` below still holds every claim for conflicts
+    // only working runs use up slots; `occupied` below still holds every claim for conflicts
+    let waiting_full = input.waiting_workers >= input.max_waiting;
     let capacity = input.max_parallel.saturating_sub(input.active_workers);
     let mut occupied: Vec<(&IssueId, &[String])> = input
         .claims
@@ -435,6 +457,13 @@ pub fn plan(input: &SchedulerInput<'_>, worktrees_dir: &str) -> Result<Allocatio
             deferred.push(Deferred {
                 issue: c.id.clone(),
                 reason,
+            });
+            continue;
+        }
+        if waiting_full {
+            deferred.push(Deferred {
+                issue: c.id.clone(),
+                reason: DeferReason::WaitingFull,
             });
             continue;
         }
@@ -533,7 +562,9 @@ mod tests {
             claims,
             tracked_files: tracked,
             active_workers: claims.len(),
+            waiting_workers: 0,
             max_parallel,
+            max_waiting: 3,
             hotspots,
         }
     }
@@ -623,6 +654,83 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_worker_takes_no_slot_but_keeps_its_scope() {
+        let issues = [
+            mk("asf-1", Status::InProgress, &["src/a.rs"]),
+            mk("asf-2", Status::Ready, &["src/a.rs"]),
+            mk("asf-3", Status::Ready, &["src/b.rs"]),
+        ];
+        let t = strs(&["src/a.rs", "src/b.rs"]);
+        let claims = [claim("asf-1", "asf-1")];
+        let mut inp = input(&issues, &[], &claims, &t, 1, &[]);
+        inp.active_workers = 0;
+        inp.waiting_workers = 1;
+        let p = plan(&inp, ".worktrees").unwrap();
+        let slots: Vec<_> = p.slots.iter().map(|s| s.issue.to_string()).collect();
+        assert_eq!(slots, ["asf-3"]);
+        assert_eq!(p.deferred[0].reason, DeferReason::ScopeConflict(id("asf-1")));
+    }
+
+    #[test]
+    fn max_waiting_runs_waiting_start_nothing_until_one_goes_on() {
+        let issues = [
+            mk("asf-1", Status::Ready, &["a.rs"]),
+            mk("asf-2", Status::Ready, &["b.rs"]),
+        ];
+        let t = strs(&["a.rs", "b.rs"]);
+        let mut inp = input(&issues, &[], &[], &t, 3, &[]);
+        inp.max_waiting = 2;
+        inp.waiting_workers = 2;
+        let p = plan(&inp, ".worktrees").unwrap();
+        assert!(p.slots.is_empty());
+        let reasons: Vec<_> = p.deferred.iter().map(|d| d.reason.clone()).collect();
+        assert_eq!(reasons, [DeferReason::WaitingFull, DeferReason::WaitingFull]);
+        let full = p.inputs_hash;
+
+        inp.waiting_workers = 1;
+        let p = plan(&inp, ".worktrees").unwrap();
+        assert_eq!(p.slots.len(), 2);
+        assert_ne!(full, p.inputs_hash, "a stale plan must not be approved");
+    }
+
+    #[test]
+    fn more_working_runs_than_slots_start_nothing() {
+        let issues = [mk("asf-1", Status::Ready, &["a.rs"])];
+        let t = strs(&["a.rs"]);
+        let mut inp = input(&issues, &[], &[], &t, 1, &[]);
+        inp.active_workers = 2;
+        let p = plan(&inp, ".worktrees").unwrap();
+        assert_eq!(p.deferred[0].reason, DeferReason::SlotsFull);
+    }
+
+    #[test]
+    fn count_active_runs_names_the_waiting_workers_apart() {
+        let mut review = mk("asf-9", Status::InProgress, &[]);
+        review.kind = IssueType::Review;
+        let issues = [
+            mk("asf-1", Status::InProgress, &["a.rs"]),
+            mk("asf-2", Status::InProgress, &["b.rs"]),
+            review,
+        ];
+        let runs = [
+            run_of("asf-1", RunState::Blocked),
+            run_of("asf-2", RunState::Working),
+            run_of("asf-9", RunState::Blocked),
+        ];
+        let waiting: BTreeSet<String> = [runs[0].id.clone(), runs[2].id.clone()].into();
+        let c = count_active_runs(&issues, &runs, &waiting);
+        assert_eq!(
+            c,
+            RunCounts {
+                workers: 2,
+                waiting: 1,
+                reviewers: 1
+            }
+        );
+        assert_eq!(c.working(), 1);
+    }
+
+    #[test]
     fn inputs_hash_follows_the_active_worker_count() {
         let issues = [mk("asf-1", Status::Ready, &["a.rs"])];
         let t = strs(&["a.rs"]);
@@ -652,11 +760,12 @@ mod tests {
             run_of("asf-9", RunState::Starting),
             run_of("asf-9", RunState::Aborted),
         ];
-        let c = count_active_runs(&issues, &runs);
+        let c = count_active_runs(&issues, &runs, &BTreeSet::new());
         assert_eq!(
             c,
             RunCounts {
                 workers: 2,
+                waiting: 0,
                 reviewers: 1
             }
         );
@@ -668,7 +777,7 @@ mod tests {
             RunState::Verifying,
         ] {
             assert_eq!(
-                count_active_runs(&issues, &[run_of("asf-1", s)]).workers,
+                count_active_runs(&issues, &[run_of("asf-1", s)], &BTreeSet::new()).workers,
                 1,
                 "{s}"
             );
@@ -681,7 +790,7 @@ mod tests {
             RunState::OverBudget,
         ] {
             assert_eq!(
-                count_active_runs(&issues, &[run_of("asf-1", s)]).workers,
+                count_active_runs(&issues, &[run_of("asf-1", s)], &BTreeSet::new()).workers,
                 0,
                 "{s}"
             );

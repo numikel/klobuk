@@ -297,7 +297,7 @@ fn the_header_counts_workers_like_the_scheduler_not_every_open_run() {
     assert!(header.contains("reviewers 2"), "{header}");
     assert!(!header.contains("workers 4"), "{header}");
     // the same number the scheduler reads for `klobuk run plan`
-    let c = scheduler::count_active_runs(&s.issues, &s.runs);
+    let c = scheduler::count_active_runs(&s.issues, &s.runs, &s.waiting_runs);
     assert_eq!((c.workers, c.reviewers), (1, 2));
 }
 

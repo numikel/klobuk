@@ -238,6 +238,8 @@ pub fn snapshot() -> Snapshot {
         branch: "main".into(),
         runtime_ok: Some(true),
         max_parallel: 3,
+        max_waiting: 3,
+        waiting_runs: Default::default(),
         issues,
         runs: active,
         all_runs,

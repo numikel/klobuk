@@ -192,6 +192,8 @@ fn snapshot() -> Snapshot {
         branch: "main".into(),
         runtime_ok: Some(true),
         max_parallel: 3,
+        max_waiting: 3,
+        waiting_runs: Default::default(),
         issues: vec![
             issue("asf-1", "Scaffold crate", Status::Done),
             issue("asf-2", "Add greeting", Status::InProgress),
@@ -441,6 +443,8 @@ fn desk(issues: Vec<Issue>) -> Snapshot {
         branch: "main".into(),
         runtime_ok: Some(true),
         max_parallel: 2,
+        max_waiting: 3,
+        waiting_runs: Default::default(),
         issues,
         now: NOW.into(),
         review_model: "opus".into(),
