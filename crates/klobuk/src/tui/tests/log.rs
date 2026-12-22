@@ -86,6 +86,42 @@ fn row_with(text: &str, needle: &str) -> String {
 }
 
 #[test]
+fn a_reopening_after_a_restart_is_told_with_its_reason() {
+    let at = "2026-11-06T11:40:00Z";
+    let why = "the session runs without the factory settings";
+    let s = log_desk(vec![
+        ev(
+            3,
+            at,
+            "run.go_on",
+            Some("asf-24"),
+            serde_json::json!({"sent": true}),
+        ),
+        ev(
+            2,
+            at,
+            "run.reopened",
+            Some("asf-24"),
+            serde_json::json!({"reason": why}),
+        ),
+        ev(
+            1,
+            at,
+            "run.reopening",
+            Some("asf-24"),
+            serde_json::json!({"reason": why}),
+        ),
+    ]);
+    let all = lines(&s).join("\n");
+    assert!(all.contains("told to go on"), "{all}");
+    assert!(
+        all.contains("session reopened with the factory settings"),
+        "{all}"
+    );
+    assert!(all.contains(why), "{all}");
+}
+
+#[test]
 fn a_run_goes_from_started_to_verified_in_plain_sentences() {
     let mut s = log_desk(vec![
         ev(

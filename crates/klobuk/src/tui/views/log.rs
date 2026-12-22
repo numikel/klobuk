@@ -27,6 +27,7 @@ use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
 use crate::worker::{DIALOG_RETURNED, PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
+use crate::worker::{GO_ON, REOPENED, REOPENING};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -588,6 +589,19 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
         ),
         "run.state" => run_state(snap, idx, e),
         "run.stop" | "claim.taken" | "claim.released" => None,
+        REOPENING => said(
+            Sym::Waiting,
+            "worker session is being reopened",
+            &[text(e, "reason").and_then(first_line)],
+        ),
+        REOPENED => said(
+            Sym::Working,
+            "worker session reopened with the factory settings",
+            &[],
+        ),
+        GO_ON => (e.payload["sent"] == true)
+            .then(|| said(Sym::Working, "reopened worker told to go on", &[]))
+            .flatten(),
         "merge.enqueued" => {
             // `run verified` already says it was queued
             let said_so = snap.events[idx + 1..].iter().any(|o| {

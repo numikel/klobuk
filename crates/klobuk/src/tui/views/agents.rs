@@ -208,6 +208,7 @@ fn entry<'a>(snap: &'a Snapshot, run: &'a Run) -> Entry<'a> {
     let state = match run.state {
         RunState::Blocked if stopped.is_some() => "waits for you".to_string(),
         RunState::Blocked => "asking".to_string(),
+        RunState::Working if snap.restarted.contains(&run.issue_id) => "restarted".to_string(),
         s if reviewer && !run_needs_you(s) => "reviewing".to_string(),
         s => s.to_string(),
     };

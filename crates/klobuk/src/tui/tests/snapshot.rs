@@ -571,6 +571,8 @@ fn list_navigation_clamps_and_survives_an_empty_list() {
 struct ProbeRuntime {
     delay: Duration,
     answers: std::sync::Mutex<std::collections::VecDeque<bool>>,
+    /// What every pane runs.
+    argv: Vec<&'static str>,
 }
 
 impl ProbeRuntime {
@@ -578,6 +580,7 @@ impl ProbeRuntime {
         ProbeRuntime {
             delay,
             answers: std::sync::Mutex::new(answers.iter().copied().collect()),
+            argv: Vec::new(),
         }
     }
 }
@@ -587,6 +590,9 @@ fn unused<T>() -> Result<T, RuntimeError> {
 }
 
 impl AgentRuntime for ProbeRuntime {
+    fn command_lines(&self, _: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
+        Ok(vec![self.argv.iter().map(|a| a.to_string()).collect()])
+    }
     fn health(&self) -> Result<RuntimeInfo, RuntimeError> {
         std::thread::sleep(self.delay);
         if self.answers.lock().unwrap().pop_front().unwrap_or(true) {
@@ -649,6 +655,27 @@ fn a_slow_runtime_that_answers_is_shown_as_ok() {
     let s = load_snapshot(&ctx, Some(&rt), &BTreeMap::new(), &RuntimeState::default()).unwrap();
     assert_eq!(s.runtime_ok, Some(true));
     assert!(header_text(&s).contains("runtime ok"), "{}", header_text(&s));
+}
+
+#[test]
+fn a_session_restored_without_the_factory_settings_is_loaded_as_restarted() {
+    let (ctx, [a, ..]) = story();
+    let run = ctx.store.runs(Some(&a), false).unwrap().pop().unwrap();
+    let working = RunPatch {
+        state: Some(RunState::Working),
+        agent_name: Some(a.to_string()),
+        ..RunPatch::default()
+    };
+    ctx.store.update_run(&run.id, &working).unwrap();
+    let mut rt = ProbeRuntime::new(Duration::ZERO, &[]);
+    for (argv, restarted) in [
+        (vec!["claude", "--settings", "s.json", "--session-id", "x"], false),
+        (vec!["claude", "--resume", "x"], true),
+    ] {
+        rt.argv = argv;
+        let s = load_snapshot(&ctx, Some(&rt), &BTreeMap::new(), &RuntimeState::default()).unwrap();
+        assert_eq!(s.restarted.contains(&a), restarted, "{:?}", rt.argv);
+    }
 }
 
 #[test]

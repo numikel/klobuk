@@ -228,7 +228,9 @@ pub fn running(snap: &Snapshot) -> Vec<RunRow> {
             RunRow {
                 issue: r.issue_id.clone(),
                 reviewer,
-                state: if reviewer {
+                state: if r.state == RunState::Working && snap.restarted.contains(&r.issue_id) {
+                    "restarted".into()
+                } else if reviewer {
                     "review".into()
                 } else if let Some(fixing) =
                     fixing_label(snap, &r.issue_id).filter(|_| r.state == RunState::Working)

@@ -1569,7 +1569,7 @@ fn latest(snap: &Snapshot, issue: &Issue) -> Vec<(String, String)> {
         .filter(|e| {
             !matches!(
                 e.kind.as_str(),
-                "run.owner_wait" | "run.answer_sent" | "run.answer_unsent" | "run.lost"
+                "run.owner_wait" | "run.answer_sent" | "run.answer_unsent" | "run.lost" | "run.go_on"
             )
         })
     {

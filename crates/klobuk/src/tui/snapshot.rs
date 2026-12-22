@@ -29,7 +29,10 @@ use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{is_marked_silent, open_dialog_questions, read_gate_live, GateLive, FIX_SENT_BACK};
+use crate::worker::{
+    is_marked_silent, is_reopening, open_dialog_questions, read_gate_live, restored_session, GateLive,
+    FIX_SENT_BACK,
+};
 
 /// The event the merge queue appends when a review round starts (`commands/merge.rs`); its payload
 /// carries the `round` number.
@@ -103,6 +106,8 @@ pub struct Snapshot {
     pub open_dialogs: BTreeMap<IssueId, Vec<i64>>,
     /// The runs that wait for a reply because their worker stopped, by issue.
     pub owner_asks: BTreeMap<IssueId, Ask>,
+    /// The runs whose session runs without the factory settings, or is being reopened for it.
+    pub restarted: BTreeSet<IssueId>,
     pub repo_name: String,
     pub branch: String,
     /// `None` = no probe has answered yet, `Some(true)` = up, `Some(false)` = [`RUNTIME_DOWN_AFTER`]
@@ -1077,6 +1082,12 @@ pub fn load_snapshot(
     let runs = store.runs(None, true)?;
     let mut agents = prev_agents.clone();
     let mut runtime = prev_runtime.observe(None);
+    let mut restarted = BTreeSet::new();
+    for r in &runs {
+        if is_reopening(store, r)? {
+            restarted.insert(r.issue_id.clone());
+        }
+    }
     if let Some(rt) = rt {
         runtime = prev_runtime.observe(Some(rt.health().map(|_| ()).map_err(|e| e.to_string())));
         for r in &runs {
@@ -1088,6 +1099,9 @@ pub fn load_snapshot(
                 };
                 if let Ok(info) = rt.info(&h) {
                     agents.insert(r.issue_id.clone(), info);
+                }
+                if rt.command_lines(&h).is_ok_and(|l| restored_session(&l).is_some()) {
+                    restarted.insert(r.issue_id.clone());
                 }
             }
         }
@@ -1265,6 +1279,7 @@ pub fn load_snapshot(
     );
     let mut snap = Snapshot {
         closed_dialogs,
+        restarted,
         open_dialogs,
         owner_asks,
         repo_name: ctx

@@ -88,6 +88,19 @@ fn agents_rows_follow_the_mockup_at_120_columns() {
 }
 
 #[test]
+fn a_session_without_the_factory_settings_is_not_shown_as_working() {
+    let mut s = agents_desk();
+    s.restarted.insert(id("asf-29"));
+    s.restarted.insert(id("asf-30"));
+    let t = render_to_text(&agents_app(s), 120, 30);
+    for issue in ["asf-29", "asf-30"] {
+        let row = agents_row(&t, issue);
+        assert!(row.contains("restarted"), "{row}");
+        assert!(!row.contains("working") && !row.contains("reviewing"), "{row}");
+    }
+}
+
+#[test]
 fn agents_rows_fit_100_columns_and_cut_the_task_with_an_ellipsis() {
     let a = agents_app(agents_desk());
     let t = render_to_text(&a, 100, 30);

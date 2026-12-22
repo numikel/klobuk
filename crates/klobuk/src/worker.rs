@@ -455,7 +455,7 @@ pub(crate) const REOPENING: &str = "run.reopening";
 /// Event: that session runs with the factory settings again; `{reason, session_id, go_on}`.
 pub(crate) const REOPENED: &str = "run.reopened";
 /// Event: the reopened session was told to go on, or needs no telling; written before the send.
-const GO_ON: &str = "run.go_on";
+pub(crate) const GO_ON: &str = "run.go_on";
 
 const RESTORED: &str = "the session runs without the factory settings (restored after a restart)";
 
