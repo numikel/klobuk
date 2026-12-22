@@ -18,7 +18,7 @@ use time::OffsetDateTime;
 use crate::config::NotifyCfg;
 use crate::ids::IssueId;
 use crate::model::{str_enum, Comment, CommentType, Event, Issue, ParseEnumError, Status};
-use crate::run::{MergeItem, MergeState, Run, RunState};
+use crate::run::{permission_summary, MergeItem, MergeState, Permission, Run, RunState};
 
 /// Kind of the event that records a sent reminder (`issue_id`, payload `{kind, age_minutes}`).
 pub const EVENT_REMINDED: &str = "attention.reminded";
@@ -38,6 +38,8 @@ pub enum WaitKind {
     RunOverBudget,
     RunFailed,
     Question,
+    /// A tool call of a session that waits for the owner to allow or deny it.
+    Permission,
     /// A BLOCKER comment addressed to the human. Only ever announced ([`alerts`]): whether it still
     /// blocks is not something the store can say, so it never ages into a reminder.
     Blocker,
@@ -45,7 +47,7 @@ pub enum WaitKind {
 str_enum!(WaitKind, "wait kind", {
     IssueBlocked => "issue_blocked", MergeFailed => "merge_failed", MergeBlocked => "merge_blocked",
     RunBlocked => "run_blocked", RunStalled => "run_stalled", RunOverBudget => "run_over_budget",
-    RunFailed => "run_failed", Question => "question", Blocker => "blocker",
+    RunFailed => "run_failed", Question => "question", Permission => "permission", Blocker => "blocker",
 });
 
 impl WaitKind {
@@ -53,6 +55,7 @@ impl WaitKind {
     fn headline(self) -> &'static str {
         match self {
             WaitKind::Question => "asks",
+            WaitKind::Permission => "asks for permission",
             WaitKind::Blocker | WaitKind::IssueBlocked | WaitKind::RunBlocked => "is blocked",
             WaitKind::MergeFailed => "merge failed",
             WaitKind::MergeBlocked => "merge blocked",
@@ -66,6 +69,7 @@ impl WaitKind {
     fn fallback(self) -> &'static str {
         match self {
             WaitKind::Question => "asked a question",
+            WaitKind::Permission => "a permission request waits",
             WaitKind::Blocker => "reported a blocker",
             WaitKind::IssueBlocked => "the issue is blocked",
             WaitKind::RunBlocked => "the worker waits for input",
@@ -78,21 +82,23 @@ impl WaitKind {
     }
 
     /// The one order of what waits for the human (lower first); [`waits`] sorts by it, an [`Alert`] is
-    /// led by it and the TUI picks the row of an issue by it. A blocked run first (a human must press
-    /// a key before the agent goes on), then a QUESTION (the agent is parked but not failing), then a
-    /// BLOCKER comment, a failed run (the cause) before its merge item (the consequence), and last
-    /// what is stalled, over budget or blocked as a whole issue.
+    /// led by it and the TUI picks the row of an issue by it. A permission request first (the answer is
+    /// taken only for a limited time), then a blocked run (a human must press a key before the agent
+    /// goes on), then a QUESTION (the agent is parked but not failing), then a BLOCKER comment, a failed
+    /// run (the cause) before its merge item (the consequence), and last what is stalled, over budget or
+    /// blocked as a whole issue.
     pub fn urgency(self) -> u8 {
         match self {
-            WaitKind::RunBlocked => 0,
-            WaitKind::Question => 1,
-            WaitKind::Blocker => 2,
-            WaitKind::RunFailed => 3,
-            WaitKind::MergeFailed => 4,
-            WaitKind::MergeBlocked => 5,
-            WaitKind::RunStalled => 6,
-            WaitKind::RunOverBudget => 7,
-            WaitKind::IssueBlocked => 8,
+            WaitKind::Permission => 0,
+            WaitKind::RunBlocked => 1,
+            WaitKind::Question => 2,
+            WaitKind::Blocker => 3,
+            WaitKind::RunFailed => 4,
+            WaitKind::MergeFailed => 5,
+            WaitKind::MergeBlocked => 6,
+            WaitKind::RunStalled => 7,
+            WaitKind::RunOverBudget => 8,
+            WaitKind::IssueBlocked => 9,
         }
     }
 
@@ -107,6 +113,7 @@ impl WaitKind {
             WaitKind::RunOverBudget => "has had a worker over budget",
             WaitKind::RunFailed => "has had a failed run",
             WaitKind::Question => "has had an unanswered question",
+            WaitKind::Permission => "has had an unanswered permission request",
             WaitKind::Blocker => "has had a blocker",
         }
     }
@@ -189,6 +196,8 @@ pub struct WaitInput<'a> {
     pub questions: &'a [Comment],
     /// BLOCKER comments: the newest of an issue lends its text to a wait that has none of its own.
     pub blockers: &'a [Comment],
+    /// The permission requests that wait for an answer ([`crate::IssueStore::pending_permissions`]).
+    pub permissions: &'a [Permission],
     /// Supplies the moment a thing entered its state.
     pub index: &'a EventIndex,
 }
@@ -199,6 +208,7 @@ pub struct WaitInput<'a> {
 /// **Order.** By [`WaitKind::urgency`], then by the time the wait began (oldest first), then by issue
 /// and key. The order of kinds is decided here once:
 ///
+/// 0. a pending permission request: the tool call of a session waits for allow or deny;
 /// 1. a blocked run: a human must press a key before the agent continues;
 /// 2. an unanswered QUESTION: the agent is parked but not failing;
 /// 3. a BLOCKER comment (added by the adapter, see [`WaitKind::Blocker`]);
@@ -268,6 +278,20 @@ pub fn waits(input: &WaitInput) -> Vec<Wait> {
         });
     }
 
+    for p in input.permissions.iter().filter(|p| live.contains(&p.issue_id)) {
+        out.push(Wait {
+            waiting: Waiting {
+                issue: p.issue_id.clone(),
+                kind: WaitKind::Permission,
+                since: p.asked_at.clone(),
+                reason: first_line(&permission_summary(p)),
+                key: format!("permission:{}", p.id),
+            },
+            act: Some(Act::Answer),
+            comment: None,
+        });
+    }
+
     let mut newest: BTreeMap<&IssueId, &Run> = BTreeMap::new();
     for r in input.runs {
         if newest.get(&r.issue_id).is_none_or(|n| r.attempt > n.attempt) {
@@ -286,6 +310,10 @@ pub fn waits(input: &WaitInput) -> Vec<Wait> {
             continue;
         };
         if !live.contains(issue) {
+            continue;
+        }
+        // the same prompt, on the screen of the session: the request names it better
+        if run.state == RunState::Blocked && input.permissions.iter().any(|p| p.run_id == run.id) {
             continue;
         }
         let since = input

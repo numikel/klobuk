@@ -137,6 +137,9 @@ pub struct WorkerCfg {
     /// With [`Questions::Klobuk`]: how long the hook waits for the answers before it tells the worker
     /// to end its turn. `0` waits as long as it takes.
     pub question_wait_minutes: u64,
+    /// How long the `PermissionRequest` hook waits for the owner's answer before the session falls
+    /// back to its own prompt. `0` waits as long as it takes.
+    pub permission_wait_minutes: u64,
     pub start_timeout_ms: u64,
     pub prompt_timeout_ms: u64,
     pub heartbeat_s: u64,
@@ -171,6 +174,7 @@ impl Default for WorkerCfg {
             self_test: SelfTest::default(),
             questions: Questions::default(),
             question_wait_minutes: 60,
+            permission_wait_minutes: 60,
             start_timeout_ms: 90_000,
             prompt_timeout_ms: 15_000,
             heartbeat_s: 30,
@@ -525,6 +529,7 @@ pre_trust = false         # write hasTrustDialogAccepted into ~/.claude.json bef
 self_test = "targeted"    # targeted | full: what the worker runs before `finish`. targeted: the fast gates (format, lint) and only the tests of what it changed; full: every gate. Verification runs the full gates right after `finish` either way
 questions = "klobuk"      # klobuk | dialog: klobuk records a worker's questions and waits for your answers (TUI or CLI); dialog: the question window of Claude Code in the worker's pane (answerable over Remote Control)
 question_wait_minutes = 60 # questions = "klobuk": after this wait the worker is told to commit and end its turn; the questions stay open and your answer makes it go on. 0: wait as long as it takes
+permission_wait_minutes = 60 # a tool call that needs permission waits this long for your answer (`klobuk run permit`, TUI: allow once, for this run, or deny with a reason), then Claude Code's own prompt is used. 0: wait as long as it takes
 
 # Gates run in the worktree before merge, in order; first failure stops.
 # [[gate]]

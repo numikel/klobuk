@@ -221,7 +221,7 @@ fn wait_kinds_round_trip_through_their_names() {
         serde_json::to_string(&WaitKind::RunOverBudget).unwrap(),
         "\"run_over_budget\""
     );
-    assert_eq!(WaitKind::ALL.len(), 9);
+    assert_eq!(WaitKind::ALL.len(), 10);
     assert_eq!(serde_json::to_string(&WaitKind::Blocker).unwrap(), "\"blocker\"");
 }
 
@@ -361,6 +361,7 @@ fn a_new_wait_gets_one_alert_with_a_title_for_a_human_in_a_hurry() {
         (WaitKind::RunStalled, "klobuk asf-7 is stalled"),
         (WaitKind::RunOverBudget, "klobuk asf-7 is over budget"),
         (WaitKind::RunFailed, "klobuk asf-7 run failed"),
+        (WaitKind::Permission, "klobuk asf-7 asks for permission"),
     ];
     assert_eq!(cases.len(), WaitKind::ALL.len(), "every kind has a title");
     for (kind, title) in cases {

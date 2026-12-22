@@ -507,6 +507,8 @@ pub struct SettingsInput<'a> {
     pub deny: &'a [String],
     pub scope: &'a [String],
     pub hook_timeout_s: u64,
+    /// `[worker] permission_wait_minutes`; `0` waits as long as it takes.
+    pub permission_wait_minutes: u64,
 }
 
 fn hook(cmd: String, timeout_s: u64) -> Value {
@@ -518,6 +520,18 @@ fn hook(cmd: String, timeout_s: u64) -> Value {
 /// itself is `question_wait_minutes`; this only has to be longer, also for `0`. It stays below the
 /// about 2 147 000 s a Node.js timer can hold.
 pub const QUESTION_HOOK_TIMEOUT_S: u64 = 2_000_000;
+
+/// Time limit of the `PermissionRequest` hook, in seconds: its wait plus the margin of any hook, so
+/// that klobuk ends the wait, never Claude Code.
+fn permission_timeout_s(wait_minutes: u64, margin_s: u64) -> u64 {
+    match wait_minutes {
+        0 => QUESTION_HOOK_TIMEOUT_S,
+        m => m
+            .saturating_mul(60)
+            .saturating_add(margin_s)
+            .min(QUESTION_HOOK_TIMEOUT_S),
+    }
+}
 
 pub fn render_settings(s: &SettingsInput<'_>) -> Value {
     let mut allow: Vec<String> = s.allowed_tools.to_vec();
@@ -552,8 +566,14 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
             }
         }
     }
-    // the hooks answer questions and grant scope: only Claude Code calls them
-    for rule in ["Bash(klobuk hook *)".to_string(), format!("Bash({bin} hook *)")] {
+    // the hooks answer questions and grant scope, only Claude Code calls them; a permission request is
+    // the owner's to answer
+    for rule in [
+        "Bash(klobuk hook *)".to_string(),
+        format!("Bash({bin} hook *)"),
+        "Bash(klobuk run permit *)".to_string(),
+        format!("Bash({bin} run permit *)"),
+    ] {
         if !deny.contains(&rule) {
             deny.push(rule);
         }
@@ -564,6 +584,13 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
             "PreToolUse": [
                 { "matcher": "Edit|Write|MultiEdit", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] },
                 { "matcher": "AskUserQuestion", "hooks": [hook(format!("{bin} hook pre-tool"), QUESTION_HOOK_TIMEOUT_S)] }
+            ],
+            // no `onFailure`: a hook that fails or times out leaves the session its own prompt
+            "PermissionRequest": [
+                { "matcher": "*", "hooks": [hook(
+                    format!("{bin} hook permission"),
+                    permission_timeout_s(s.permission_wait_minutes, s.hook_timeout_s),
+                )] }
             ],
             "PostToolUse": [
                 { "matcher": "*", "hooks": [hook(format!("{bin} hook post-tool"), s.hook_timeout_s)] }
@@ -745,6 +772,7 @@ mod tests {
             deny: &["Read(./.env)".into()],
             scope: &["src/**".into(), "Cargo.toml".into()],
             hook_timeout_s: 30,
+            permission_wait_minutes: 60,
         };
         let v = render_settings(&s);
         let allow: Vec<&str> = v["permissions"]["allow"]
@@ -807,6 +835,24 @@ mod tests {
             v["hooks"]["Stop"][0]["hooks"][0]["command"],
             "D:/bin/klobuk.exe hook stop"
         );
+        let permission = &v["hooks"]["PermissionRequest"][0];
+        assert_eq!(permission["matcher"], "*");
+        assert_eq!(
+            permission["hooks"][0]["command"],
+            "D:/bin/klobuk.exe hook permission"
+        );
+        assert_eq!(permission["hooks"][0]["timeout"], 60 * 60 + 30);
+        assert!(
+            permission["hooks"][0].get("onFailure").is_none(),
+            "a failure must not deny"
+        );
+        // the deny rules stand beside the hook, which cannot approve what one of them refuses
+        assert!(
+            denied.iter().any(|r| r == "Bash(klobuk run permit *)"),
+            "{denied:?}"
+        );
+        assert_eq!(permission_timeout_s(0, 30), QUESTION_HOOK_TIMEOUT_S);
+        assert_eq!(permission_timeout_s(u64::MAX, 30), QUESTION_HOOK_TIMEOUT_S);
         assert_eq!(v["statusLine"]["type"], "command");
         assert_eq!(v["statusLine"]["command"], "D:/bin/klobuk.exe hook status");
     }
@@ -819,6 +865,7 @@ mod tests {
             deny: &[],
             scope: &[],
             hook_timeout_s: 10,
+            permission_wait_minutes: 60,
         };
         let v = render_settings(&s);
         let allow: Vec<&str> = v["permissions"]["allow"]
@@ -839,6 +886,7 @@ mod tests {
             deny: std::slice::from_ref(&lane),
             scope: &[],
             hook_timeout_s: 10,
+            permission_wait_minutes: 60,
         };
         let v = render_settings(&s);
         let n = v["permissions"]["deny"]
@@ -848,7 +896,7 @@ mod tests {
             .filter(|d| *d == &Value::String(lane.clone()))
             .count();
         assert_eq!(n, 1, "{v}");
-        // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule)
-        assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 4);
+        // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule, 1 permit rule)
+        assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 5);
     }
 }

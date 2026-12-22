@@ -98,6 +98,7 @@ struct World {
     queue: Vec<MergeItem>,
     questions: Vec<Comment>,
     blockers: Vec<Comment>,
+    permissions: Vec<Permission>,
     index: EventIndex,
 }
 
@@ -109,6 +110,7 @@ impl World {
             queue: &self.queue,
             questions: &self.questions,
             blockers: &self.blockers,
+            permissions: &self.permissions,
             index: &self.index,
         })
     }
@@ -131,6 +133,7 @@ fn the_order_of_the_kinds_is_decided_once() {
     assert_eq!(
         all,
         [
+            WaitKind::Permission,
             WaitKind::RunBlocked,
             WaitKind::Question,
             WaitKind::Blocker,
@@ -567,4 +570,41 @@ fn the_screen_is_the_first_line_of_the_fenced_block_after_screen() {
     assert_eq!(screen_line("No screen in this one."), None);
     assert_eq!(screen_line("Screen:\n```\n```\n"), None, "an empty fence");
     assert_eq!(screen_line("Screen:\nno fence"), None);
+}
+
+fn permission(n: i64, issue: u32, command: &str) -> Permission {
+    Permission {
+        id: n,
+        issue_id: id(issue),
+        run_id: format!("run-{issue}-1"),
+        tool: "Bash".into(),
+        input: format!(r#"{{"command":"{command}"}}"#),
+        state: PermissionState::Pending,
+        reason: None,
+        covered_by: None,
+        asked_at: "2026-11-06T11:00:00Z".into(),
+        settled_at: None,
+    }
+}
+
+#[test]
+fn a_pending_request_is_its_own_wait_and_stands_for_the_prompt_of_its_run() {
+    let w = World {
+        issues: vec![issue(1, Status::InProgress)],
+        runs: vec![run(1, 1, RunState::Blocked, "")],
+        permissions: vec![permission(7, 1, "make orchard")],
+        ..World::default()
+    };
+    let found = w.waits();
+    assert_eq!(w.kinds(), [(1, WaitKind::Permission)]);
+    assert_eq!(found[0].act, Some(Act::Answer));
+    assert_eq!(found[0].waiting.reason, "#7 Bash: make orchard");
+    assert_eq!(found[0].waiting.key, "permission:7");
+
+    let finished = World {
+        issues: vec![issue(1, Status::Done)],
+        permissions: vec![permission(7, 1, "make orchard")],
+        ..World::default()
+    };
+    assert!(finished.waits().is_empty());
 }

@@ -295,6 +295,83 @@ pub enum PermissionAnswer {
 /// How long after the last sign of its hook a pending request can still be answered.
 pub const PERMISSION_STALE_S: i64 = 60;
 
+/// What a grant "for this run" matches besides the tool: the input, for `Bash` without `description`,
+/// which the session words anew for every call. Every other difference is a different request.
+pub fn permission_key(tool: &str, input: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(serde_json::Value::Object(mut map)) if tool == "Bash" => {
+            map.remove("description");
+            serde_json::Value::Object(map).to_string()
+        }
+        _ => input.to_string(),
+    }
+}
+
+/// `text` with every control character, and every character that reorders or hides text, written out
+/// (`\x1b`, `\r`, `\u{202e}`): what a session sent is shown, never interpreted by a terminal.
+pub fn visible_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The input of a request as lines fit to show, nothing left out: `field: value` per field, a value of
+/// several lines goes on indented (so no value can pass for a field), each line break shown as `\n`.
+pub fn permission_lines(input: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(input) else {
+        return vec![visible_controls(input)];
+    };
+    let mut lines = Vec::new();
+    for (key, value) in &map {
+        let text = match value {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        for (i, part) in text.split_inclusive('\n').enumerate() {
+            let part = visible_controls(part);
+            lines.push(if i == 0 {
+                format!("{}: {part}", visible_controls(key))
+            } else {
+                format!("    {part}")
+            });
+        }
+        if text.is_empty() {
+            lines.push(format!("{}: ", visible_controls(key)));
+        }
+    }
+    lines
+}
+
+/// The request in one line, for a list, a reminder or a status line: the command or the path when the
+/// input has one, else the whole input.
+pub fn permission_summary(p: &Permission) -> String {
+    let value: serde_json::Value = serde_json::from_str(&p.input).unwrap_or_default();
+    let what = ["command", "file_path", "url"]
+        .iter()
+        .find_map(|k| value[*k].as_str())
+        .unwrap_or(&p.input);
+    format!(
+        "#{} {}: {}",
+        p.id,
+        visible_controls(&p.tool),
+        visible_controls(what)
+    )
+}
+
 /// Event: a session asked for permission; payload `{id, tool, state}`.
 pub const PERMISSION_ASKED: &str = "permission.asked";
 /// Event: the owner answered a request; payload `{id, state}`.
@@ -329,6 +406,52 @@ pub fn owner_ask<'a>(run: &Run, comments: &'a [Comment]) -> Option<&'a Comment> 
             })
         })
         .max_by_key(|c| c.id)
+}
+
+#[cfg(test)]
+mod permission_text_tests {
+    use super::*;
+
+    #[test]
+    fn escape_sequences_and_hidden_characters_are_written_out() {
+        assert_eq!(
+            visible_controls("a\x1b[31mred\x07\r\u{9b}\u{202e}b\u{200b}ąż"),
+            "a\\x1b[31mred\\x07\\r\\x9b\\u{202e}b\\u{200b}ąż"
+        );
+    }
+
+    #[test]
+    fn a_value_of_several_lines_cannot_pass_for_a_field() {
+        let input = serde_json::json!({
+            "command": "echo hi\ncommand: ls\n\x1b]0;title\x07",
+            "description": "",
+            "timeout": 5,
+        })
+        .to_string();
+        assert_eq!(
+            permission_lines(&input),
+            [
+                "command: echo hi\\n",
+                "    command: ls\\n",
+                "    \\x1b]0;title\\x07",
+                "description: ",
+                "timeout: 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_description_of_bash_is_left_out_of_a_grant() {
+        let input = r#"{"command":"ls","description":"list","timeout":5}"#;
+        let again = r#"{"command":"ls","description":"other words","timeout":5}"#;
+        assert_eq!(permission_key("Bash", input), permission_key("Bash", again));
+        assert_ne!(permission_key("Write", input), permission_key("Write", again));
+        assert_ne!(
+            permission_key("Bash", input),
+            permission_key("Bash", r#"{"command":"ls"}"#)
+        );
+        assert_eq!(permission_key("Bash", "not json"), "not json");
+    }
 }
 
 #[cfg(test)]

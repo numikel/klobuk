@@ -112,6 +112,9 @@ fn a_grant_for_the_run_covers_exactly_that_tool_and_input_and_records_each_use()
     assert_eq!(again.covered_by, Some(first.id));
     assert_ne!(again.id, first.id, "recorded each time");
 
+    let reworded = r#"{"command":"make orchard","description":"other words"}"#;
+    assert_eq!(ask(&s, &run, "Bash", reworded).covered_by, Some(first.id));
+
     for (tool, input) in [
         ("Write", INPUT),
         ("Bash", r#"{"command":"make orchard "}"#),

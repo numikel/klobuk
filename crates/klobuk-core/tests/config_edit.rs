@@ -227,6 +227,11 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
             "Question wait (min)",
             ConfigGroup::Flow,
         ),
+        (
+            "worker.permission_wait_minutes",
+            "Permission wait (min)",
+            ConfigGroup::Flow,
+        ),
         ("serve.interval_s", "Loop interval (s)", ConfigGroup::Flow),
         ("serve.max_ticks", "Loop tick limit", ConfigGroup::Flow),
         ("gate.slow_tests", "Slow tests to stop", ConfigGroup::Flow),
@@ -296,6 +301,7 @@ fn field_kinds_are_choice_bool_number_or_text() {
         "notify.after_minutes",
         "notify.every_minutes",
         "worker.question_wait_minutes",
+        "worker.permission_wait_minutes",
     ] {
         assert_eq!(get(key).kind, FieldKind::Number, "{key}");
     }

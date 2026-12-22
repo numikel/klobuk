@@ -123,6 +123,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "with questions = klobuk: minutes the worker waits for an answer before it ends its turn (0: wait as long as it takes)",
     ),
     (
+        "worker.permission_wait_minutes",
+        "minutes a permission request waits for your answer before the session's own prompt is used (0: wait as long as it takes)",
+    ),
+    (
         "serve.interval_s",
         "seconds between ticks of `klobuk serve` (the --interval flag overrides it)",
     ),
@@ -231,6 +235,8 @@ const APPLIES: &[(&str, Applies)] = &[
     // the hook is a process of its own that reads the config for every question
     ("worker.questions", Applies::NextQuestion),
     ("worker.question_wait_minutes", Applies::NextQuestion),
+    // the hook reads it for each request; the time limit of the hook is rendered at every launch
+    ("worker.permission_wait_minutes", Applies::NextTick),
     // `serve::serve_loop` takes both from the refreshed config every tick, unless a flag sets them
     ("serve.interval_s", Applies::NextTick),
     ("serve.max_ticks", Applies::NextTick),
@@ -521,6 +527,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Flow,
         kind: FieldKind::Number,
         help: "then the worker ends its turn (0: wait)",
+    },
+    ConfigField {
+        key: "worker.permission_wait_minutes",
+        label: "Permission wait (min)",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Number,
+        help: "then the session's own prompt (0: wait)",
     },
     ConfigField {
         key: "serve.interval_s",

@@ -477,6 +477,34 @@ fn permission_by_id(c: &Connection, id: i64) -> Result<Option<Permission>, Store
     .map_err(backend)
 }
 
+/// The requests of `run_id` for `tool` in `state` that are the same call as `input`
+/// ([`permission_key`]), oldest first.
+fn same_calls(
+    c: &Connection,
+    run_id: &str,
+    tool: &str,
+    input: &str,
+    state: PermissionState,
+) -> Result<Vec<i64>, StoreError> {
+    let key = permission_key(tool, input);
+    let mut stmt = c
+        .prepare(
+            "SELECT id, input FROM permissions WHERE run_id = ?1 AND tool = ?2 AND state = ?3 ORDER BY id",
+        )
+        .map_err(backend)?;
+    let rows = stmt
+        .query_map(params![run_id, tool, state.as_str()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(backend)?;
+    let all = rows.collect::<Result<Vec<_>, _>>().map_err(backend)?;
+    Ok(all
+        .into_iter()
+        .filter(|(_, other)| permission_key(tool, other) == key)
+        .map(|(id, _)| id)
+        .collect())
+}
+
 fn require_permission(c: &Connection, id: i64) -> Result<Permission, StoreError> {
     permission_by_id(c, id)?.ok_or_else(|| StoreError::NotFound(format!("permission request #{id}")))
 }
@@ -498,14 +526,9 @@ pub(crate) fn request_permission(
         let grant: Option<i64> = if run.state.is_terminal() {
             None
         } else {
-            tx.query_row(
-                "SELECT id FROM permissions WHERE run_id = ?1 AND tool = ?2 AND input = ?3 AND state = 'allowed_run'
-                 ORDER BY id LIMIT 1",
-                params![run_id, tool, input],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(backend)?
+            same_calls(tx, run_id, tool, input, PermissionState::AllowedRun)?
+                .first()
+                .copied()
         };
         let state = if grant.is_some() { PermissionState::Allowed } else { PermissionState::Pending };
         let now = now_rfc3339();
@@ -592,12 +615,13 @@ pub(crate) fn answer_permission(
         )
         .map_err(backend)?;
         if state == PermissionState::AllowedRun {
-            tx.execute(
-                "UPDATE permissions SET state = 'allowed', covered_by = ?1, settled_at = ?2
-                 WHERE state = 'pending' AND run_id = ?3 AND tool = ?4 AND input = ?5",
-                params![id, now, p.run_id, p.tool, p.input],
-            )
-            .map_err(backend)?;
+            for twin in same_calls(tx, &p.run_id, &p.tool, &p.input, PermissionState::Pending)? {
+                tx.execute(
+                    "UPDATE permissions SET state = 'allowed', covered_by = ?2, settled_at = ?3 WHERE id = ?1",
+                    params![twin, id, now],
+                )
+                .map_err(backend)?;
+            }
         }
         append_event_tx(
             tx,
@@ -629,14 +653,23 @@ pub(crate) fn close_permissions(
     run_id: &str,
     call: Option<(&str, &str)>,
 ) -> Result<(), StoreError> {
-    let (tool, input) = call.unzip();
     store.with_tx(|tx| {
-        tx.execute(
-            "UPDATE permissions SET state = 'unanswered', settled_at = ?4 WHERE state = 'pending' AND run_id = ?1
-             AND (?2 IS NULL OR tool = ?2 AND input = ?3)",
-            params![run_id, tool, input, now_rfc3339()],
-        )
-        .map_err(backend)?;
+        let now = now_rfc3339();
+        let Some((tool, input)) = call else {
+            tx.execute(
+                "UPDATE permissions SET state = 'unanswered', settled_at = ?2 WHERE state = 'pending' AND run_id = ?1",
+                params![run_id, now],
+            )
+            .map_err(backend)?;
+            return Ok(());
+        };
+        for id in same_calls(tx, run_id, tool, input, PermissionState::Pending)? {
+            tx.execute(
+                "UPDATE permissions SET state = 'unanswered', settled_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )
+            .map_err(backend)?;
+        }
         Ok(())
     })
 }

@@ -143,7 +143,8 @@ pub trait IssueStore: Send + Sync {
     /// hook gave a sign within [`crate::run::PERMISSION_STALE_S`].
     fn pending_permissions(&self) -> Result<Vec<Permission>, StoreError>;
     /// `Conflict` when the request does not wait any more; `Validation` for a denial without a reason.
-    /// `ForRun` also allows the other pending requests of the run with the same tool and input.
+    /// `ForRun` also allows the other pending requests of the run with the same tool and input
+    /// ([`crate::run::permission_key`]).
     fn answer_permission(&self, id: i64, a: &PermissionAnswer, actor: &str)
         -> Result<Permission, StoreError>;
     /// The hook of a pending request is still waiting.
