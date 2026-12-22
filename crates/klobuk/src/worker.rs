@@ -255,26 +255,43 @@ pub(crate) fn owner_wait_of(store: &impl IssueStore, run: &Run) -> Result<Option
     Ok(waits.payload["comment_id"].as_i64())
 }
 
+/// The questions whose newest dialog was closed, in `events` ordered as the store gives them: a
+/// held question asked again keeps its id, so a close counts only until that id is asked again. With
+/// `interrupted_only` only a close by Esc counts.
+pub(crate) fn closed_dialog_ids(events: &[Event], interrupted_only: bool) -> BTreeSet<i64> {
+    let mut closed = BTreeSet::new();
+    for e in events {
+        if e.kind == DIALOG_ASKED {
+            for id in e.payload["questions"].as_array().into_iter().flatten() {
+                if let Some(id) = id["id"].as_i64() {
+                    closed.remove(&id);
+                }
+            }
+        } else if e.kind == DIALOG_CLOSED && (!interrupted_only || e.payload["interrupted"] == true) {
+            let ids = e.payload["ids"].as_array().into_iter().flatten();
+            closed.extend(ids.filter_map(serde_json::Value::as_i64));
+        }
+    }
+    closed
+}
+
 /// The recorded questions of the dialog `run` shows: asked, not closed, not answered. The hook records
 /// them before the next tick marks the run `blocked`, so the run state is not asked.
 pub(crate) fn open_dialog_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<i64>, AppError> {
     // several dialogs can be pending at once: each question is judged by itself
     let events = events_in(store, &run.issue_id, &[DIALOG_ASKED, DIALOG_CLOSED])?;
-    let closed: BTreeSet<i64> = events
-        .iter()
-        .filter(|e| e.kind == DIALOG_CLOSED)
-        .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
-        .filter_map(serde_json::Value::as_i64)
-        .collect();
+    let closed = closed_dialog_ids(&events, false);
     let comments = store.comments(&run.issue_id)?;
     let open = crate::tui::snapshot::unanswered_questions(&comments);
-    Ok(events
+    // a set: a held question asked again is recorded again under its id
+    let ids: BTreeSet<i64> = events
         .iter()
         .filter(|e| e.kind == DIALOG_ASKED && e.run_id.as_ref() == Some(&run.id))
         .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
         .filter_map(|q| q["id"].as_i64())
         .filter(|id| open.contains(id) && !closed.contains(id))
-        .collect())
+        .collect();
+    Ok(ids.into_iter().collect())
 }
 
 /// What the hook's signals say about the newest dialog of a run.
@@ -335,6 +352,9 @@ fn shows_question_dialog(screen: &str) -> bool {
 /// asked, under `ask`.
 pub(crate) const HELD: &str = "klobuk";
 
+/// The reason of a run blocked on a prompt while it also has held questions.
+const PERMISSION_PROMPT: &str = "waiting on a permission prompt";
+
 /// A waiting hook writes its mark every few seconds; an older one is of a hook that is gone.
 const HELD_FRESH_S: i64 = 60;
 
@@ -372,12 +392,7 @@ pub(crate) fn held_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<H
         return Ok(Vec::new());
     }
     let events = events_in(store, &run.issue_id, &[DIALOG_ASKED, DIALOG_CLOSED])?;
-    let interrupted: BTreeSet<i64> = events
-        .iter()
-        .filter(|e| e.kind == DIALOG_CLOSED && e.payload["interrupted"] == true)
-        .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
-        .filter_map(serde_json::Value::as_i64)
-        .collect();
+    let interrupted = closed_dialog_ids(&events, true);
     let asked: BTreeMap<i64, (String, serde_json::Value)> = events
         .iter()
         .filter(|e| e.kind == DIALOG_ASKED && e.run_id.as_ref() == Some(&run.id))
@@ -3612,11 +3627,16 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        // the reply is what the worker is told about every question the hook gave up on
-        for q in held_questions(&self.ctx.store, run)? {
-            match q.answer {
-                Some(a) => self.note_sent(run, a.id)?,
-                None => self.answer_comment(run, q.id, answer)?,
+        // the reply to such a wait is what the worker is told about every question the hook gave up on
+        // and nobody answered; an answer given before was not typed, so the loop still sends it
+        let held = held_questions(&self.ctx.store, run)?;
+        if waiting.is_some_and(|id| held.iter().any(|q| q.id == id)) {
+            for q in held.iter().filter(|q| q.answer.is_none()) {
+                // the arm above may have answered it already
+                let comments = self.ctx.store.comments(&run.issue_id)?;
+                if answer_of(&comments, q.id).is_none() {
+                    self.answer_comment(run, q.id, answer)?;
+                }
             }
         }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
@@ -4315,26 +4335,7 @@ impl<'a> Worker<'a> {
             // still runs nor a dialog it sits on may move the run out of it
             match info.state {
                 AgentState::Blocked if !matches!(run.state, RunState::Blocked | RunState::OverBudget) => {
-                    let screen = self.pane_in_any_state(&handle).unwrap_or_default();
-                    self.set_state(run, RunState::Blocked, None)?;
-                    self.blocker(
-                        run,
-                        format!(
-                            "Worker for {} is waiting for input.\n\nScreen:\n```\n{}\n```\nAnswer with `klobuk run keys {} y` / \
-                             `klobuk run reply {} <text>` (or open the pane).",
-                            run.issue_id,
-                            tail(&screen, BLOCKER_SCREEN_LINES),
-                            run.issue_id,
-                            run.issue_id
-                        ),
-                    )?;
-                    transitions.push(Transition {
-                        run_id: run.id.clone(),
-                        issue_id: run.issue_id.clone(),
-                        from: run.state,
-                        to: RunState::Blocked,
-                        detail: "agent blocked on a prompt".into(),
-                    });
+                    transitions.push(self.report_prompt(run, &handle, None)?);
                 }
                 AgentState::Working if !matches!(run.state, RunState::Working | RunState::OverBudget) => {
                     self.set_state(run, RunState::Working, None)?;
@@ -4426,6 +4427,35 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// Marks `run` blocked on a prompt of its pane and tells the human, with the screen.
+    fn report_prompt(
+        &self,
+        run: &Run,
+        handle: &AgentHandle,
+        reason: Option<String>,
+    ) -> Result<Transition, AppError> {
+        let screen = self.pane_in_any_state(handle).unwrap_or_default();
+        self.set_state(run, RunState::Blocked, reason)?;
+        self.blocker(
+            run,
+            format!(
+                "Worker for {} is waiting for input.\n\nScreen:\n```\n{}\n```\nAnswer with `klobuk run keys {} y` / \
+                 `klobuk run reply {} <text>` (or open the pane).",
+                run.issue_id,
+                tail(&screen, BLOCKER_SCREEN_LINES),
+                run.issue_id,
+                run.issue_id
+            ),
+        )?;
+        Ok(Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to: RunState::Blocked,
+            detail: "agent blocked on a prompt".into(),
+        })
+    }
+
     /// The questions of a hook that gave up (`question_wait_minutes`) or is gone: the run waits, also
     /// while the worker still commits, and once all are answered and its turn has ended the answers are
     /// typed into the session. `Some` when this decides the run for this pass.
@@ -4447,12 +4477,35 @@ impl<'a> Worker<'a> {
         if held.is_empty() {
             return Ok(None);
         }
+        // a command of the worker that still commits can ask for permission
+        if agent.is_some_and(|a| a.state == AgentState::Blocked) {
+            if run.state == RunState::Blocked && run.exit_reason.as_deref() == Some(PERMISSION_PROMPT) {
+                return Ok(Some(None));
+            }
+            // ends the wait for the owner: a key sent now answers the prompt, not a question
+            self.set_state(run, RunState::Working, None)?;
+            let handle = Self::handle(run)?;
+            let reason = Some(PERMISSION_PROMPT.to_string());
+            return Ok(Some(Some(self.report_prompt(run, &handle, reason)?)));
+        }
         if let Some(open) = held.iter().rev().find(|q| q.answer.is_none()) {
             let changed = mark_waiting(&self.ctx.store, run, open.id)?;
             return Ok(Some(changed.then(|| waiting_transition(run, &open.text))));
         }
         if !agent.is_some_and(|a| matches!(a.state, AgentState::Idle | AgentState::Done)) {
-            return Ok(Some(None));
+            let working = agent.is_some_and(|a| a.state == AgentState::Working);
+            if !(working && run.state == RunState::Blocked) {
+                return Ok(Some(None));
+            }
+            // every question is answered: the run waits for the end of the turn, not for the owner
+            self.set_state(run, RunState::Working, Some("the worker went on".into()))?;
+            return Ok(Some(Some(Transition {
+                run_id: run.id.clone(),
+                issue_id: run.issue_id.clone(),
+                from: run.state,
+                to: RunState::Working,
+                detail: "the worker goes on".into(),
+            })));
         }
         let mut parts = Vec::new();
         let mut ids = Vec::new();

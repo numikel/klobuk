@@ -159,7 +159,7 @@ impl Action {
     }
 }
 
-static NO_OVERLAY: Mode = Mode::Normal;
+const NO_OVERLAY: &Mode = &Mode::Normal;
 
 pub struct App {
     pub view: View,
@@ -235,7 +235,7 @@ impl App {
 
     /// The window the keyboard talks to, or [`Mode::Normal`] when none is open.
     pub fn mode(&self) -> &Mode {
-        self.overlays.last().unwrap_or(&NO_OVERLAY)
+        self.overlays.last().unwrap_or(NO_OVERLAY)
     }
 
     /// Feeds the clock: expires a status message that has been on screen for [`STATUS_TTL`].

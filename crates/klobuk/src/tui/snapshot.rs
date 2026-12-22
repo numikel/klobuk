@@ -12,7 +12,6 @@ use klobuk_core::config_edit::{editable_keys, lookup};
 use klobuk_core::limits::{Reading, Window, WindowKind};
 pub use klobuk_core::remind::Act;
 use klobuk_core::remind::{self, EventIndex, Wait, WaitInput, WaitKind};
-use klobuk_core::run::DIALOG_CLOSED;
 use klobuk_core::*;
 use klobuk_store::serve_pulse::{self, LoopState, ServeMode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -29,7 +28,7 @@ use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::held_questions;
+use crate::worker::{closed_dialog_ids, held_questions};
 use crate::worker::{
     is_marked_silent, is_unfinished, open_dialog_questions, read_gate_live, restored_session, GateLive,
     FIX_SENT_BACK,
@@ -1168,12 +1167,7 @@ pub fn load_snapshot(
     let merge_all = store.merge_queue()?;
     let mut events = store.events_since(0, usize::MAX)?;
     // read from every event too: a question can stay open longer than the log keeps its lines
-    let closed_dialogs: BTreeSet<i64> = events
-        .iter()
-        .filter(|e| e.kind == DIALOG_CLOSED)
-        .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
-        .filter_map(serde_json::Value::as_i64)
-        .collect();
+    let closed_dialogs = closed_dialog_ids(&events, false);
     // The review round is read from every event, before the log is cut to its newest lines.
     let rounds: BTreeMap<IssueId, i64> = events
         .iter()

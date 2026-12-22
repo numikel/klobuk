@@ -484,7 +484,7 @@ question is answered:
 - `"klobuk"` (the default): klobuk holds the question itself. No window is drawn in the pane and
   nothing is typed into it. The run shows as waiting for you, and the factory records each question
   as a QUESTION comment. In the TUI, `a` (Now, Inbox, Agents) opens it with its header and every
-  option with its description: `↑`/`↓` move, a digit or `Enter` picks, `Space` ticks where several
+  option with its description (it opens at the start of the question; `PgUp`/`PgDn` scroll): `↑`/`↓` move, a digit or `Enter` picks, `Space` ticks where several
   options are allowed, `t` types an answer of your own, `Esc` closes without sending. The questions of
   one call are answered one after another and handed over together. From the shell, answer each with
   `klobuk issue comment mp-3 --type ANSWER --reply-to <n> --body "..."`. Picking the grant option of a

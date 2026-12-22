@@ -3135,6 +3135,10 @@ fn colour_question() -> serde_json::Value {
 
 /// Starts the waiting hook of the worker; a minute of its wait lasts `minute_ms`.
 fn spawn_ask(f: &F, minute_ms: &str) -> std::process::Child {
+    spawn_hook_ask(f, minute_ms, &colour_question())
+}
+
+fn spawn_hook_ask(f: &F, minute_ms: &str, call: &serde_json::Value) -> std::process::Child {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new(env!("CARGO_BIN_EXE_klobuk"))
@@ -3148,7 +3152,7 @@ fn spawn_ask(f: &F, minute_ms: &str) -> std::process::Child {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let input = colour_question().to_string();
+    let input = call.to_string();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     child
 }
@@ -3252,4 +3256,144 @@ fn an_answer_after_the_wait_is_typed_once_the_turn_has_ended() {
     assert_eq!(active_run(&f).state, RunState::Working);
     watch_once(&f);
     assert_eq!(prompts(&f).len(), sent + 1, "typed once");
+}
+
+fn until_true(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() {
+        assert!(started.elapsed().as_secs() < 120, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn events_named(f: &F, kind: &str) -> Vec<Event> {
+    let all = store(f).events_since(0, 10_000).unwrap();
+    all.into_iter().filter(|e| e.kind == kind).collect()
+}
+
+fn comments_of(f: &F, kind: CommentType) -> Vec<Comment> {
+    let all = store(f).comments(&f.issue.parse().unwrap()).unwrap();
+    all.into_iter().filter(|c| c.kind == kind).collect()
+}
+
+fn interrupt(f: &F) {
+    let stdin = serde_json::json!({ "hook_event_name": "Interrupt", "source": "user" });
+    hook_call(f, "stop", &stdin);
+}
+
+#[test]
+fn a_question_asked_again_after_esc_is_held_again() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    agent_reports(&f, "working");
+    let mut first = spawn_ask(&f, "2000");
+    until_true("the run to wait", || active_run(&f).state == RunState::Blocked);
+    interrupt(&f);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let again = spawn_ask(&f, "2000");
+    until_true("the second call", || events_named(&f, "dialog.asked").len() == 2);
+    until_true("the run to wait again", || {
+        active_run(&f).state == RunState::Blocked
+    });
+    watch_once(&f);
+    assert_eq!(active_run(&f).state, RunState::Blocked);
+    let (code, _, message) = f.repo.err(&["run", "reply", &f.issue, "go on"]);
+    assert_eq!(code, 3, "{message}");
+    // a second Esc counts too
+    interrupt(&f);
+    let closed = events_named(&f, "dialog.closed");
+    assert_eq!(closed.len(), 2);
+    assert_eq!(closed[1].payload["ids"], closed[0].payload["ids"]);
+    let mut again = again;
+    again.kill().unwrap();
+    again.wait().unwrap();
+}
+
+#[test]
+fn a_permission_prompt_after_the_wait_reaches_the_owner() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    hook_decision(spawn_ask(&f, "10"));
+    let sent = prompts(&f).len();
+    let prompts_reported = |f: &F| {
+        comments_of(f, CommentType::Blocker)
+            .iter()
+            .filter(|c| c.body.contains("waiting for input"))
+            .count()
+    };
+    let screen = "Bash command: git commit\nDo you want to proceed?";
+    let shows = |f: &F, state: &str| {
+        fake(f)
+            .script(serde_json::json!({ "info": [{ "state": state }], "screen": screen }))
+            .unwrap();
+        watch_once(f);
+    };
+    // before the answer
+    shows(&f, "blocked");
+    shows(&f, "blocked");
+    assert_eq!(prompts_reported(&f), 1, "reported, and once");
+    // a key for the prompt is no answer to the question
+    f.repo.ok(&["run", "keys", &f.issue, "y"]);
+    assert!(comments_of(&f, CommentType::Answer).is_empty());
+    shows(&f, "working");
+    assert_eq!(
+        active_run(&f).state,
+        RunState::Blocked,
+        "the question is still open"
+    );
+    // after the answer
+    answer_colour(&f);
+    shows(&f, "blocked");
+    assert_eq!(prompts_reported(&f), 2);
+    assert_eq!(prompts(&f).len(), sent);
+    shows(&f, "working");
+    assert_eq!(
+        active_run(&f).state,
+        RunState::Working,
+        "nothing left to wait for"
+    );
+    agent_reports(&f, "idle");
+    watch_once(&f);
+    assert_eq!(prompts(&f).len(), sent + 1);
+}
+
+#[test]
+fn run_reply_does_not_swallow_an_answer_that_was_not_typed() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let scope = "SCOPE: docs/a.md because the page is there";
+    let mut call = colour_question();
+    let colour = call["tool_input"]["questions"][0].clone();
+    call["tool_input"]["questions"] = serde_json::json!([
+        { "question": scope, "header": "Scope", "multiSelect": false, "options": [
+            { "label": "Grant docs/a.md", "description": "a" }, { "label": "Refuse", "description": "b" }] },
+        colour,
+    ]);
+    hook_decision(spawn_hook_ask(&f, "10", &call));
+    agent_reports(&f, "idle");
+    watch_once(&f);
+    let asked = comments_of(&f, CommentType::Question);
+    let id = asked[0].id.to_string();
+    f.repo.ok(&[
+        "--lane",
+        "human",
+        "issue",
+        "comment",
+        &f.issue,
+        "--type",
+        "ANSWER",
+        "--reply-to",
+        &id,
+        "--body",
+        "Grant docs/a.md",
+    ]);
+    f.repo.ok(&["run", "reply", &f.issue, "Blue"]);
+    // the turn the reply started has ended
+    agent_reports(&f, "idle");
+    watch_once(&f);
+    let typed = prompts(&f).join("\n");
+    assert!(typed.contains("Grant docs/a.md"), "{typed}");
+    let shown = f.repo.ok(&["issue", "show", &f.issue]);
+    assert!(shown.to_string().contains("docs/a.md\""), "{shown}");
 }

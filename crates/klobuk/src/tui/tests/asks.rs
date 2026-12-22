@@ -134,19 +134,42 @@ fn a_typed_text_is_an_answer_and_esc_sends_nothing() {
 }
 
 #[test]
-fn a_long_question_keeps_the_highlighted_option_on_screen() {
+fn a_long_question_can_be_read_from_its_start_and_to_its_end() {
     let long = "word ".repeat(200);
     let options: Vec<(String, String)> = (1..=4).map(|n| (format!("Option{n}"), long.clone())).collect();
     let mut q = drink();
-    q.question = long;
+    q.question = format!("BEGINNING {long}");
     q.options = options;
+    q.options[3].1 = format!("{long} THEEND");
     let mut a = held_app(vec![q]);
     a.handle_key(key('a'));
+    // it opens at the start of the question
+    let t = render_to_text(&a, 80, 20);
+    assert!(t.contains("BEGINNING"), "{t}");
+    // Enter does not pick an option nobody has seen
+    assert_eq!(a.handle_key(code(KeyCode::Enter)), Action::None);
+    let t = render_to_text(&a, 80, 20);
+    assert!(t.contains("Option1"), "{t}");
     for _ in 0..3 {
         a.handle_key(code(KeyCode::Down));
     }
     let t = render_to_text(&a, 80, 20);
     assert!(t.contains("Option4"), "{t}");
+    let page = |a: &mut App, k: KeyCode| {
+        for _ in 0..40 {
+            a.handle_key(code(k));
+            render_to_text(a, 80, 20);
+        }
+        render_to_text(a, 80, 20)
+    };
+    let t = page(&mut a, KeyCode::PageUp);
+    assert!(t.contains("BEGINNING") && t.contains("Drink"), "{t}");
+    let t = page(&mut a, KeyCode::PageDown);
+    assert!(t.contains("THEEND"), "{t}");
+    // also while an answer is typed
+    a.handle_key(key('t'));
+    let t = page(&mut a, KeyCode::PageUp);
+    assert!(t.contains("BEGINNING"), "{t}");
 }
 
 #[test]

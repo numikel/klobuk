@@ -37,6 +37,9 @@ pub enum InputTarget {
     StopReason,
 }
 
+/// How far PgUp and PgDn scroll the window of a held question.
+const PAGE_LINES: usize = 5;
+
 /// The window of the questions klobuk holds for a worker: one question at a time, the answers handed
 /// over together. It keeps its own copy of the questions, so a refresh cannot move them under a key.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +52,13 @@ pub struct Asking {
     ticked: BTreeSet<usize>,
     /// The free text while it is typed.
     text: Option<String>,
+    /// Scroll with the highlighted option; `false` leaves the window where the owner put it, which is
+    /// the start of a question that has just opened.
+    follow: bool,
+    /// The first line shown: what the owner scrolls, kept within the text by the drawing.
+    top: Cell<usize>,
+    /// Written by the drawing: the highlighted option starts outside the window.
+    unseen: Cell<bool>,
 }
 
 impl Asking {
@@ -61,6 +71,9 @@ impl Asking {
             cursor: 0,
             ticked: BTreeSet::new(),
             text: None,
+            follow: false,
+            top: Cell::new(0),
+            unseen: Cell::new(false),
         }
     }
 
@@ -75,6 +88,9 @@ impl Asking {
             self.cursor = 0;
             self.ticked.clear();
             self.text = None;
+            self.follow = false;
+            self.top.set(0);
+            self.unseen.set(false);
             return (Some(Mode::Questions(self)), Action::None);
         }
         let answers = self.asks.iter().map(|a| a.id).zip(self.answers).collect();
@@ -82,6 +98,16 @@ impl Asking {
     }
 
     fn key(mut self, key: KeyEvent) -> (Option<Mode>, Action) {
+        let page = match key.code {
+            KeyCode::PageUp => Some(self.top.get().saturating_sub(PAGE_LINES)),
+            KeyCode::PageDown => Some(self.top.get() + PAGE_LINES),
+            _ => None,
+        };
+        if let Some(top) = page {
+            self.follow = false;
+            self.top.set(top);
+            return (Some(Mode::Questions(self)), Action::None);
+        }
         if let Some(mut buf) = self.text.take() {
             return match key.code {
                 KeyCode::Esc => (Some(Mode::Questions(self)), Action::None),
@@ -102,6 +128,18 @@ impl Asking {
         let ask = self.current().clone();
         let (multi, count) = (ask.multi, ask.options.len());
         let mut chosen = None;
+        // Enter and Space act on the highlight: show it first when it was scrolled out of sight
+        if self.unseen.get() && matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            self.follow = true;
+            self.unseen.set(false);
+            return (Some(Mode::Questions(self)), Action::None);
+        }
+        if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | ' ' | '1'..='9')
+        ) {
+            self.follow = true;
+        }
         match key.code {
             KeyCode::Esc => return (None, Action::None),
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
@@ -542,6 +580,15 @@ pub const BINDINGS: &[Binding] = &[
         Slot::Hint,
     ),
     b(
+        "PgUp/PgDn",
+        "scroll",
+        "scroll a long question",
+        Group::Window,
+        ANY,
+        &[M::Questions],
+        Slot::Hint,
+    ),
+    b(
         "Esc",
         "close",
         "close without sending anything",
@@ -554,6 +601,15 @@ pub const BINDINGS: &[Binding] = &[
         "Enter",
         "answer",
         "answer with the typed text",
+        Group::Window,
+        ANY,
+        &[M::QuestionsText],
+        Slot::Hint,
+    ),
+    b(
+        "PgUp/PgDn",
+        "scroll",
+        "scroll a long question",
         Group::Window,
         ANY,
         &[M::QuestionsText],
@@ -1003,8 +1059,14 @@ fn questions_overlay(frame: &mut Frame, area: Rect, asking: &Asking, snap: &Snap
         }
     }
     let height = body.height as usize;
-    // the end of the option if it fits, never above its first line
-    let top = at.1.saturating_sub(height).min(at.0);
+    // following: the end of the option if it fits, never above its first line
+    let top = if asking.follow {
+        at.1.saturating_sub(height).min(at.0)
+    } else {
+        asking.top.get().min(lines.len().saturating_sub(height))
+    };
+    asking.top.set(top);
+    asking.unseen.set(at.0 < top || at.0 >= top + height);
     let shown: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(shown), body);
     let row = match &asking.text {
