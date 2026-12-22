@@ -892,8 +892,8 @@ max_turns = 15
 ```
 
 Gates on Windows: the gate runner retries a gate whose linker reported `LNK1104` (an antivirus
-holding a freshly linked test binary) up to five times without progress and moves the locked file
-aside, so a scanner does not fail your merges. See
+holding a freshly linked test binary), moving the locked file aside, and gives up after five
+attempts without progress, so a scanner does not fail your merges. See
 [Gate runs that are run again](#gate-runs-that-are-run-again).
 
 ## Methodologies
