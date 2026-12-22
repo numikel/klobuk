@@ -284,3 +284,35 @@ fn run_and_merge_events() {
     assert_eq!(ev[2].run_id.as_deref(), Some(r.id.as_str()));
     assert_eq!(ev[2].payload["to"], "working");
 }
+
+#[test]
+fn a_new_run_takes_over_the_issues_merge_item_until_it_is_merged() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    let b = ready_issue(&s, "b");
+    let first = s.create_run(&new_run(&a.id)).unwrap();
+    let other = s.create_run(&new_run(&b.id)).unwrap();
+    let ma = s.enqueue_merge(&a.id, Some(&first.id), "feat/asf-1").unwrap();
+    s.enqueue_merge(&b.id, Some(&other.id), "feat/asf-2").unwrap();
+    let item = |id: i64| s.merge_queue().unwrap().into_iter().find(|m| m.id == id).unwrap();
+
+    // an item that a review failed still belongs to the issue: a retry must see the newest run
+    let failed = MergePatch {
+        state: Some(MergeState::Failed),
+        ..MergePatch::default()
+    };
+    s.update_merge(ma.id, &failed).unwrap();
+    let second = s.create_run(&new_run(&a.id)).unwrap();
+    assert_eq!(item(ma.id).run_id.as_deref(), Some(second.id.as_str()));
+    let b_item = s.merge_queue().unwrap().into_iter().find(|m| m.issue_id == b.id);
+    assert_eq!(b_item.unwrap().run_id.as_deref(), Some(other.id.as_str()));
+
+    // a merged item is history
+    let merged = MergePatch {
+        state: Some(MergeState::Merged),
+        ..MergePatch::default()
+    };
+    s.update_merge(ma.id, &merged).unwrap();
+    s.create_run(&new_run(&a.id)).unwrap();
+    assert_eq!(item(ma.id).run_id.as_deref(), Some(second.id.as_str()));
+}

@@ -85,6 +85,12 @@ pub(crate) fn create_run(store: &SqliteStore, n: &NewRun) -> Result<Run, StoreEr
                 payload: serde_json::json!({ "attempt": attempt, "runtime": n.runtime }),
             },
         )?;
+        // the queue item follows the run that does the work, not the one it was enqueued with
+        tx.execute(
+            "UPDATE merge_queue SET run_id = ?2 WHERE issue_id = ?1 AND state <> 'merged'",
+            params![n.issue_id.as_str(), id],
+        )
+        .map_err(backend)?;
         require_run(tx, &id)
     })
 }
