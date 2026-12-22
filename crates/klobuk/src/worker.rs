@@ -2000,6 +2000,21 @@ impl<'a> Worker<'a> {
             gates: &self.ctx.config.gates,
         });
         std::fs::write(runs_dir.join("brief.md"), brief)?;
+        let settings_path = self.write_settings(issue, wt_abs)?;
+        let brief_rel = format!("{FACTORY_DIR}/{RUNS_DIR}/{}/brief.md", issue.id);
+        std::fs::write(
+            wt_abs.join("CLAUDE.local.md"),
+            render_claude_local(&issue.id, &brief_rel, &klobuk_text),
+        )?;
+        Ok(settings_path)
+    }
+
+    /// The settings of a worker's session, rendered from the config anew for every launch: the file
+    /// lies where the worker may write.
+    fn write_settings(&self, issue: &Issue, wt_abs: &Path) -> Result<PathBuf, AppError> {
+        let runs_dir = Self::runs_dir(wt_abs, &issue.id);
+        std::fs::create_dir_all(&runs_dir)?;
+        let klobuk_bin = crate::ctx::klobuk_bin();
         let w = &self.ctx.config.worker;
         let mut settings = render_settings(&SettingsInput {
             klobuk_bin: &klobuk_bin,
@@ -2013,11 +2028,6 @@ impl<'a> Worker<'a> {
         std::fs::write(
             &settings_path,
             serde_json::to_string_pretty(&settings).map_err(|e| AppError::io(e.to_string()))?,
-        )?;
-        let brief_rel = format!("{FACTORY_DIR}/{RUNS_DIR}/{}/brief.md", issue.id);
-        std::fs::write(
-            wt_abs.join("CLAUDE.local.md"),
-            render_claude_local(&issue.id, &brief_rel, &klobuk_text),
         )?;
         Ok(settings_path)
     }
@@ -2616,6 +2626,20 @@ impl<'a> Worker<'a> {
         std::fs::create_dir_all(&kept)?;
         std::fs::write(kept.join("brief.md"), &brief)?;
 
+        let settings_path = self.write_review_settings(&review.issue_id, wt_abs)?;
+        let brief_rel = format!("{FACTORY_DIR}/{RUNS_DIR}/{}/brief.md", review.issue_id);
+        std::fs::write(
+            wt_abs.join("CLAUDE.local.md"),
+            klobuk_core::brief::render_reviewer_local(&review.issue_id, &issue.id, &brief_rel),
+        )?;
+        Ok(settings_path)
+    }
+
+    /// The read-only settings of a reviewer's session (see [`Worker::write_settings`]).
+    fn write_review_settings(&self, rid: &IssueId, wt_abs: &Path) -> Result<PathBuf, AppError> {
+        let klobuk_bin = crate::ctx::klobuk_bin();
+        let runs_dir = Self::runs_dir(wt_abs, rid);
+        std::fs::create_dir_all(&runs_dir)?;
         let mut allowed: Vec<String> = REVIEW_TOOLS.iter().map(|t| t.to_string()).collect();
         // every configured gate stays allowed, also one that only another stage runs
         allowed.extend(
@@ -2646,11 +2670,6 @@ impl<'a> Worker<'a> {
         std::fs::write(
             &settings_path,
             serde_json::to_string_pretty(&settings).map_err(|e| AppError::io(e.to_string()))?,
-        )?;
-        let brief_rel = format!("{FACTORY_DIR}/{RUNS_DIR}/{}/brief.md", review.issue_id);
-        std::fs::write(
-            wt_abs.join("CLAUDE.local.md"),
-            klobuk_core::brief::render_reviewer_local(&review.issue_id, &issue.id, &brief_rel),
         )?;
         Ok(settings_path)
     }
@@ -2756,9 +2775,38 @@ impl<'a> Worker<'a> {
         let worked = events_of(self.ctx, &run.issue_id, &["run.state"])?
             .iter()
             .any(|e| e.run_id.as_ref() == Some(&run.id) && e.payload["to"] == "working");
+        let id = |s: &String| uuid::Uuid::parse_str(s).is_ok();
         Ok(worked
-            .then(|| resumed.or_else(|| run.claude_session_id.clone()))
+            .then(|| {
+                resumed
+                    .filter(id)
+                    .or_else(|| run.claude_session_id.clone().filter(id))
+            })
             .flatten())
+    }
+
+    /// The run and pane that something is about to be typed into: a session without the factory
+    /// settings is reopened first. No prompt to go on follows, as what is typed takes its place.
+    fn guarded(&self, run: Run) -> Result<(Run, AgentHandle), AppError> {
+        let h = Self::handle(&run)?;
+        let Some(session) = self.restored(&run, &h)? else {
+            return Ok((run, h));
+        };
+        if is_reopening(&self.ctx.store, &run)? {
+            return Err(AppError::conflict(format!(
+                "the session of {} is being reopened after a restart; send it again in a moment",
+                run.issue_id
+            )));
+        }
+        let id = run.issue_id.clone();
+        let run = self.reopen_session(&run, session, false)?.map_err(|e| {
+            AppError::new(
+                ErrorCode::Blocked,
+                format!("the session of {id} could not be reopened: {e}"),
+            )
+        })?;
+        let h = Self::handle(&run)?;
+        Ok((run, h))
     }
 
     /// Whether `run` stopped to wait for the owner: its question stays open and it is told nothing.
@@ -2796,10 +2844,14 @@ impl<'a> Worker<'a> {
             .ok_or_else(|| AppError::not_found("issue of run"))?;
         let reviewer = issue.kind == IssueType::Review;
         let wt_abs = self.ctx.root.join(&run.worktree);
-        let settings_path = Self::runs_dir(&wt_abs, &issue.id).join("settings.json");
-        if !settings_path.is_file() {
-            return Ok(Err("its settings file is gone".into()));
+        if !wt_abs.is_dir() {
+            return Ok(Err(format!("worktree {} does not exist", run.worktree)));
         }
+        let settings_path = if reviewer {
+            self.write_review_settings(&issue.id, &wt_abs)?
+        } else {
+            self.write_settings(&issue, &wt_abs)?
+        };
         let reviewed = match &issue.parent_id {
             Some(parent) if reviewer => store.get_issue(parent)?,
             _ => None,
@@ -2825,7 +2877,10 @@ impl<'a> Worker<'a> {
         };
         if let Some(ws) = &run.workspace_id {
             // the restored process goes with it: two must not write one conversation
-            let _ = self.rt.close_workspace(ws);
+            match self.rt.close_workspace(ws) {
+                Ok(()) | Err(RuntimeError::NotFound(_)) => {}
+                Err(e) => return Ok(Err(e.to_string())),
+            }
         }
         let pane = match self.open_pane(&launch, run) {
             Ok(p) => p,
@@ -2893,6 +2948,18 @@ impl<'a> Worker<'a> {
                     );
                     // the reopening may have given the run a new workspace
                     let run = self.ctx.store.get_run(&run.id)?.unwrap_or(run);
+                    // a fresh start would spend again: the run stays stopped for the owner
+                    if !self.may_be_lost(&run)? {
+                        self.blocker(
+                            &run,
+                            format!(
+                                "{RESTORED} and could not be reopened: {e}. Run {} stays {}; end it with \
+                                 `klobuk run abort {}`.",
+                                run.id, run.state, run.issue_id
+                            ),
+                        )?;
+                        return Ok(Some(transitions));
+                    }
                     return Ok(Some(vec![self.lose_run(&run, issue, &why)?]));
                 }
             };
@@ -3033,7 +3100,10 @@ impl<'a> Worker<'a> {
     }
 
     fn reply_with(&self, id: &IssueId, text: &str, wait: Duration) -> Result<Run, AppError> {
-        let run = self.run_for(id)?;
+        let mut run = self.run_for(id)?;
+        if !run.state.is_terminal() {
+            run = self.guarded(run)?.0;
+        }
         // both read before the text goes out: a send takes a while, and the loop looks meanwhile
         let asked = self.newest_open_question(&run.issue_id)?;
         let waiting = self.stopped_with(&run)?;
@@ -3213,18 +3283,8 @@ impl<'a> Worker<'a> {
                 run.id, run.state
             )));
         }
-        let mut h = Self::handle(&run)?;
         // what is sent back must reach a session that has the factory settings
-        let mut run = run;
-        if let Some(session) = self.restored(&run, &h)? {
-            run = self.reopen_session(&run, session, false)?.map_err(|e| {
-                AppError::new(
-                    ErrorCode::Blocked,
-                    format!("the session of {id} could not be reopened: {e}"),
-                )
-            })?;
-            h = Self::handle(&run)?;
-        }
+        let (run, h) = self.guarded(run)?;
         let info = self.rt.info(&h).map_err(|e| not_delivered(id, e))?;
         if matches!(info.state, AgentState::Blocked | AgentState::Unknown) {
             return Err(AppError::new(
@@ -3730,7 +3790,10 @@ impl<'a> Worker<'a> {
 
     pub fn nudge(&self, id: &IssueId) -> Result<Run, AppError> {
         let text = nudge_text(&klobuk_cmd(), id);
-        let run = self.run_for(id)?;
+        let mut run = self.run_for(id)?;
+        if !run.state.is_terminal() {
+            run = self.guarded(run)?.0;
+        }
         self.send_text(&run, &text)?;
         self.unblock(&run)
     }
@@ -7838,6 +7901,7 @@ mod tests {
         let argv = |line: &str| vec![line.split(' ').map(str::to_string).collect::<Vec<_>>()];
         for (line, expected) in [
             ("claude --resume abc", Some(Some("abc"))),
+            ("claude --resume abc --model haiku", Some(Some("abc"))),
             ("/usr/bin/claude -r abc", Some(Some("abc"))),
             ("node /opt/claude/cli.js --resume=abc", Some(Some("abc"))),
             ("claude --resume", Some(None)),
@@ -8007,6 +8071,66 @@ mod tests {
         assert_eq!(starts(&fx).len(), 2);
         assert_eq!(run_of(&fx, &run).state, RunState::OverBudget);
         assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+    }
+
+    #[test]
+    fn what_the_owner_types_goes_to_a_reopened_session() {
+        let fx = fixture();
+        let run = started(&fx);
+        restart(&fx, &run);
+        worker(&fx).reply(&run.issue_id, "carry on").unwrap();
+        assert!(starts(&fx)[1].iter().any(|a| a == "--settings"));
+        assert_eq!(prompts(&fx).last().unwrap(), "carry on");
+        tick_watch(&fx);
+        assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+    }
+
+    #[test]
+    fn a_settings_file_the_worker_changed_is_rendered_anew() {
+        let fx = fixture();
+        let run = started(&fx);
+        let path = fx
+            .ctx
+            .root
+            .join(&run.worktree)
+            .join(FACTORY_DIR)
+            .join(RUNS_DIR)
+            .join(run.issue_id.as_str())
+            .join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        restart(&fx, &run);
+        tick_watch(&fx);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("statusLine"));
+    }
+
+    #[test]
+    fn a_session_id_that_is_none_is_not_passed_to_claude() {
+        let fx = fixture();
+        let run = started(&fx);
+        fake(&fx)
+            .restart_computer(run.issue_id.as_str(), "x;echo")
+            .unwrap();
+        tick_watch(&fx);
+        assert!(starts(&fx)[1].iter().any(|a| a == SESSION), "{:?}", starts(&fx));
+    }
+
+    #[test]
+    fn an_over_budget_run_that_cannot_be_reopened_is_not_given_up_on() {
+        let fx = fixture();
+        let run = started(&fx);
+        let patch = RunPatch {
+            state: Some(RunState::OverBudget),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&run.id, &patch).unwrap();
+        restart(&fx, &run);
+        fake(&fx)
+            .script(json!({ "start_agent": [{ "error": "not_ready" }] }))
+            .unwrap();
+        tick_watch(&fx);
+        assert_eq!(run_of(&fx, &run).state, RunState::OverBudget);
+        let comments = fx.ctx.store.comments(&run.issue_id).unwrap();
+        assert!(comments.iter().any(|c| c.body.contains("could not be reopened")));
     }
 
     #[test]
