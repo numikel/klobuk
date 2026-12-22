@@ -8427,12 +8427,13 @@ mod tests {
             let run = started(&fx);
             restart(&fx, &run);
             tick_watch(&fx);
-            for reported in [first, then] {
+            // what the first line says is never below the stored cost
+            for (reported, wanted) in [(first, f64::max(1.27, first)), (then, expected)] {
                 let input = json!({ "cost": { "total_cost_usd": reported } });
                 crate::commands::hook::status(&fx.ctx, &run_of(&fx, &run), &input).unwrap();
+                let cost = run_of(&fx, &run).cost_usd;
+                assert!((cost - wanted).abs() < 1e-9, "{first} {then}: {cost}");
             }
-            let cost = run_of(&fx, &run).cost_usd;
-            assert!((cost - expected).abs() < 1e-9, "{first} {then}: {cost}");
         }
     }
 
