@@ -1412,3 +1412,72 @@ fn no_exit_code_without_a_stop_by_klobuk_names_the_last_output_line() {
         "it ended without an exit code and klobuk did not stop it; it printed nothing"
     );
 }
+
+/// The block rustdoc prints for a doc test (seen with an invented path here): `body` under its header.
+fn doc_block(line: u32, body: &str) -> String {
+    format!("---- src/lib.rs - f (line {line}) stdout ----\n{body}\n")
+}
+
+/// A doc test whose own link failed: rustc's report, then rustdoc's verdict.
+fn unlinked(line: u32) -> String {
+    let body = format!(
+        "error: linking with `link.exe` failed: exit code: 1104\n  |\n  = note: {LOCK}\n          \n\n\
+         error: aborting due to 1 previous error\n\nCouldn't compile the test."
+    );
+    doc_block(line, &body)
+}
+
+fn doc_run(blocks: &str, lines: &[u32]) -> String {
+    let names: String = lines
+        .iter()
+        .map(|n| format!("    src/lib.rs - f (line {n})\n"))
+        .collect();
+    format!("running 2 tests\n\nfailures:\n\n{blocks}\nfailures:\n{names}\ntest result: FAILED.\n")
+}
+
+#[test]
+fn a_linker_lock_while_a_doc_test_is_built_is_a_linker_lock() {
+    let one = doc_run(&unlinked(3), &[3]);
+    let two = doc_run(&format!("{}{}", unlinked(3), unlinked(9)), &[3, 9]);
+    // the cut of a long output took the first header away
+    let cut = one.split_once("stdout ----\n").unwrap().1.to_string();
+    for out in [one, two, cut] {
+        assert_eq!(
+            infra_stop(&result(Some(101), &out)),
+            Some(InfraStop::LinkerLock),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn a_doc_test_that_ran_or_failed_for_its_code_is_no_linker_lock() {
+    let quoted = doc_run(&doc_block(3, LOCK), &[3]);
+    let ran = doc_block(9, "Test executable failed (exit code: 1).");
+    let mixed = doc_run(&format!("{}{ran}", unlinked(3)), &[3, 9]);
+    let broken = doc_block(
+        9,
+        "error[E0425]: cannot find value `x`\n\nCouldn't compile the test.",
+    );
+    let both = doc_run(&format!("{broken}{}", unlinked(3)), &[9, 3]);
+    let with_unit = format!("{}\nfailures:\n    a::b\n", doc_run(&unlinked(3), &[3]));
+    for out in [quoted, mixed, both, with_unit] {
+        assert_eq!(infra_stop(&result(Some(101), &out)), None, "{out}");
+    }
+}
+
+#[test]
+fn the_runner_retries_a_doc_test_the_linker_could_not_build() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("out.txt"), doc_run(&unlinked(3), &[3])).unwrap();
+    let code = "import os, sys\nif os.path.exists('seen'): sys.exit(0)\nopen('seen', 'w').close()\nsys.stdout.write(open('out.txt').read()); sys.exit(101)";
+    let results = run_gates_with_pauses(
+        &[spec("doctest", &py(code), 30)],
+        dir.path(),
+        &LinkerLockPauses {
+            moved: &[ms(1)],
+            absent: &[ms(1)],
+        },
+    );
+    assert!(results[0].ok, "{}", results[0].tail);
+}

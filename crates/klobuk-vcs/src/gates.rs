@@ -621,13 +621,44 @@ fn linker_line(line: &str) -> bool {
         .is_some_and(|(origin, _)| origin == "LINK" || origin.ends_with(".obj"))
 }
 
-/// Whether the gate failed because the linker could not open a file: a [`linker_line`], and no sign
-/// that a test ran. Tests start only after everything is linked, so a failed test or a panic means
-/// such a line is something a test printed.
+/// Whether the gate failed because the linker could not open a file: a [`linker_line`], no panic and
+/// no failed test. `cargo test` and nextest link their binaries before the first test starts, so a
+/// failed test or a panic means such a line is something a test printed. Doc tests are the exception:
+/// rustdoc links each one while the tests run (see [`only_unlinked_doc_tests`]).
 fn linker_lock(output: &str) -> bool {
-    output.lines().any(linker_line)
-        && !output.lines().any(|l| l.contains("panicked at "))
-        && failed_tests(output).is_empty()
+    if !output.lines().any(linker_line) || output.lines().any(|l| l.contains("panicked at ")) {
+        return false;
+    }
+    let failed = failed_tests(output);
+    failed.is_empty() || only_unlinked_doc_tests(output, &failed)
+}
+
+/// Whether every failed test is a doc test that rustdoc could not build because of the linker: each
+/// `---- <name> stdout ----` block holds a [`linker_line`] followed by rustdoc's verdict.
+/// shortcut: a block the tail cut away is not looked at; if a doc test that ran and failed hides
+/// behind a locked one, read the blocks from the whole output instead of the tail.
+fn only_unlinked_doc_tests(output: &str, failed: &[FailedTest]) -> bool {
+    // a doc test is named `<file> - <item> (line <n>)`
+    if !failed.iter().all(|t| t.name.contains(" (line ")) {
+        return false;
+    }
+    let (mut in_block, mut linker, mut unlinked, mut found) = (false, false, false, false);
+    for line in output.lines() {
+        let line = uncolored(line);
+        let line = line.trim_end();
+        let header = line.starts_with("---- ") && line.ends_with(" stdout ----");
+        if header || line == "failures:" {
+            if in_block && !unlinked {
+                return false;
+            }
+            (in_block, linker, unlinked) = (header, false, false);
+        } else if linker_line(line) {
+            linker = true;
+        } else if linker && line == "Couldn't compile the test." {
+            (unlinked, found) = (true, true);
+        }
+    }
+    found && (!in_block || unlinked)
 }
 
 /// Quote characters a localized linker may put around the path: ASCII `"` and `'`, Polish „ ”, the
