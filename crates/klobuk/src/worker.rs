@@ -2809,8 +2809,27 @@ impl<'a> Worker<'a> {
             })?
             .into_iter()
             .rfind(|i| i.title == title && !i.status.is_terminal());
+        // the list the reviewer is given, without what earlier rounds settled
+        let acceptance: Vec<Acceptance> = issue
+            .acceptance
+            .iter()
+            .map(|a| Acceptance {
+                tick: None,
+                ..a.clone()
+            })
+            .collect();
         if let Some(i) = open {
-            return Ok(i);
+            if i.acceptance == acceptance {
+                return Ok(i);
+            }
+            // the brief is rendered again from the issue as it is now
+            return Ok(store.update_issue(
+                &i.id,
+                &IssuePatch {
+                    acceptance: Some(acceptance),
+                    ..IssuePatch::default()
+                },
+            )?);
         }
         Ok(store.create_issue(&NewIssue {
             title,
@@ -2823,7 +2842,7 @@ impl<'a> Worker<'a> {
             priority: issue.priority,
             parent_id: Some(issue.id.clone()),
             file_scope: issue.file_scope.clone(),
-            acceptance: issue.acceptance.clone(),
+            acceptance,
             ..NewIssue::default()
         })?)
     }

@@ -172,10 +172,16 @@ fn show(ctx: &Ctx, id: &IssueId, dossier: bool) -> Result<Rendered, AppError> {
         text.push_str(&format!("\n{}\n", view.issue.body.trim_end()));
     }
     if !view.issue.acceptance.is_empty() {
-        text.push_str("\nacceptance:\n");
-        for a in &view.issue.acceptance {
+        match review_label(&view.issue.acceptance) {
+            Some(review) => text.push_str(&format!("\nacceptance ({review}):\n")),
+            None => text.push_str("\nacceptance:\n"),
+        }
+        for (n, a) in (1..).zip(&view.issue.acceptance) {
             let verify = a.verify.as_ref().map(|v| format!(" [{v}]")).unwrap_or_default();
-            text.push_str(&format!("  - {}{verify}\n", a.text));
+            text.push_str(&format!("  {} {n}. {}{verify}\n", a.mark(), a.text));
+            if let Some(t) = &a.tick {
+                text.push_str(&format!("      {}\n", t.check.how()));
+            }
         }
     }
     if !view.deps.is_empty() {

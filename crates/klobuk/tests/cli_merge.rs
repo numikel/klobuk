@@ -4047,3 +4047,157 @@ fn the_findings_of_a_review_answer_no_held_question_of_a_running_worker() {
     hook.kill().unwrap();
     hook.wait().unwrap();
 }
+
+// ---- ticks: the verdict's result for each acceptance criterion ---------------------------------
+
+/// [`reviewing`] for an issue with four acceptance criteria.
+fn reviewing_criteria() -> F {
+    let f = setup();
+    require_review(&f);
+    let mut edit = vec!["issue", "edit", &f.issue];
+    for text in ["greets", "exports", "gates pass", "rejects empty input"] {
+        edit.extend(["--accept", text]);
+    }
+    f.repo.ok(&edit);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    f
+}
+
+fn criteria(f: &F) -> serde_json::Value {
+    f.repo.ok(&["issue", "show", &f.issue])["issue"]["acceptance"].clone()
+}
+
+fn show_text(f: &F) -> String {
+    let out = f
+        .repo
+        .klobuk()
+        .args(["issue", "show", &f.issue])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn checklist(f: &F, run: &str) -> String {
+    std::fs::read_to_string(f.repo.path().join(".factory/runs").join(run).join("checklist.md")).unwrap()
+}
+
+#[test]
+fn a_read_verdict_is_saved_per_criterion_written_to_a_checklist_and_redacted_in_the_export() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    let run = review_run_id(&f, &rid);
+    decide_as(
+        &f,
+        &rid,
+        "approve\nRan: 2: cargo run -- export C:/Users/anna/notes\nNot run: 3 (queue gate)\nRead: 1",
+    );
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+
+    let saved = criteria(&f);
+    assert_eq!(saved[0]["tick"]["kind"], "read", "{saved}");
+    assert_eq!(saved[1]["tick"]["kind"], "ran", "{saved}");
+    assert_eq!(saved[2]["tick"]["kind"], "not-run", "{saved}");
+    assert_eq!(saved[2]["tick"]["detail"], "queue gate", "{saved}");
+    assert!(saved[3].get("tick").is_none(), "{saved}");
+    assert_eq!(saved[0]["tick"]["round"], 1, "{saved}");
+    assert_eq!(saved[0]["tick"]["run_id"], run.as_str(), "{saved}");
+    assert!(saved[0]["tick"]["at"].as_str().unwrap().ends_with('Z'), "{saved}");
+
+    let file = checklist(&f, &run);
+    for part in [
+        "review round 1, ",
+        "- [x] 1. greets\n      read in the diff\n",
+        "- [x] 2. exports\n      ran: cargo run -- export C:/Users/anna/notes\n",
+        "- [-] 3. gates pass\n      not run: queue gate\n",
+        "- [ ] 4. rejects empty input\n",
+    ] {
+        assert!(file.contains(part), "{part}: {file}");
+    }
+    let text = show_text(&f);
+    for part in [
+        "acceptance (review round 1, ",
+        "  [x] 1. greets\n      read in the diff\n",
+        "  [-] 3. gates pass\n      not run: queue gate\n",
+        "  [ ] 4. rejects empty input\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    f.repo.ok(&["export"]);
+    let export = std::fs::read_to_string(f.repo.path().join(".factory/issues.jsonl")).unwrap();
+    let issue_line = export.lines().find(|l| l.contains(r#""kind":"issue""#)).unwrap();
+    assert!(
+        issue_line.contains("cargo run -- export ~/notes"),
+        "the command is not redacted in the export"
+    );
+    assert!(!export.contains("Users/anna"), "a home path reached the export");
+}
+
+#[test]
+fn a_later_round_replaces_the_ticks_and_says_which_round_it_is() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    lose_the_worker(&f);
+    decide_as(
+        &f,
+        &rid,
+        "changes:\nRead: 1\nFailing: 2\n- criterion 2: nothing is exported",
+    );
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let saved = criteria(&f);
+    assert_eq!(saved[1]["tick"]["kind"], "failing", "{saved}");
+    assert_eq!(saved[1]["tick"]["round"], 1, "{saved}");
+    assert!(show_text(&f).contains("  [!] 2. exports\n      failing\n"));
+
+    f.repo.ok(&["merge", "retry", &f.issue]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    let second = review_id(&f);
+    assert_ne!(second, rid);
+    decide_as(&f, &second, "approve\nRan: none\nNot run: none\nRead: 2");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let saved = criteria(&f);
+    assert!(saved[0].get("tick").is_none(), "{saved}");
+    assert_eq!(saved[1]["tick"]["kind"], "read", "{saved}");
+    assert_eq!(saved[1]["tick"]["round"], 2, "{saved}");
+    assert!(show_text(&f).contains("acceptance (review round 2, "));
+}
+
+/// The numbers of a verdict refer to the list the reviewer was given, not to an edited one.
+#[test]
+fn a_criterion_edited_during_the_review_starts_unchecked_and_the_others_keep_their_own_tick() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    f.repo.ok(&[
+        "issue",
+        "edit",
+        &f.issue,
+        "--accept",
+        "exports",
+        "--accept",
+        "greets loudly",
+    ]);
+    decide_as(&f, &rid, "approve\nRan: 2: cargo test export\nRead: 1");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let saved = criteria(&f);
+    assert_eq!(saved[0]["tick"]["detail"], "cargo test export", "{saved}");
+    assert!(saved[1].get("tick").is_none(), "{saved}");
+}
+
+#[test]
+fn a_verdict_without_criterion_numbers_records_no_ticks() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    decide_as(&f, &rid, "approve\nRan: cargo test\nNot run: none");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    let saved = criteria(&f);
+    assert!(
+        saved.as_array().unwrap().iter().all(|a| a.get("tick").is_none()),
+        "{saved}"
+    );
+    assert!(show_text(&f).contains("acceptance:\n  [ ] 1. greets\n"));
+}

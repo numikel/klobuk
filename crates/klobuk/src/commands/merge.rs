@@ -5,7 +5,7 @@
 //! the rebase goes back the same way (`gate-<n>.md`). When the worker cannot be reached, or the rounds
 //! are used up, the item goes `blocked` (conflict) or `failed` (gate) with a BLOCKER comment.
 
-use klobuk_core::brief::{parse_verdict, Verdict};
+use klobuk_core::brief::{parse_checks, parse_verdict, Verdict};
 use klobuk_core::config::{CleanKind, GateWhen, SelfTest};
 use klobuk_core::github::{ChecksState, GitHub, Mergeable, PrState};
 use klobuk_core::vcs::VcsError;
@@ -1531,10 +1531,10 @@ fn review_children(ctx: &Ctx, id: &IssueId) -> Result<Vec<IssueId>, AppError> {
         .collect())
 }
 
-/// Verdicts of `id`'s reviewers, oldest first, as `(comment id, verdict)`. Only a DECISION authored
+/// Verdicts of `id`'s reviewers, oldest first, as `(comment, verdict)`. Only a DECISION authored
 /// by a review child's lane counts (`agent:<review-id>`); the reviewer posts it on the reviewed
 /// issue, but a copy on its own issue is read too. Anything that is not a verdict is skipped.
-fn verdicts(ctx: &Ctx, id: &IssueId) -> Result<Vec<(i64, Verdict)>, AppError> {
+fn verdicts(ctx: &Ctx, id: &IssueId) -> Result<Vec<(Comment, Verdict)>, AppError> {
     let children = review_children(ctx, id)?;
     let mut sources = vec![id.clone()];
     sources.extend(children.iter().cloned());
@@ -1547,13 +1547,79 @@ fn verdicts(ctx: &Ctx, id: &IssueId) -> Result<Vec<(i64, Verdict)>, AppError> {
         for c in ctx.store.comments(src)? {
             if c.kind == CommentType::Decision && lanes.contains(&c.author) {
                 if let Some(v) = parse_verdict(&c.body) {
-                    found.push((c.id, v));
+                    found.push((c, v));
                 }
             }
         }
     }
-    found.sort_by_key(|(id, _)| *id);
+    found.sort_by_key(|(c, _)| c.id);
     Ok(found)
+}
+
+/// Saves what the verdict `comment` settled for each criterion with the issue, and writes the
+/// checklist into the reviewer's kept folder. The numbers of a verdict refer to the list the reviewer
+/// was given, which the review issue holds: a criterion of `id` takes the result of the one with the
+/// same text there, and one that was edited or added since stays unchecked. Reading the same verdict
+/// again changes nothing.
+fn record_ticks(ctx: &Ctx, id: &IssueId, comment: &Comment) -> Result<(), AppError> {
+    let lane = comment.author.strip_prefix("agent:").unwrap_or(&comment.author);
+    let Ok(rid) = lane.parse::<IssueId>() else {
+        return Ok(());
+    };
+    let (Some(review), Some(issue)) = (ctx.store.get_issue(&rid)?, ctx.store.get_issue(id)?) else {
+        return Ok(());
+    };
+    let Some(run) = ctx.store.runs(Some(&rid), false)?.into_iter().last() else {
+        return Ok(());
+    };
+    let earlier_changes = verdicts(ctx, id)?
+        .iter()
+        .filter(|(c, v)| c.id < comment.id && matches!(v, Verdict::Changes(_)))
+        .count();
+    let round = earlier_changes as u32 + 1;
+    let mut reviewed = review.acceptance;
+    let mut checks = parse_checks(&comment.body, reviewed.len());
+    for (n, a) in (1..).zip(&mut reviewed) {
+        a.tick = checks.remove(&n).map(|check| Tick {
+            check,
+            round,
+            at: comment.created_at.clone(),
+            run_id: run.id.clone(),
+        });
+    }
+    let ticks: Vec<Option<Tick>> = issue
+        .acceptance
+        .iter()
+        .map(|a| {
+            reviewed
+                .iter()
+                .find(|r| r.text == a.text)
+                .and_then(|r| r.tick.clone())
+        })
+        .collect();
+    ctx.store.record_ticks(id, &ticks)?;
+
+    let mut list = format!("# {id}: review round {round}, {}\n\n", comment.created_at);
+    for (n, a) in (1..).zip(&reviewed) {
+        list.push_str(&format!("- {} {n}. {}\n", a.mark(), a.text));
+        if let Some(t) = &a.tick {
+            list.push_str(&format!("      {}\n", t.check.how()));
+        }
+    }
+    let dir = ctx.root.join(FACTORY_DIR).join(RUNS_DIR).join(&run.id);
+    // the list is only shown: a file that cannot be written must not hold the merge back
+    if let Err(e) =
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("checklist.md"), list))
+    {
+        ctx.store.append_event(&NewEvent {
+            kind: "review.checklist_failed".into(),
+            issue_id: Some(id.clone()),
+            run_id: Some(run.id),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: serde_json::json!({ "cause": e.to_string() }),
+        })?;
+    }
+    Ok(())
 }
 
 /// Id of the newest comment on `id` or on one of its review issues (0 when there is none).
@@ -1903,9 +1969,9 @@ fn poll_review(
         // runs, and the approval of the earlier round stands
         Verdict::Approve
     } else {
-        let Some((_, verdict)) = verdicts(ctx, &item.issue_id)?
+        let Some((comment, verdict)) = verdicts(ctx, &item.issue_id)?
             .into_iter()
-            .rfind(|(id, _)| *id > round.boundary)
+            .rfind(|(c, _)| c.id > round.boundary)
         else {
             return if round.start_failed {
                 restart_reviewer(ctx, item)
@@ -1913,6 +1979,7 @@ fn poll_review(
                 Ok(None)
             };
         };
+        record_ticks(ctx, &item.issue_id, &comment)?;
         // the reviewer is done once its verdict is read, whatever happens to the item next: free its
         // claim, run and reviewer slot now, not after a merge that may never come
         close_reviews(
