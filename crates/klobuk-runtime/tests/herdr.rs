@@ -371,3 +371,17 @@ fn focus_workspace_asks_herdr_for_that_workspace() {
     rt.focus_workspace("w3D").unwrap();
     assert_eq!(rec.calls()[0], ["workspace", "focus", "w3D"]);
 }
+
+// The envelope of `herdr pane process-info`, as Herdr 0.9.5 writes it (seen live).
+#[test]
+fn command_lines_are_the_arguments_of_the_foreground_processes_of_the_pane() {
+    let envelope = r#"{"id":"cli:pane:process_info","result":{"process_info":{"foreground_process_group_id":100,"foreground_processes":[{"argv":["/opt/bin/claude","--resume","0000-aaaa"],"argv0":"/opt/bin/claude","cmdline":"claude --resume 0000-aaaa","cwd":"/work/repo","name":"claude","pid":100}],"pane_id":"w1:p1","shell_pid":99},"type":"pane_process_info"}}"#;
+    let rec = Recording::new(vec![(0, envelope, "")]);
+    let rt = HerdrRuntime::with_exec("herdr", &rec);
+    let lines = rt.command_lines(&handle()).unwrap();
+    assert_eq!(lines, [["/opt/bin/claude", "--resume", "0000-aaaa"]]);
+    assert_eq!(
+        rec.calls()[0],
+        ["pane", "process-info", "--pane", handle().pane_id.as_str()]
+    );
+}

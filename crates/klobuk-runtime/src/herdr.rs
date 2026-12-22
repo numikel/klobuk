@@ -322,6 +322,25 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
         self.agent_result(&[s("agent"), s("get"), h.name.clone()])
     }
 
+    /// `pane process-info` (Herdr 0.9.5, seen live): `result.process_info.foreground_processes[].argv`.
+    fn command_lines(&self, h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
+        let res = self.call(&[s("pane"), s("process-info"), s("--pane"), h.pane_id.clone()])?;
+        let processes = res
+            .pointer("/process_info/foreground_processes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| RuntimeError::Protocol(format!("process-info: no processes in {res}")))?;
+        Ok(processes
+            .iter()
+            .filter_map(|p| p.get("argv").and_then(Value::as_array))
+            .map(|argv| {
+                argv.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect())
+    }
+
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError> {
         self.pane_text(&[
             s("agent"),

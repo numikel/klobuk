@@ -129,6 +129,11 @@ pub trait AgentRuntime {
     fn wait(&self, h: &AgentHandle, until: &[AgentState], timeout_ms: u64)
         -> Result<AgentInfo, RuntimeError>;
     fn info(&self, h: &AgentHandle) -> Result<AgentInfo, RuntimeError>;
+    /// The argument list of each process in the foreground of the agent's pane, program first. Empty
+    /// when the runtime cannot tell, which says nothing about the session.
+    fn command_lines(&self, _h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
+        Ok(Vec::new())
+    }
     /// Recent unwrapped screen text. A runtime may refuse it while the agent works.
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError>;
     /// The screen as it stands now, which can be had while the agent works too: what a look at the

@@ -34,6 +34,9 @@
 //! A scripted `open_workspace` entry `{"error":"…"}` is a runtime that cannot be reached: no workspace
 //! is made.
 //!
+//! `restart_computer` turns an agent into the session Herdr reopens after a restart, as
+//! `command_lines` then shows.
+//!
 //! A scripted `start_agent` entry `{"error":"pane_busy"}` is Herdr's `agent_pane_busy` refusal: the
 //! shell of a freshly created pane is not ready yet. It registers no agent.
 
@@ -78,6 +81,9 @@ struct Agent {
     pane_id: String,
     workspace_id: String,
     screen: String,
+    /// The arguments `claude` runs with in the pane.
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -154,6 +160,27 @@ impl FakeRuntime {
         let out = f(&mut st);
         self.save(&st)?;
         out
+    }
+
+    /// What a restart of the computer leaves: Herdr reopens the pane and starts `claude --resume`
+    /// with none of the options it was started with, idle at an empty prompt.
+    pub fn restart_computer(&self, name: &str, session_id: &str) -> Result<(), RuntimeError> {
+        let mut st = self.load()?;
+        let a = agent_mut(&mut st, name)?;
+        a.args = vec!["--resume".into(), session_id.into()];
+        a.info.state = AgentState::Idle;
+        a.input_box = None;
+        a.screen.push_str("\n  Interrupted\n");
+        self.save(&st)
+    }
+
+    /// Herdr no longer knows the agent of `name` by that name, although its pane and process are there.
+    pub fn forget_name(&self, name: &str) -> Result<(), RuntimeError> {
+        let mut st = self.load()?;
+        if let Some(a) = st.agents.remove(name) {
+            st.agents.insert(format!("unnamed:{name}"), a);
+        }
+        self.save(&st)
     }
 
     /// Seeds scripted responses (merged over the current script).
@@ -332,7 +359,9 @@ impl AgentRuntime for FakeRuntime {
                 pane_id: r.pane_id.clone(),
                 workspace_id,
                 screen,
+                args: Vec::new(),
             });
+            agent.args = r.args.clone();
             match scripted {
                 Some(v) if v.get("error").and_then(Value::as_str) == Some("timeout") => {
                     // Herdr gave up waiting for the agent status, but the agent is actually coming up
@@ -468,6 +497,20 @@ impl AgentRuntime for FakeRuntime {
             }
             settle(a);
             Ok(a.info.clone())
+        })
+    }
+
+    fn command_lines(&self, h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
+        self.with("command_lines", json!({ "pane_id": h.pane_id }), |st| {
+            // by pane, as Herdr's `pane process-info` does: the agent's name may be gone
+            let a = st
+                .agents
+                .values()
+                .find(|a| a.pane_id == h.pane_id)
+                .ok_or_else(|| RuntimeError::NotFound(format!("pane {} not found", h.pane_id)))?;
+            let mut argv = vec!["claude".to_string()];
+            argv.extend(a.args.iter().cloned());
+            Ok(vec![argv])
         })
     }
 

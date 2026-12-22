@@ -87,6 +87,8 @@ struct Launch<'a> {
     settings_path: PathBuf,
     model: Option<String>,
     kick: String,
+    /// The Claude session to go on with; `None` starts a new one.
+    resume: Option<String>,
     /// A reviewer, not a worker. After a startup-detection timeout whose agent never came up, a worker
     /// starts once more in a fresh workspace; a reviewer keeps the single attempt, and when it fails the
     /// run and the review issue are closed (see `start_failed`), because the merge queue starts a fresh
@@ -448,6 +450,83 @@ pub(crate) fn is_marked_silent(root: &Path, run: &Run) -> bool {
 }
 
 /// What a command says when the pane it would send to is not there.
+/// Event: klobuk is about to reopen a session that runs without the factory settings; `{reason}`.
+pub(crate) const REOPENING: &str = "run.reopening";
+/// Event: that session runs with the factory settings again; `{reason, session_id, go_on}`.
+pub(crate) const REOPENED: &str = "run.reopened";
+/// Event: the reopened session was told to go on, or needs no telling; written before the send.
+const GO_ON: &str = "run.go_on";
+
+const RESTORED: &str = "the session runs without the factory settings (restored after a restart)";
+
+/// A reopening that has not ended after this long was cut off (the process that ran it is gone).
+const REOPENING_STALE_S: i64 = 600;
+
+/// What Claude Code asks before it resumes a long conversation (docs, "Manage sessions"): a prompt
+/// typed into it would pick an option.
+const RESUME_DIALOGS: [&str; 2] = ["Resume this conversation?", "Resume from summary"];
+
+/// Whether a command line of the pane shows the factory settings: the positive sign of a healthy
+/// session.
+fn shows_settings(lines: &[Vec<String>]) -> bool {
+    claude_lines(lines)
+        .flatten()
+        .any(|a| a == "--settings" || a.starts_with("--settings="))
+}
+
+fn claude_lines(lines: &[Vec<String>]) -> impl Iterator<Item = &Vec<String>> {
+    lines.iter().filter(|argv| {
+        // the program, or the script a runtime such as `node` runs
+        argv.iter().take(2).any(|a| {
+            let path = a.to_lowercase().replace('\\', "/");
+            path.rsplit('/').next().is_some_and(|f| f.starts_with("claude")) || path.contains("/claude")
+        })
+    })
+}
+
+/// `Some` when the processes of a pane are a session Herdr resumed by itself: a `claude` with
+/// `--resume` and no `claude` with `--settings`, which every start of the factory passes. The value is
+/// the session it resumed, when its command line names one.
+pub(crate) fn restored_session(lines: &[Vec<String>]) -> Option<Option<String>> {
+    if shows_settings(lines) {
+        return None;
+    }
+    claude_lines(lines).find_map(|argv| {
+        argv.iter().enumerate().find_map(|(i, a)| {
+            if a == "--resume" || a == "-r" {
+                Some(argv.get(i + 1).filter(|v| !v.starts_with('-')).cloned())
+            } else {
+                a.strip_prefix("--resume=").map(|v| Some(v.to_string()))
+            }
+        })
+    })
+}
+
+/// Whether klobuk is reopening the session of `run` right now.
+pub(crate) fn is_reopening(store: &impl IssueStore, run: &Run) -> Result<bool, AppError> {
+    let Some(began) = store.last_run_event(&run.id, REOPENING)? else {
+        return Ok(false);
+    };
+    let ended = store
+        .last_run_event(&run.id, REOPENED)?
+        .is_some_and(|e| e.seq > began.seq);
+    Ok(!ended && !run.state.is_terminal() && age_s(&began.ts).is_some_and(|a| a < REOPENING_STALE_S))
+}
+
+/// The prompt of a reopened session that was in the middle of its work.
+fn go_on_text(reviewer: bool) -> String {
+    let end = if reviewer {
+        "and finish the review with the DECISION comment your brief asks for"
+    } else {
+        "and carry on"
+    };
+    format!(
+        "The computer or the session was restarted and klobuk reopened this session. Nobody rejected \
+         the interrupted command: check `git status` and `git diff`, repeat the command when its effect \
+         is missing, {end}."
+    )
+}
+
 fn not_delivered(id: &IssueId, e: RuntimeError) -> AppError {
     match e {
         RuntimeError::NotFound(why) => AppError::new(
@@ -2019,6 +2098,7 @@ impl<'a> Worker<'a> {
                 settings_path,
                 model: self.ctx.config.worker.model.clone(),
                 kick: kickoff_text(id),
+                resume: None,
                 reviewer: false,
             },
             &fail_run,
@@ -2127,7 +2207,10 @@ impl<'a> Worker<'a> {
                 ],
             })
             .map_err(rt_err)?;
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let (session_flag, session_id) = match &l.resume {
+            Some(id) => ("--resume", id.clone()),
+            None => ("--session-id", uuid::Uuid::new_v4().to_string()),
+        };
         let run = self.ctx.store.update_run(
             &run.id,
             &RunPatch {
@@ -2157,7 +2240,7 @@ impl<'a> Worker<'a> {
             self.ctx.config.worker.permission_mode.clone(),
             "--settings".to_string(),
             fwd(&l.settings_path),
-            "--session-id".to_string(),
+            session_flag.to_string(),
             session_id,
             "--name".to_string(),
             l.session_name.clone(),
@@ -2654,10 +2737,219 @@ impl<'a> Worker<'a> {
                 settings_path,
                 model: Some(self.ctx.config.review.model.clone()),
                 kick: kickoff_text(&rid),
+                resume: None,
                 reviewer: true,
             },
             &fail_run,
         )
+    }
+
+    /// The session Herdr resumed in the pane of `run` without the factory settings, when there is one
+    /// and the run had got as far as working. A runtime that cannot tell says nothing.
+    fn restored(&self, run: &Run, h: &AgentHandle) -> Result<Option<String>, AppError> {
+        let Ok(lines) = self.rt.command_lines(h) else {
+            return Ok(None);
+        };
+        let Some(resumed) = restored_session(&lines) else {
+            return Ok(None);
+        };
+        let worked = events_of(self.ctx, &run.issue_id, &["run.state"])?
+            .iter()
+            .any(|e| e.run_id.as_ref() == Some(&run.id) && e.payload["to"] == "working");
+        Ok(worked
+            .then(|| resumed.or_else(|| run.claude_session_id.clone()))
+            .flatten())
+    }
+
+    /// Whether `run` stopped to wait for the owner: its question stays open and it is told nothing.
+    fn waits_for_owner(&self, run: &Run) -> Result<bool, AppError> {
+        if owner_wait_of(&self.ctx.store, run)?.is_some() {
+            return Ok(true);
+        }
+        let comments = self.ctx.store.comments(&run.issue_id)?;
+        Ok(owner_ask(run, &comments).is_some() || self.undelivered_answer(run, &comments)?.is_some())
+    }
+
+    /// Reopens the conversation `session` with the settings and options of a fresh start, in the same
+    /// worktree and as the same run: the old workspace is closed and a new one gets the run's
+    /// environment. `go_on` says the worker still has to be told to carry on. The inner `Err` is why it
+    /// could not be done.
+    fn reopen_session(
+        &self,
+        run: &Run,
+        session: String,
+        go_on: bool,
+    ) -> Result<Result<Run, String>, AppError> {
+        let store = &self.ctx.store;
+        let event = |kind: &str, payload: serde_json::Value| {
+            store.append_event(&NewEvent {
+                kind: kind.into(),
+                issue_id: Some(run.issue_id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: Some(LANE_ORCHESTRATOR.into()),
+                payload,
+            })
+        };
+        event(REOPENING, json!({ "reason": RESTORED }))?;
+        let issue = store
+            .get_issue(&run.issue_id)?
+            .ok_or_else(|| AppError::not_found("issue of run"))?;
+        let reviewer = issue.kind == IssueType::Review;
+        let wt_abs = self.ctx.root.join(&run.worktree);
+        let settings_path = Self::runs_dir(&wt_abs, &issue.id).join("settings.json");
+        if !settings_path.is_file() {
+            return Ok(Err("its settings file is gone".into()));
+        }
+        let reviewed = match &issue.parent_id {
+            Some(parent) if reviewer => store.get_issue(parent)?,
+            _ => None,
+        };
+        let name = match &reviewed {
+            Some(r) => session_name(&format!("review-{}", r.id), &r.title),
+            None => session_name(issue.id.as_str(), &issue.title),
+        };
+        let launch = Launch {
+            run,
+            wt_abs: &wt_abs,
+            label: format!("{} {}", issue.id, issue.title),
+            session_name: name,
+            settings_path,
+            model: if reviewer {
+                Some(self.ctx.config.review.model.clone())
+            } else {
+                self.ctx.config.worker.model.clone()
+            },
+            kick: String::new(),
+            resume: Some(session.clone()),
+            reviewer,
+        };
+        if let Some(ws) = &run.workspace_id {
+            // the restored process goes with it: two must not write one conversation
+            let _ = self.rt.close_workspace(ws);
+        }
+        let pane = match self.open_pane(&launch, run) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e.message)),
+        };
+        if let Err(e) = self.start_and_await(&pane.start, &pane.handle) {
+            return Ok(Err(e.to_string()));
+        }
+        let screen = self.rt.read_visible(&pane.handle).unwrap_or_default();
+        if RESUME_DIALOGS.iter().any(|d| screen.contains(d)) {
+            return Ok(Err("Claude Code asks how to resume the conversation".into()));
+        }
+        // the signs of the old process: the new one is judged by its own
+        let dir = report_dir(&self.ctx.root, &run.issue_id);
+        for name in ["alive", "silent"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        event(
+            REOPENED,
+            json!({ "reason": RESTORED, "session_id": session, "go_on": go_on }),
+        )?;
+        Ok(Ok(store.update_run(
+            &run.id,
+            &RunPatch {
+                last_seen_at: Some(now_rfc3339()),
+                ..RunPatch::default()
+            },
+        )?))
+    }
+
+    /// A run whose session was restored without the factory settings is reopened, and a reopened worker
+    /// that was in the middle of its work is told to go on, once. `Some` when this decides the run for
+    /// this pass.
+    fn settle_restored(
+        &self,
+        run: &Run,
+        issue: &Issue,
+        h: &AgentHandle,
+    ) -> Result<Option<Vec<Transition>>, AppError> {
+        // another process is at it: its pane is changing under this look
+        if is_reopening(&self.ctx.store, run)? {
+            return Ok(Some(Vec::new()));
+        }
+        // a run waiting for verification is reopened when something is sent to it (`reachable`)
+        if issue.status == Status::InReview {
+            return Ok(None);
+        }
+        let transition = |to: RunState, detail: String| Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to,
+            detail,
+        };
+        let mut transitions = Vec::new();
+        let mut run = run.clone();
+        if let Some(session) = self.restored(&run, h)? {
+            let go_on = run.state != RunState::OverBudget && !self.waits_for_owner(&run)?;
+            run = match self.reopen_session(&run, session, go_on)? {
+                Ok(run) => run,
+                Err(e) => {
+                    let why = format!(
+                        "{RESTORED} and could not be reopened: {e}; start the issue again to go on \
+                                 from its branch"
+                    );
+                    // the reopening may have given the run a new workspace
+                    let run = self.ctx.store.get_run(&run.id)?.unwrap_or(run);
+                    return Ok(Some(vec![self.lose_run(&run, issue, &why)?]));
+                }
+            };
+            transitions.push(transition(run.state, format!("{RESTORED}: reopened")));
+        }
+        let Some(reopened) = self.ctx.store.last_run_event(&run.id, REOPENED)? else {
+            return Ok(None);
+        };
+        let due = reopened.payload["go_on"] == true
+            && self
+                .ctx
+                .store
+                .last_run_event(&run.id, GO_ON)?
+                .is_none_or(|e| e.seq < reopened.seq);
+        if !due {
+            return Ok((!transitions.is_empty()).then_some(transitions));
+        }
+        // held for the usage limits: nothing else is typed meanwhile
+        if self.ctx.pause().is_some() {
+            return Ok(Some(transitions));
+        }
+        let h = Self::handle(&run)?;
+        let state = self.rt.info(&h).map(|a| a.state);
+        // a session that works again, or that asks the owner meanwhile, needs no telling; one the
+        // runtime cannot place yet is looked at again
+        let tell = match state {
+            Ok(AgentState::Idle | AgentState::Done) => !self.waits_for_owner(&run)?,
+            Ok(AgentState::Working) => false,
+            _ => return Ok(Some(transitions)),
+        };
+        // written before the send: a crash in it must not turn into a prompt on every tick
+        self.ctx.store.append_event(&NewEvent {
+            kind: GO_ON.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({ "sent": tell }),
+        })?;
+        if tell {
+            let text = go_on_text(issue.kind == IssueType::Review);
+            match self.deliver(&run, &h, &text) {
+                Ok(()) => {
+                    self.set_state(&run, RunState::Working, Some("reopened after a restart".into()))?;
+                    transitions.push(transition(RunState::Working, "told to go on".into()));
+                }
+                Err(e) => self.blocker(
+                    &run,
+                    format!(
+                        "The session of {id} was reopened, but the prompt to go on could not be sent: {error}. \
+                         Send it with `klobuk run reply {id} \"<text>\"`.",
+                        id = run.issue_id,
+                        error = e.message
+                    ),
+                )?,
+            }
+        }
+        Ok(Some(transitions))
     }
 
     /// Startup of `l`'s agent failed for good. A worker is blocked (`block_start`). A reviewer is not
@@ -2921,7 +3213,18 @@ impl<'a> Worker<'a> {
                 run.id, run.state
             )));
         }
-        let h = Self::handle(&run)?;
+        let mut h = Self::handle(&run)?;
+        // what is sent back must reach a session that has the factory settings
+        let mut run = run;
+        if let Some(session) = self.restored(&run, &h)? {
+            run = self.reopen_session(&run, session, false)?.map_err(|e| {
+                AppError::new(
+                    ErrorCode::Blocked,
+                    format!("the session of {id} could not be reopened: {e}"),
+                )
+            })?;
+            h = Self::handle(&run)?;
+        }
         let info = self.rt.info(&h).map_err(|e| not_delivered(id, e))?;
         if matches!(info.state, AgentState::Blocked | AgentState::Unknown) {
             return Err(AppError::new(
@@ -3475,6 +3778,11 @@ impl<'a> Worker<'a> {
                 None => continue,
             };
             let handle = Self::handle(run)?;
+            // first of all: nothing is typed into, or judged of, a session without the factory settings
+            if let Some(t) = self.settle_restored(run, &issue, &handle)? {
+                transitions.extend(t);
+                continue;
+            }
             let looked = self.rt.info(&handle);
             // only a runtime that answers can say a pane does not exist
             let pane_gone = matches!(looked, Err(RuntimeError::NotFound(_))) && self.rt.health().is_ok();
@@ -3482,7 +3790,7 @@ impl<'a> Worker<'a> {
             if let Some(i) = &mut info {
                 i.state = self.agent_state(run, &handle, i.state)?;
             }
-            // first of all: an agent stopped by the usage limit is idle without having finished, and
+            // next: an agent stopped by the usage limit is idle without having finished, and
             // neither `auto_finish` nor the API-error resend may take it for something else
             let idle = info
                 .as_ref()
@@ -3507,7 +3815,10 @@ impl<'a> Worker<'a> {
                     "the worker pane is gone (closed, or lost with a restart); start the issue again to \
                      go on from its branch",
                 )
-            } else if idle && session_silent(&self.ctx.root, run) {
+            } else if idle
+                && !self.rt.command_lines(&handle).is_ok_and(|l| shows_settings(&l))
+                && session_silent(&self.ctx.root, run)
+            {
                 Some(
                     "the session reports nothing: it runs without the factory settings (restored after a \
                      restart); start the issue again to go on from its branch",
@@ -7454,6 +7765,312 @@ mod tests {
         }
         assert!(!worker(&fx).send_answer(&run, &reply).unwrap());
         assert!(prompts(&fx).is_empty(), "{:?}", prompts(&fx));
+    }
+
+    // ---- a session Herdr reopened after a restart of the computer ----
+
+    const SESSION: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn fake(fx: &Fx) -> FakeRuntime {
+        FakeRuntime::new(fake_path(fx))
+    }
+
+    /// A worker started the real way, on its own issue, with some work already counted.
+    fn started(fx: &Fx) -> Run {
+        let issue = fx
+            .ctx
+            .store
+            .create_issue(&NewIssue {
+                title: "add farewell".into(),
+                status: Status::Ready,
+                file_scope: vec!["src/**".into()],
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let run = worker(fx).start(&issue.id, None).unwrap().run;
+        fx.ctx
+            .store
+            .update_run(
+                &run.id,
+                &RunPatch {
+                    cost_usd: Some(1.27),
+                    tool_calls: Some(39),
+                    claude_session_id: Some(SESSION.into()),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap()
+    }
+
+    fn restart(fx: &Fx, run: &Run) {
+        fake(fx).restart_computer(run.issue_id.as_str(), SESSION).unwrap();
+    }
+
+    fn run_of(fx: &Fx, run: &Run) -> Run {
+        fx.ctx.store.get_run(&run.id).unwrap().unwrap()
+    }
+
+    fn starts(fx: &Fx) -> Vec<Vec<String>> {
+        fake(fx)
+            .log()
+            .iter()
+            .filter(|e| e.op == "start_agent")
+            .map(|e| serde_json::from_value(e.args["args"].clone()).unwrap())
+            .collect()
+    }
+
+    fn go_ons(fx: &Fx) -> Vec<String> {
+        let mut all = prompts(fx);
+        all.retain(|p| p.contains("was restarted"));
+        all
+    }
+
+    fn kinds(fx: &Fx, run: &Run) -> Vec<String> {
+        events_in(&fx.ctx.store, &run.issue_id, &[REOPENING, REOPENED, GO_ON])
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    #[test]
+    fn only_a_resume_without_settings_is_a_restored_session() {
+        let argv = |line: &str| vec![line.split(' ').map(str::to_string).collect::<Vec<_>>()];
+        for (line, expected) in [
+            ("claude --resume abc", Some(Some("abc"))),
+            ("/usr/bin/claude -r abc", Some(Some("abc"))),
+            ("node /opt/claude/cli.js --resume=abc", Some(Some("abc"))),
+            ("claude --resume", Some(None)),
+            ("claude --settings s.json --session-id abc", None),
+            ("claude --settings s.json --resume abc", None),
+            ("claude --settings=s.json --resume abc", None),
+            ("claude", None),
+            ("cargo test -- --resume abc", None),
+        ] {
+            let expected = expected.map(|id| id.map(str::to_string));
+            assert_eq!(restored_session(&argv(line)), expected, "{line}");
+        }
+        assert_eq!(restored_session(&[]), None);
+    }
+
+    #[test]
+    fn a_restored_session_is_reopened_and_told_to_go_on() {
+        for state in ["idle", "working"] {
+            let fx = fixture();
+            let run = started(&fx);
+            restart(&fx, &run);
+            // the restored session is in `state` when the loop looks at it
+            fake(&fx).script(json!({ "info": [{ "state": state }] })).unwrap();
+            let handle = Worker::handle(&run_of(&fx, &run)).unwrap();
+            fake(&fx).info(&handle).unwrap();
+
+            let seen = tick_watch(&fx);
+
+            let now = run_of(&fx, &run);
+            assert_eq!(
+                (now.id.clone(), now.attempt),
+                (run.id.clone(), run.attempt),
+                "{state}"
+            );
+            assert_eq!(now.state, RunState::Working, "{state}");
+            assert_eq!((now.cost_usd, now.tool_calls), (1.27, 39), "{state}");
+            let all = starts(&fx);
+            assert_eq!(all.len(), 2, "{state}: {all:?}");
+            // the options of the fresh start, with the conversation resumed instead of a new one
+            let mut expected = all[0].clone();
+            let at = expected.iter().position(|a| a == "--session-id").unwrap();
+            expected[at] = "--resume".into();
+            expected[at + 1] = SESSION.into();
+            assert_eq!(all[1], expected, "{state}");
+            assert!(all[1].iter().any(|a| a == "--settings"), "{state}");
+            assert_eq!(go_ons(&fx).len(), 1, "{state}: {:?}", prompts(&fx));
+            assert!(go_ons(&fx)[0].contains("git diff"), "{state}");
+            assert_eq!(kinds(&fx, &run), [REOPENING, REOPENED, GO_ON], "{state}");
+            assert!(seen.transitions.iter().any(|t| t.run_id == run.id), "{state}");
+
+            // the loop started anew right after: nothing is reopened or typed again
+            tick_watch(&fx);
+            assert_eq!(starts(&fx).len(), 2, "{state}");
+            assert_eq!(go_ons(&fx).len(), 1, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_restored_session_herdr_lost_the_name_of_is_reopened() {
+        let fx = fixture();
+        let run = started(&fx);
+        restart(&fx, &run);
+        fake(&fx).forget_name(run.issue_id.as_str()).unwrap();
+        tick_watch(&fx);
+        assert_eq!(run_of(&fx, &run).state, RunState::Working);
+        assert_eq!(go_ons(&fx).len(), 1);
+    }
+
+    #[test]
+    fn a_reopened_worker_that_waited_for_the_owner_is_not_told_to_go_on() {
+        let fx = fixture();
+        let run = started(&fx);
+        let asked = fx
+            .ctx
+            .store
+            .add_comment(&NewComment {
+                issue_id: run.issue_id.clone(),
+                author: format!("agent:{}", run.issue_id),
+                kind: CommentType::Question,
+                to_lane: LANE_HUMAN.into(),
+                body: "Which colour?".into(),
+                reply_to: None,
+            })
+            .unwrap();
+        restart(&fx, &run);
+
+        tick_watch(&fx);
+        tick_watch(&fx);
+
+        assert_eq!(starts(&fx).len(), 2);
+        assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+        assert_eq!(run_of(&fx, &run).state, RunState::Blocked);
+        let comments = fx.ctx.store.comments(&run.issue_id).unwrap();
+        let ask = comments.iter().find(|c| c.id == asked.id).unwrap();
+        assert_eq!(ask.resolved_at, None);
+
+        // and it is answered as before
+        worker(&fx).reply(&run.issue_id, "blue").unwrap();
+        assert!(prompts(&fx).iter().any(|p| p.contains("blue")));
+        assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+    }
+
+    #[test]
+    fn a_healthy_session_that_is_quiet_for_long_is_left_alone() {
+        for state in ["idle", "working"] {
+            let fx = fixture();
+            let run = started(&fx);
+            let dir = fx
+                .ctx
+                .root
+                .join(FACTORY_DIR)
+                .join(RUNS_DIR)
+                .join(run.issue_id.as_str());
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["alive", "silent"] {
+                std::fs::write(dir.join(name), format!("{}\n2020-01-01T00:00:00Z", run.id)).unwrap();
+            }
+            fake(&fx).script(json!({ "info": [{ "state": state }] })).unwrap();
+            tick_watch(&fx);
+            assert_eq!(run_of(&fx, &run).state, RunState::Working, "{state}");
+            assert_eq!(starts(&fx).len(), 1, "{state}");
+            assert!(go_ons(&fx).is_empty(), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_reopened_fails_the_run_with_the_reason() {
+        for script in [
+            json!({ "start_agent": [{ "error": "not_ready" }] }),
+            json!({ "open_workspace": [{ "error": "herdr is down" }] }),
+            json!({ "screen": "  Resume this conversation?\n  ❯ 1. Resume\n    2. Start a new conversation" }),
+        ] {
+            let fx = fixture();
+            let run = started(&fx);
+            restart(&fx, &run);
+            fake(&fx).script(script.clone()).unwrap();
+
+            tick_watch(&fx);
+
+            let now = run_of(&fx, &run);
+            assert_eq!(now.state, RunState::Failed, "{script}");
+            let why = now.exit_reason.unwrap();
+            assert!(why.contains("could not be reopened"), "{script}: {why}");
+            assert!(why.contains("go on from its branch"), "{script}: {why}");
+            let issue = fx.ctx.store.get_issue(&run.issue_id).unwrap().unwrap();
+            assert_eq!(issue.status, Status::Ready, "{script}");
+            assert!(go_ons(&fx).is_empty(), "{script}");
+        }
+    }
+
+    #[test]
+    fn an_over_budget_session_gets_its_guards_back_and_no_prompt() {
+        let fx = fixture();
+        let run = started(&fx);
+        fx.ctx
+            .store
+            .update_run(
+                &run.id,
+                &RunPatch {
+                    state: Some(RunState::OverBudget),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+        restart(&fx, &run);
+        tick_watch(&fx);
+        assert_eq!(starts(&fx).len(), 2);
+        assert_eq!(run_of(&fx, &run).state, RunState::OverBudget);
+        assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+    }
+
+    #[test]
+    fn a_reopening_another_process_is_carrying_out_is_left_to_it() {
+        let fx = fixture();
+        let run = started(&fx);
+        restart(&fx, &run);
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: REOPENING.into(),
+                issue_id: Some(run.issue_id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: None,
+                payload: json!({}),
+            })
+            .unwrap();
+        tick_watch(&fx);
+        assert_eq!(starts(&fx).len(), 1);
+        assert_eq!(run_of(&fx, &run).state, RunState::Working);
+        assert!(is_reopening(&fx.ctx.store, &run).unwrap());
+    }
+
+    #[test]
+    fn a_restored_reviewer_is_reopened_and_asked_for_its_verdict() {
+        let fx = fixture();
+        let review = worker(&fx).start_review(&fx.issue, &fx.run).unwrap().run;
+        fake(&fx)
+            .restart_computer(review.issue_id.as_str(), SESSION)
+            .unwrap();
+
+        tick_watch(&fx);
+
+        let now = run_of(&fx, &review);
+        assert_eq!((now.state, now.attempt), (RunState::Working, review.attempt));
+        assert!(starts(&fx)[1].iter().any(|a| a == "--settings"));
+        let go_on = go_ons(&fx);
+        assert_eq!(go_on.len(), 1, "{:?}", prompts(&fx));
+        assert!(go_on[0].contains("DECISION"), "{}", go_on[0]);
+    }
+
+    #[test]
+    fn a_restored_session_is_reopened_before_review_findings_are_sent_to_it() {
+        let fx = fixture();
+        let run = started(&fx);
+        fx.ctx
+            .store
+            .update_run(
+                &run.id,
+                &RunPatch {
+                    state: Some(RunState::Succeeded),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+        restart(&fx, &run);
+
+        worker(&fx)
+            .send_back(&run.issue_id, "fix the findings", "review")
+            .unwrap();
+
+        assert!(starts(&fx)[1].iter().any(|a| a == "--settings"));
+        assert!(go_ons(&fx).is_empty(), "{:?}", prompts(&fx));
+        assert_eq!(prompts(&fx).last().unwrap(), "fix the findings");
     }
 }
 
