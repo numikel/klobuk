@@ -21,6 +21,7 @@ use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::commands::merge::GATES_REUSED;
 use crate::ctx::{local_now, read_limits, record_limits, Ctx, ENV_ISSUE, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode};
 
@@ -2391,6 +2392,18 @@ impl<'a> Worker<'a> {
             .merge_queue()?
             .into_iter()
             .rfind(|m| m.issue_id == issue.id);
+        // the same rule as the Queue view: the event names the attempt it belongs to
+        let gates_reused = match &item {
+            Some(m) => match &m.run_id {
+                Some(run_id) => self
+                    .ctx
+                    .store
+                    .last_run_event(run_id, GATES_REUSED)?
+                    .is_some_and(|e| e.payload["merge_id"] == m.id && e.payload["attempt"] == m.attempts),
+                None => false,
+            },
+            None => false,
+        };
         let base_sha = item
             .as_ref()
             .and_then(|m| m.rebased_onto.clone())
@@ -2406,6 +2419,7 @@ impl<'a> Worker<'a> {
         std::fs::create_dir_all(&runs_dir)?;
         let brief = klobuk_core::brief::render_review_brief(&klobuk_core::brief::ReviewInput {
             issue,
+            gates_reused,
             base_sha: &base_sha,
             worktree: &review.worktree,
             branch: &run.branch,

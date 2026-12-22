@@ -88,6 +88,10 @@ fn worker_brief() -> String {
 }
 
 fn review_brief() -> String {
+    review_brief_reusing(false)
+}
+
+fn review_brief_reusing(gates_reused: bool) -> String {
     let me = issue();
     let gates = vec![
         "cargo fmt --all -- --check".to_string(),
@@ -95,6 +99,7 @@ fn review_brief() -> String {
         "cargo test --workspace".to_string(),
     ];
     render_review_brief(&ReviewInput {
+        gates_reused,
         issue: &me,
         base_sha: "0123abcd0123abcd0123abcd0123abcd0123abcd",
         worktree: ".worktrees/asf-9",
@@ -1086,6 +1091,35 @@ fn the_worker_brief_is_the_agreed_text_in_both_self_test_modes() {
 #[test]
 fn the_reviewer_brief_is_the_agreed_text() {
     assert_eq!(review_brief(), REVIEWER);
+}
+
+const RAN_IN_QUEUE: &str =
+    "The full gates already passed in the merge queue on this commit after the rebase:";
+
+#[test]
+fn the_reviewer_brief_says_when_the_gate_results_came_from_the_verification() {
+    let reused = "The full gates already passed on this exact commit in the verification of the task, \
+                  and the branch needed no rebase:";
+    assert_eq!(review_brief_reusing(true), REVIEWER.replace(RAN_IN_QUEUE, reused));
+}
+
+#[test]
+fn the_reviewer_brief_without_a_merge_stage_gate_says_so_instead_of_listing_gates() {
+    let me = issue();
+    let brief = render_review_brief(&ReviewInput {
+        gates_reused: false,
+        issue: &me,
+        base_sha: "0123abcd",
+        worktree: ".worktrees/asf-9",
+        branch: "feat/asf-9",
+        gates: &[],
+        klobuk_bin: "klobuk",
+    });
+    assert!(
+        brief.contains("## Review steps\n\nNo gate ran in the merge queue on this commit.\n\nDo not rerun the whole suite"),
+        "{brief}"
+    );
+    assert!(!brief.contains("The full gates already passed"), "{brief}");
 }
 
 #[test]

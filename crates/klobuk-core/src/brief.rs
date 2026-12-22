@@ -228,7 +228,10 @@ A reviewer may send you back after you finished: you get a one-line prompt that 
 
 pub struct ReviewInput<'a> {
     pub issue: &'a Issue,
-    /// Commit the worker's branch started from; the reviewer diffs against it.
+    /// The gate results were taken over from the task's verification, the queue did not run them.
+    pub gates_reused: bool,
+    /// Commit the reviewer diffs against: what the merge queue rebased the branch onto, or else the
+    /// commit the worker started from.
     pub base_sha: &'a str,
     pub worktree: &'a str,
     pub branch: &'a str,
@@ -285,16 +288,15 @@ Another agent did this task; its branch was rebased onto the default branch and 
             let _ = writeln!(out, "- `{g}`");
         }
     }
-    let _ = writeln!(
-        out,
-        r#"
-## Review steps
-
-The full gates already passed in the merge queue on this commit after the rebase:"#
-    );
-    if r.gates.is_empty() {
-        let _ = writeln!(out, "   - (no gates configured)");
-    }
+    let _ = writeln!(out, "\n## Review steps\n");
+    let passed = if r.gates.is_empty() {
+        "No gate ran in the merge queue on this commit."
+    } else if r.gates_reused {
+        "The full gates already passed on this exact commit in the verification of the task, and the branch needed no rebase:"
+    } else {
+        "The full gates already passed in the merge queue on this commit after the rebase:"
+    };
+    let _ = writeln!(out, "{passed}");
     for g in r.gates {
         let _ = writeln!(out, "   - `{g}`");
     }

@@ -3474,6 +3474,47 @@ fn the_reviewer_brief_lists_only_the_gates_the_merge_queue_ran() {
 }
 
 #[test]
+fn the_reviewer_brief_says_the_queue_took_over_the_verification_results() {
+    let f = setup();
+    require_review(&f);
+    let (_dir, log) = counted_gate(&f);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    assert_eq!(counted_runs(&log), 1, "the queue did not run the gate again");
+    let brief = kept_review_brief(&f, &review_id(&f));
+    assert!(
+        brief.contains("in the verification of the task, and the branch needed no rebase:"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("in the merge queue on this commit after the rebase"),
+        "{brief}"
+    );
+}
+
+#[test]
+fn the_reviewer_brief_says_when_no_gate_ran_in_the_merge_queue() {
+    let f = setup();
+    require_review(&f);
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str("\n[[gate]]\nname = \"v\"\nwhen = [\"verify\"]\ncmd = ['python', '-c', 'pass']\n");
+    std::fs::write(&cfg, s).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "verify gate"]);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    let brief = kept_review_brief(&f, &review_id(&f));
+    assert!(
+        brief.contains("No gate ran in the merge queue on this commit."),
+        "{brief}"
+    );
+    assert!(!brief.contains("The full gates already passed"), "{brief}");
+}
+
+#[test]
 fn every_review_round_keeps_its_own_brief() {
     let f = reviewing();
     let first = review_id(&f);
