@@ -568,12 +568,14 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
     }
     // the hooks answer questions and grant scope, only Claude Code calls them; a permission request is
     // the owner's to answer
-    for rule in [
-        "Bash(klobuk hook *)".to_string(),
-        format!("Bash({bin} hook *)"),
-        "Bash(klobuk run permit *)".to_string(),
-        format!("Bash({bin} run permit *)"),
-    ] {
+    let mut rules = vec!["Bash(klobuk hook *)".to_string(), format!("Bash({bin} hook *)")];
+    // a global flag may stand before `run` or `permit`; the command itself refuses a worker too
+    for program in [String::from("klobuk"), bin.to_string()] {
+        for form in ["run permit", "-* run permit", "run -* permit", "-* run -* permit"] {
+            rules.push(format!("Bash({program} {form} *)"));
+        }
+    }
+    for rule in rules {
         if !deny.contains(&rule) {
             deny.push(rule);
         }
@@ -847,10 +849,15 @@ mod tests {
             "a failure must not deny"
         );
         // the deny rules stand beside the hook, which cannot approve what one of them refuses
-        assert!(
-            denied.iter().any(|r| r == "Bash(klobuk run permit *)"),
-            "{denied:?}"
-        );
+        // also with a global flag in between, which would slip past the plain form
+        for rule in [
+            "Bash(klobuk run permit *)",
+            "Bash(klobuk -* run permit *)",
+            "Bash(klobuk run -* permit *)",
+            "Bash(D:/bin/klobuk.exe -* run -* permit *)",
+        ] {
+            assert!(denied.iter().any(|r| r == rule), "{rule}: {denied:?}");
+        }
         assert_eq!(permission_timeout_s(0, 30), QUESTION_HOOK_TIMEOUT_S);
         assert_eq!(permission_timeout_s(u64::MAX, 30), QUESTION_HOOK_TIMEOUT_S);
         assert_eq!(v["statusLine"]["type"], "command");
@@ -897,6 +904,6 @@ mod tests {
             .count();
         assert_eq!(n, 1, "{v}");
         // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule, 1 permit rule)
-        assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 5);
+        assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 8);
     }
 }

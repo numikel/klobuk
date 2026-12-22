@@ -307,30 +307,38 @@ pub fn permission_key(tool: &str, input: &str) -> String {
     }
 }
 
-/// `text` with every control character, and every character that reorders or hides text, written out
-/// (`\x1b`, `\r`, `\u{202e}`): what a session sent is shown, never interpreted by a terminal.
+/// `text` with every control character, and every character that reorders, hides or imitates text,
+/// written out as `‹U+001B›` and a line break as `⏎` (neither can be mistaken for a typed `\n`): what a
+/// session sent is shown, never interpreted by a terminal.
 pub fn visible_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-            '\u{ad}'
-            | '\u{61c}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}' => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            '\n' => out.push('⏎'),
+            ' ' => out.push(' '),
+            c if c.is_control() || c.is_whitespace() || is_invisible(c) => {
+                out.push_str(&format!("‹U+{:04X}›", c as u32))
+            }
             c => out.push(c),
         }
     }
     out
 }
 
+/// Characters a terminal shows as nothing, as a blank or not at all: Unicode's default-ignorable and
+/// format characters, private use, non-characters and the blank Braille pattern.
+fn is_invisible(c: char) -> bool {
+    matches!(u32::from(c),
+        0xad | 0x34f | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2
+        | 0x115f..=0x1160 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f | 0x202a..=0x202e
+        | 0x2060..=0x206f | 0x2800 | 0x3164 | 0xe000..=0xf8ff | 0xfdd0..=0xfdef | 0xfe00..=0xfe0f
+        | 0xfeff | 0xffa0 | 0xfff0..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f
+        | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff | 0xf0000..=0x10ffff
+    ) || u32::from(c) & 0xfffe == 0xfffe
+}
+
 /// The input of a request as lines fit to show, nothing left out: `field: value` per field, a value of
-/// several lines goes on indented (so no value can pass for a field), each line break shown as `\n`.
+/// several lines goes on indented (so no value can pass for a field), each line break shown as `⏎`.
 pub fn permission_lines(input: &str) -> Vec<String> {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str(input) else {
         return vec![visible_controls(input)];
@@ -416,8 +424,29 @@ mod permission_text_tests {
     fn escape_sequences_and_hidden_characters_are_written_out() {
         assert_eq!(
             visible_controls("a\x1b[31mred\x07\r\u{9b}\u{202e}b\u{200b}ąż"),
-            "a\\x1b[31mred\\x07\\r\\x9b\\u{202e}b\\u{200b}ąż"
+            "a‹U+001B›[31mred‹U+0007›‹U+000D›‹U+009B›‹U+202E›b‹U+200B›ąż"
         );
+    }
+
+    #[test]
+    fn invisible_characters_outside_the_control_class_are_written_out_too() {
+        for c in [
+            '\u{e0041}',
+            '\u{fe0f}',
+            '\u{3164}',
+            '\u{180e}',
+            '\u{a0}',
+            '\u{3000}',
+            '\u{2800}',
+            '\u{e000}',
+            '\u{34f}',
+            '\u{1d173}',
+        ] {
+            let shown = visible_controls(&c.to_string());
+            assert_eq!(shown, format!("‹U+{:04X}›", c as u32));
+        }
+        // a typed backslash-n is not a line break
+        assert_eq!(visible_controls("a\\nb\nc"), "a\\nb⏎c");
     }
 
     #[test]
@@ -431,9 +460,9 @@ mod permission_text_tests {
         assert_eq!(
             permission_lines(&input),
             [
-                "command: echo hi\\n",
-                "    command: ls\\n",
-                "    \\x1b]0;title\\x07",
+                "command: echo hi⏎",
+                "    command: ls⏎",
+                "    ‹U+001B›]0;title‹U+0007›",
                 "description: ",
                 "timeout: 5",
             ]
