@@ -12,6 +12,7 @@ use klobuk_core::*;
 use time::OffsetDateTime;
 
 use super::queue::{gates_reused, review_round, stages, Stage, APPROVE, GATES_REUSED_TEXT};
+use crate::commands::merge::GATE_RERUN;
 use crate::tui::snapshot::{parse_time, Snapshot};
 use crate::worker::{GateLive, FIX_SENT_BACK};
 
@@ -129,6 +130,8 @@ pub fn duration(secs: i64) -> String {
 /// One `merge.state` move of the item.
 #[derive(Debug, Clone)]
 struct Move {
+    /// The sequence number of its event: orders it against events of the same second.
+    seq: u64,
     at: OffsetDateTime,
     to: String,
 }
@@ -136,23 +139,21 @@ struct Move {
 /// The item's moves between merge states, oldest first, cut into passes: each pass begins with the move
 /// into `rebasing` (the queue starts an attempt there) and holds everything up to the next one.
 fn passes(snap: &Snapshot, item: &MergeItem) -> Vec<Vec<Move>> {
-    let mut found: Vec<(u64, Move)> = snap
+    let mut found: Vec<Move> = snap
         .events
         .iter()
         .filter(|e| e.kind == "merge.state" && e.payload["merge_id"] == item.id)
         .filter_map(|e| {
-            Some((
-                e.seq,
-                Move {
-                    at: parse_time(&e.ts)?,
-                    to: e.payload["to"].as_str()?.to_string(),
-                },
-            ))
+            Some(Move {
+                seq: e.seq,
+                at: parse_time(&e.ts)?,
+                to: e.payload["to"].as_str()?.to_string(),
+            })
         })
         .collect();
-    found.sort_by_key(|(seq, m)| (m.at, *seq));
+    found.sort_by_key(|m| (m.at, m.seq));
     let mut out: Vec<Vec<Move>> = Vec::new();
-    for (_, m) in found {
+    for m in found {
         if m.to == "rebasing" {
             out.push(vec![m]);
         } else if let Some(last) = out.last_mut() {
@@ -609,6 +610,27 @@ fn sent_back_gate(
         })
 }
 
+/// The gate the infrastructure stopped in `pass`, when the queue ran it again (a [`GATE_RERUN`] event
+/// between this pass's `rebasing` move and the next one's).
+fn rerun_gate<'a>(
+    snap: &'a Snapshot,
+    item: &MergeItem,
+    pass: &[Move],
+    next: Option<&Vec<Move>>,
+) -> Option<&'a str> {
+    let after = pass.first()?.seq;
+    let before = next.and_then(|p| p.first()).map(|m| m.seq);
+    snap.events
+        .iter()
+        .find(|e| {
+            e.kind == GATE_RERUN
+                && e.payload["merge_id"] == item.id
+                && e.seq > after
+                && before.is_none_or(|b| e.seq < b)
+        })
+        .and_then(|e| e.payload["gate"].as_str())
+}
+
 /// The line of an attempt that is over, and the phases it opens into.
 fn earlier_attempt(
     snap: &Snapshot,
@@ -618,11 +640,13 @@ fn earlier_attempt(
     next: Option<&Vec<Move>>,
 ) -> Attempt {
     let start = pass[0].at;
-    // the attempt ended where it failed or merged; a move back to `queued` only requeued it
+    let stopped = rerun_gate(snap, item, pass, next);
+    // the attempt ended where it failed or merged; a move back to `queued` only requeued it, unless that
+    // move is how the stopped gate ended
     let end = pass
         .iter()
         .rev()
-        .find(|m| m.to != "queued")
+        .find(|m| stopped.is_some() || m.to != "queued")
         .or(pass.last())
         .map_or(start, |m| m.at);
     let after = duration(secs_between(start, end));
@@ -634,6 +658,7 @@ fn earlier_attempt(
         .find(|t| !matches!(*t, "queued"));
     let sent = sent_back_gate(snap, item, start, until);
     let verdict = match (outcome, &sent) {
+        _ if stopped.is_some() => format!("gate {} stopped, run again", stopped.unwrap_or_default()),
         (Some("failed" | "blocked"), Some((kind, gate))) if kind == "gate" && !gate.is_empty() => {
             format!("gate {gate} failed")
         }
@@ -654,14 +679,15 @@ fn earlier_attempt(
         .windows(2)
         .filter_map(|w| {
             let (_, label) = names.iter().find(|(state, _)| *state == w[0].to)?;
-            let bad = matches!(w[1].to.as_str(), "failed" | "blocked");
+            let mark = match w[1].to.as_str() {
+                "failed" | "blocked" => StepMark::Failed,
+                // stopped by the infrastructure: the gates neither passed nor failed
+                _ if stopped.is_some() && *label == "gates" => StepMark::Skipped,
+                _ => StepMark::Done,
+            };
             Some(
-                Step::new(
-                    StepKind::Check((*label).to_string()),
-                    if bad { StepMark::Failed } else { StepMark::Done },
-                    *label,
-                )
-                .took(Some(secs_between(w[0].at, w[1].at))),
+                Step::new(StepKind::Check((*label).to_string()), mark, *label)
+                    .took(Some(secs_between(w[0].at, w[1].at))),
             )
         })
         .collect();

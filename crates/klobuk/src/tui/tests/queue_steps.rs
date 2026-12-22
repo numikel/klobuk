@@ -650,3 +650,55 @@ fn a_stale_file_is_not_a_gate_in_flight() {
     );
     assert!(!l.is_fresh("not a time"));
 }
+
+/// The events of an attempt whose gate the infrastructure stopped after 1 h 30 min: the queue records
+/// the rerun and moves the item back to `queued`. `seq` is that of its `rebasing` move.
+fn stopped_attempt(seq: u64) -> Vec<klobuk_core::Event> {
+    let rerun = serde_json::json!({
+        "merge_id": 7, "attempt": 1, "gate": "test", "reason": "timeout",
+        "why": "it ran past its timeout of 5400 s",
+    });
+    vec![
+        moved(seq + 3, "2026-11-06T11:40:00Z", "asf-134", 7, "queued"),
+        event(
+            seq + 2,
+            "2026-11-06T11:40:00Z",
+            "merge.gate_rerun",
+            "asf-134",
+            rerun,
+        ),
+        moved(seq + 1, "2026-11-06T10:10:00Z", "asf-134", 7, "gating"),
+        moved(seq, "2026-11-06T10:09:59Z", "asf-134", 7, "rebasing"),
+    ]
+}
+
+#[test]
+fn an_attempt_stopped_by_the_infrastructure_is_not_shown_as_sent_back_or_passed() {
+    // waiting in the queue for the rerun, and running it (started in the same second, as `merge tick` does)
+    for running in [false, true] {
+        let mut s = gating_desk();
+        s.gate_live = None;
+        s.events = stopped_attempt(1);
+        if running {
+            s.events
+                .insert(0, moved(6, "2026-11-06T11:40:00Z", "asf-134", 7, "gating"));
+            s.events
+                .insert(1, moved(5, "2026-11-06T11:40:00Z", "asf-134", 7, "rebasing"));
+        } else {
+            s.queue[0].state = MergeState::Queued;
+            s.queue[0].attempts = 1;
+        }
+        s.derive();
+        let (mut a, t) = open_queue(s);
+        assert!(
+            t.contains("▸ attempt 1: gate test stopped, run again after 1 h 30 min"),
+            "running {running}: {t}"
+        );
+        assert!(!t.contains("sent back"), "{t}");
+        a.handle_key(key('j'));
+        a.handle_key(code(KeyCode::Enter));
+        let t = render_to_text(&a, 120, 40);
+        assert!(present(&t, &["– gates", "1 h 30 min"]), "running {running}: {t}");
+        assert!(!present(&t, &["✓ gates"]), "{t}");
+    }
+}
