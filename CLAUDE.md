@@ -35,3 +35,5 @@ Locally run `cargo fmt --all` first, then clippy, then tests.
 - JSON output envelope: `{"ok":true,"result":…}` / `{"ok":false,"error":{"code":"…","message":"…"}}`.
 - Files written by `klobuk` are UTF-8 without BOM, LF line endings.
 - Tests: unit tests next to code, integration tests in `crates/<crate>/tests/`, CLI tests with `assert_cmd` + `tempfile`.
+- A test that runs `klobuk serve` as a process reuses the shared `LiveServe` helper in `crates/klobuk/tests/cli_serve.rs`.
+- On this machine never wait for a command through PowerShell: it opens a permission prompt.

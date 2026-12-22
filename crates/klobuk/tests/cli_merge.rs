@@ -3430,6 +3430,50 @@ fn the_review_brief_survives_the_removal_of_the_review_worktree_after_a_merge() 
 }
 
 #[test]
+fn the_reviewer_brief_names_the_commit_the_queue_rebased_onto_not_the_workers_start() {
+    let f = setup();
+    require_review(&f);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let stale = worker_run(&f).base_sha;
+    // main moves on after the worker started
+    commit_in(f.repo.path(), "README.md", "# moved on\n");
+    let moved = git_out(f.repo.path(), &["rev-parse", "main"]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    let brief = kept_review_brief(&f, &review_id(&f));
+    assert!(brief.contains(&format!("base_sha: `{moved}`")), "{brief}");
+    assert!(brief.contains(&format!("git diff {moved}..HEAD")), "{brief}");
+    assert!(!brief.contains(&stale), "{brief}");
+}
+
+#[test]
+fn the_reviewer_brief_lists_only_the_gates_the_merge_queue_ran() {
+    let f = setup();
+    require_review(&f);
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    for (name, when) in [("v", "verify"), ("m", "merge"), ("r", "main")] {
+        s.push_str(&format!(
+            "\n[[gate]]\nname = \"{name}\"\nwhen = [\"{when}\"]\ncmd = ['python', '-c', 'print(\"{when}-stage\")']\n"
+        ));
+    }
+    std::fs::write(&cfg, s).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "gates"]);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    let brief = kept_review_brief(&f, &review_id(&f));
+    assert!(brief.contains("merge-stage"), "{brief}");
+    for other in ["verify-stage", "main-stage"] {
+        assert!(
+            !brief.contains(other),
+            "{other} did not run in the queue:\n{brief}"
+        );
+    }
+}
+
+#[test]
 fn every_review_round_keeps_its_own_brief() {
     let f = reviewing();
     let first = review_id(&f);

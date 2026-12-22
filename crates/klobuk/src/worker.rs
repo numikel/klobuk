@@ -988,12 +988,14 @@ fn vcs_err(e: VcsError) -> AppError {
 
 /// Tools a reviewer may use (gate commands are appended): reading, the two read-only git views, and `klobuk`.
 #[allow(dead_code)] // wired into the merge flow by asf-21
-const REVIEW_TOOLS: [&str; 6] = [
+const REVIEW_TOOLS: [&str; 8] = [
     "Read",
     "Grep",
     "Glob",
     "Bash(git diff *)",
     "Bash(git log *)",
+    "Bash(git show *)",
+    "Bash(git status *)",
     "Bash(klobuk *)",
 ];
 /// Denied outright, so `permission_mode = auto` can never approve an edit for a reviewer.
@@ -2381,15 +2383,33 @@ impl<'a> Worker<'a> {
         wt_abs: &Path,
     ) -> Result<PathBuf, AppError> {
         let klobuk_bin = crate::ctx::klobuk_bin();
-        let gates: Vec<String> = self.ctx.config.gates.iter().map(|g| g.cmd.join(" ")).collect();
+        // the newest merge item says what the queue did: what it rebased the branch onto (the run's
+        // start is stale after that) and which gates have a result on that commit
+        let item = self
+            .ctx
+            .store
+            .merge_queue()?
+            .into_iter()
+            .rfind(|m| m.issue_id == issue.id);
+        let base_sha = item
+            .as_ref()
+            .and_then(|m| m.rebased_onto.clone())
+            .unwrap_or_else(|| run.base_sha.clone());
+        let ran: Vec<String> = item.map_or_else(Vec::new, |m| {
+            m.gate_results
+                .iter()
+                .filter_map(|r| self.ctx.config.gates.iter().find(|g| g.name == r.name))
+                .map(|g| g.cmd.join(" "))
+                .collect()
+        });
         let runs_dir = Self::runs_dir(wt_abs, &review.issue_id);
         std::fs::create_dir_all(&runs_dir)?;
         let brief = klobuk_core::brief::render_review_brief(&klobuk_core::brief::ReviewInput {
             issue,
-            base_sha: &run.base_sha,
+            base_sha: &base_sha,
             worktree: &review.worktree,
             branch: &run.branch,
-            gates: &gates,
+            gates: &ran,
             klobuk_bin: &klobuk_cmd(),
         });
         std::fs::write(runs_dir.join("brief.md"), &brief)?;
@@ -2400,7 +2420,14 @@ impl<'a> Worker<'a> {
         std::fs::write(kept.join("brief.md"), &brief)?;
 
         let mut allowed: Vec<String> = REVIEW_TOOLS.iter().map(|t| t.to_string()).collect();
-        allowed.extend(gates.iter().map(|g| format!("Bash({g})")));
+        // every configured gate stays allowed, also one that only another stage runs
+        allowed.extend(
+            self.ctx
+                .config
+                .gates
+                .iter()
+                .map(|g| format!("Bash({})", g.cmd.join(" "))),
+        );
         let mut deny = self.ctx.config.worker.deny.clone();
         for t in REVIEW_DENY {
             if !deny.iter().any(|d| d == t) {
@@ -2426,12 +2453,7 @@ impl<'a> Worker<'a> {
         let brief_rel = format!("{FACTORY_DIR}/{RUNS_DIR}/{}/brief.md", review.issue_id);
         std::fs::write(
             wt_abs.join("CLAUDE.local.md"),
-            format!(
-                "# Reviewer {rid}\n\nYou are the read-only reviewer of `{issue}`. Your full brief is in `{brief_rel}` — read it \
-                 first and follow its Review steps and Verdict. Never edit, create or delete files.\n",
-                rid = review.issue_id,
-                issue = issue.id
-            ),
+            klobuk_core::brief::render_reviewer_local(&review.issue_id, &issue.id, &brief_rel),
         )?;
         Ok(settings_path)
     }
@@ -5198,6 +5220,29 @@ mod tests {
         let root = fx.dir.path();
         let w = worker(&fx);
         let tip = git(root, &["rev-parse", "feat/asf-1"]);
+        // queued and gated, but without a rebase on record
+        let item = fx
+            .ctx
+            .store
+            .enqueue_merge(&fx.issue.id, Some(&fx.run.id), "feat/asf-1")
+            .unwrap();
+        fx.ctx
+            .store
+            .update_merge(
+                item.id,
+                &MergePatch {
+                    gate_results: Some(vec![klobuk_core::vcs::GateResult {
+                        name: "fmt".into(),
+                        ok: true,
+                        exit_code: Some(0),
+                        duration_ms: 1,
+                        tail: String::new(),
+                        attempts: 1,
+                    }]),
+                    ..MergePatch::default()
+                },
+            )
+            .unwrap();
 
         let first = w.start_review(&fx.issue, &fx.run).unwrap();
         let review = first.run.issue_id.clone();
@@ -5240,6 +5285,10 @@ mod tests {
             brief.contains("# Review asf-1: add greeting") && brief.contains("cargo fmt --check"),
             "{brief}"
         );
+        assert!(
+            brief.contains(&format!("base_sha: `{}`", fx.run.base_sha)),
+            "without a rebase the reviewer diffs against the worker's start:\n{brief}"
+        );
         let settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(runs_dir.join("settings.json")).unwrap()).unwrap();
         let strs = |k: &str| -> Vec<String> {
@@ -5257,6 +5306,8 @@ mod tests {
             "Glob",
             "Bash(git diff *)",
             "Bash(git log *)",
+            "Bash(git show *)",
+            "Bash(git status *)",
             "Bash(klobuk *)",
             "Bash(cargo fmt --check)",
         ] {
