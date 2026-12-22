@@ -556,7 +556,7 @@ fn the_question_keys_apply_from_the_next_question() {
         assert_eq!(applies(key), Applies::NextQuestion, "{key}");
         assert_eq!(
             apply_note(key),
-            "applies from the next question a worker asks, in running sessions too",
+            "applies at the next question, running sessions included",
             "{key}"
         );
     }

@@ -253,7 +253,7 @@ pub fn apply_note(key: &str) -> &'static str {
         Applies::NextTick => "a running `klobuk serve` picks this up on its next tick",
         Applies::NextPlan => "the next `klobuk plan` uses this; `klobuk serve` never does",
         Applies::Restart => "restart `klobuk serve` to apply",
-        Applies::NextQuestion => "applies from the next question a worker asks, in running sessions too",
+        Applies::NextQuestion => "applies at the next question, running sessions included",
     }
 }
 
