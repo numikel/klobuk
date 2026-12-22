@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use klobuk_core::GateSpec;
-use klobuk_vcs::gates::{run_gates_with_pauses, LinkerLockPauses};
+use klobuk_core::{GateResult, GateSpec};
+use klobuk_vcs::gates::{infra_stop, run_gates_with_pauses, InfraStop, LinkerLockPauses};
 use klobuk_vcs::run_gates;
 
 fn ms(n: u64) -> Duration {
@@ -1292,4 +1292,123 @@ fn a_watcher_hears_the_output_of_a_gate_that_is_still_running() {
     });
     let heard = heard_at.expect("the line was never reported");
     assert!(heard < Duration::from_millis(1800), "heard only after {heard:?}");
+}
+
+// ---- why a gate counts as stopped by the infrastructure (asf-284) ----
+
+fn result(exit_code: Option<i32>, tail: &str) -> GateResult {
+    GateResult {
+        name: "test".into(),
+        ok: false,
+        exit_code,
+        duration_ms: 1,
+        tail: tail.into(),
+        attempts: 1,
+    }
+}
+
+const LOCK: &str = r#"LINK : fatal error LNK1104: cannot open file "D:\work\app\target\debug\deps\a.exe""#;
+
+#[test]
+fn a_line_of_the_linker_is_a_linker_lock() {
+    for line in [
+        LOCK.to_string(),
+        format!("  = note: {LOCK}"),
+        format!("          {LOCK}"),
+        format!("12>{LOCK} [D:\\work\\app.vcxproj]"),
+        format!("\x1b[0m  = note: {LOCK}"),
+    ] {
+        let out = format!("error: linking with `link.exe` failed: exit code: 1104\n{line}\n");
+        assert_eq!(
+            infra_stop(&result(Some(101), &out)),
+            Some(InfraStop::LinkerLock),
+            "{line:?}"
+        );
+    }
+}
+
+#[test]
+fn linker_text_quoted_by_a_test_or_a_panic_is_not_a_linker_lock() {
+    let cargo = format!(
+        "running 1 test\ntest a::b ... FAILED\n\n---- a::b stdout ----\n{LOCK}\n\nfailures:\n    a::b\n"
+    );
+    let nextest = format!("        FAIL [   0.100s] klobuk a::b\n  stdout ---\n    {LOCK}\n");
+    let panic = format!("thread 'main' panicked at src/lib.rs:1:1:\n{LOCK}\n");
+    let inline = format!("error: assertion failed: {LOCK}\n");
+    for out in [cargo, nextest, panic, inline] {
+        assert_eq!(infra_stop(&result(Some(101), &out)), None, "{out}");
+    }
+}
+
+#[test]
+fn an_ordinary_failure_and_a_pass_are_no_infrastructure_stop() {
+    assert_eq!(infra_stop(&result(Some(101), "test a::b ... FAILED\n")), None);
+    let mut passed = result(Some(0), LOCK);
+    passed.ok = true;
+    assert_eq!(infra_stop(&passed), None);
+}
+
+#[test]
+fn a_quoted_linker_lock_is_not_rerun_by_the_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = "import sys\nprint('---- a::b stdout ----')\nprint('LINK : fatal error LNK1104: cannot open file foo.exe')\nsys.exit(101)";
+    let results = run_gates_with_pauses(
+        &[spec("test", &py(code), 30)],
+        dir.path(),
+        &LinkerLockPauses {
+            moved: &HUGE,
+            absent: &HUGE,
+        },
+    );
+    assert_eq!(results[0].attempts, 1);
+    assert!(
+        !results[0].tail.contains("[klobuk] gate `test` hit"),
+        "{}",
+        results[0].tail
+    );
+    assert_eq!(infra_stop(&results[0]), None);
+}
+
+#[test]
+fn a_timeout_is_named_with_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = run_gates(&[spec("test", &py("import time; time.sleep(30)"), 1)], dir.path());
+    let stop = infra_stop(&results[0]).expect("stopped");
+    assert_eq!(stop, InfraStop::Timeout { limit_s: 1 });
+    assert_eq!(stop.code(), "timeout");
+    assert_eq!(stop.to_string(), "it ran past its timeout of 1 s");
+}
+
+#[test]
+fn a_slow_test_stop_is_told_apart_from_a_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let code =
+        "import time\nprint('test a::b has been running for over 60 seconds', flush=True)\ntime.sleep(30)";
+    let mut s = spec("test", &py(code), 60);
+    s.slow_tests = Some(1);
+    let results = run_gates(&[s], dir.path());
+    let stop = infra_stop(&results[0]).expect("stopped");
+    assert_eq!(stop, InfraStop::SlowTests);
+    assert_eq!(stop.code(), "slow_tests");
+}
+
+#[test]
+fn no_exit_code_without_a_stop_by_klobuk_names_the_last_output_line() {
+    let out = "running 3 tests\ntest a ... ok\n\n[klobuk] failed tests of this run:\nfailures:\n    x\n";
+    let stop = infra_stop(&result(None, out)).expect("no exit code");
+    assert_eq!(
+        stop,
+        InfraStop::NoExitCode {
+            last_line: Some("test a ... ok".into())
+        }
+    );
+    assert_eq!(stop.code(), "no_exit_code");
+    assert_eq!(
+        stop.to_string(),
+        "it ended without an exit code and klobuk did not stop it; its last output line: test a ... ok"
+    );
+    assert_eq!(
+        infra_stop(&result(None, "")).unwrap().to_string(),
+        "it ended without an exit code and klobuk did not stop it; it printed nothing"
+    );
 }

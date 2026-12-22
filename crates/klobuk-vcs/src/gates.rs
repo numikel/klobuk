@@ -16,6 +16,8 @@ use klobuk_core::{GateResult, GateSpec};
 const TAIL_LINES: usize = 40;
 /// How many failing tests the summary at the end of a cut tail names (see `failed_summary`).
 const SUMMARY_MAX_TESTS: usize = 20;
+/// The first line of the block [`failed_summary`] adds to a tail.
+const SUMMARY_HEADER: &str = "[klobuk] failed tests of this run:";
 /// How long to wait for the output pipes to close once the gate has exited or been killed. A
 /// descendant of the gate (`sh -c`, `cargo test`, ...) can inherit the pipes and keep them open long
 /// after the gate itself is gone; whatever was read by then is the output.
@@ -473,12 +475,13 @@ pub fn run_gate_watched(spec: &GateSpec, cwd: &Path, watch: &mut dyn FnMut(GateE
     }
     match stop {
         Some(Stop::Timeout) => combined.push_str(&format!(
-            "\n[klobuk] gate `{}` killed: timeout after {}s",
-            spec.name, spec.timeout_s
+            "\n{}timeout after {}s",
+            kill_prefix(&spec.name),
+            spec.timeout_s
         )),
         Some(Stop::SlowTests) => combined.push_str(&format!(
-            "\n[klobuk] gate `{}` killed: stopped early on slow tests ({})",
-            spec.name,
+            "\n{}stopped early on slow tests ({})",
+            kill_prefix(&spec.name),
             [
                 spec.slow_tests.map(|n| format!("slow_tests = {n}")),
                 spec.slow_after_s.map(|s| format!("slow_after_s = {s}")),
@@ -517,6 +520,116 @@ pub fn run_gate_watched(spec: &GateSpec, cwd: &Path, watch: &mut dyn FnMut(GateE
     }
 }
 
+/// Why a failed gate says nothing about the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InfraStop {
+    /// The runner killed it at its `timeout_s`.
+    Timeout { limit_s: u64 },
+    /// The runner killed it on its `slow_tests` or `slow_after_s` limit.
+    SlowTests,
+    /// The linker could not open a file (see [`linker_lock`]).
+    LinkerLock,
+    /// It has no exit code and the runner did not stop it: killed from outside, or never started.
+    NoExitCode { last_line: Option<String> },
+}
+
+impl InfraStop {
+    /// The name of the reason in event payloads.
+    pub fn code(&self) -> &'static str {
+        match self {
+            InfraStop::Timeout { .. } => "timeout",
+            InfraStop::SlowTests => "slow_tests",
+            InfraStop::LinkerLock => "linker_lock",
+            InfraStop::NoExitCode { .. } => "no_exit_code",
+        }
+    }
+}
+
+impl std::fmt::Display for InfraStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InfraStop::Timeout { limit_s } => write!(f, "it ran past its timeout of {limit_s} s"),
+            InfraStop::SlowTests => f.write_str("klobuk stopped it early because tests ran too long"),
+            InfraStop::LinkerLock => {
+                write!(f, "the linker could not open a file ({LINKER_LOCK_MARKER})")
+            }
+            InfraStop::NoExitCode { last_line } => {
+                f.write_str("it ended without an exit code and klobuk did not stop it; ")?;
+                match last_line {
+                    Some(line) => write!(f, "its last output line: {line}"),
+                    None => f.write_str("it printed nothing"),
+                }
+            }
+        }
+    }
+}
+
+/// The line the runner appends to the output of a gate it kills, up to the reason.
+fn kill_prefix(gate: &str) -> String {
+    format!("[klobuk] gate `{gate}` killed: ")
+}
+
+/// Why `r` counts as stopped by the infrastructure; `None` for a passed gate and for a real failure.
+pub fn infra_stop(r: &GateResult) -> Option<InfraStop> {
+    if r.ok {
+        return None;
+    }
+    if r.exit_code.is_none() {
+        let prefix = kill_prefix(&r.name);
+        if let Some(why) = r.tail.lines().rev().find_map(|l| l.strip_prefix(&prefix)) {
+            if why.starts_with("stopped early on slow tests") {
+                return Some(InfraStop::SlowTests);
+            }
+            let limit = why
+                .strip_prefix("timeout after ")
+                .and_then(|w| w.strip_suffix('s'));
+            if let Some(limit_s) = limit.and_then(|n| n.parse().ok()) {
+                return Some(InfraStop::Timeout { limit_s });
+            }
+        }
+    }
+    if linker_lock(&r.tail) {
+        return Some(InfraStop::LinkerLock);
+    }
+    r.exit_code.is_none().then(|| InfraStop::NoExitCode {
+        last_line: last_output_line(&r.tail),
+    })
+}
+
+/// The last line the gate itself printed: what the runner appended is not it.
+fn last_output_line(tail: &str) -> Option<String> {
+    tail.lines()
+        .take_while(|l| !l.starts_with(SUMMARY_HEADER))
+        .filter(|l| !l.starts_with("[klobuk] "))
+        .map(|l| uncolored(l).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .last()
+}
+
+/// Whether `line` is the linker's own report of a file it could not open: `LINK : fatal error
+/// LNK1104: ...`, also as rustc quotes it (`= note: `) or msbuild numbers it (`12>`). Text that
+/// merely contains those words (an assertion message, an error that quotes it) is not.
+fn linker_line(line: &str) -> bool {
+    let line = uncolored(line);
+    let line = line.trim_start();
+    let line = line.strip_prefix("= note: ").unwrap_or(line).trim_start();
+    let line = match line.split_once('>') {
+        Some((node, rest)) if !node.is_empty() && node.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => line,
+    };
+    line.split_once(" : fatal error LNK1104")
+        .is_some_and(|(origin, _)| origin == "LINK" || origin.ends_with(".obj"))
+}
+
+/// Whether the gate failed because the linker could not open a file: a [`linker_line`], and no sign
+/// that a test ran. Tests start only after everything is linked, so a failed test or a panic means
+/// such a line is something a test printed.
+fn linker_lock(output: &str) -> bool {
+    output.lines().any(linker_line)
+        && !output.lines().any(|l| l.contains("panicked at "))
+        && failed_tests(output).is_empty()
+}
+
 /// Quote characters a localized linker may put around the path: ASCII `"` and `'`, Polish „ ”, the
 /// English “ ”, French « » and Japanese 「 」.
 const QUOTE_CHARS: &[char] = &['"', '\'', '„', '”', '“', '«', '»', '「', '」'];
@@ -553,7 +666,7 @@ fn exe_path_on_line(line: &str) -> Option<&str> {
 fn locked_files(output: &str) -> Vec<std::path::PathBuf> {
     output
         .lines()
-        .filter(|l| l.contains(LINKER_LOCK_MARKER))
+        .filter(|l| linker_line(l))
         .filter_map(exe_path_on_line)
         .map(std::path::PathBuf::from)
         .collect()
@@ -650,7 +763,7 @@ fn run_gate_with_retry(
     let mut reruns = 0;
     let mut previous: Option<BTreeSet<String>> = None;
     let mut notes: Vec<String> = Vec::new();
-    while !r.ok && reruns < LINKER_LOCK_MAX_RERUNS && r.tail.contains(LINKER_LOCK_MARKER) {
+    while !r.ok && reruns < LINKER_LOCK_MAX_RERUNS && linker_lock(&r.tail) {
         let named = locked_files(&r.tail);
         let now = locked_set(&named);
         // Progress needs names to compare: a message without any path says nothing about it.
@@ -705,7 +818,7 @@ fn run_gate_with_retry(
         ));
         r = run_gate_watched(spec, cwd, watch);
     }
-    if !r.ok && !notes.is_empty() && r.tail.contains(LINKER_LOCK_MARKER) {
+    if !r.ok && !notes.is_empty() && linker_lock(&r.tail) {
         let reason = if reruns >= LINKER_LOCK_MAX_RERUNS {
             format!("the cap of {LINKER_LOCK_MAX_RERUNS} reruns is used up")
         } else {
@@ -714,7 +827,17 @@ fn run_gate_with_retry(
         notes.push(format!("[klobuk] gate `{}` gives up: {reason}", spec.name));
     }
     if !notes.is_empty() {
+        // the line about a kill must survive the cut: [`infra_stop`] reads why the gate stopped
+        let prefix = kill_prefix(&r.name);
+        let kill = r
+            .tail
+            .lines()
+            .rfind(|l| l.starts_with(&prefix))
+            .map(str::to_owned);
         r.tail = tail(&format!("{}\n{}", r.tail, notes.join("\n")));
+        if let Some(kill) = kill.filter(|k| !r.tail.contains(k.as_str())) {
+            r.tail = format!("{kill}\n{}", r.tail);
+        }
         r.duration_ms = started.elapsed().as_millis() as u64;
     }
     r
@@ -949,7 +1072,7 @@ fn failed_summary(full: &str, cut: &str) -> Option<String> {
     if all.is_empty() || (!nextest && failed_tests(cut) == all) {
         return None;
     }
-    let mut out = String::from("[klobuk] failed tests of this run:");
+    let mut out = String::from(SUMMARY_HEADER);
     let mut group: Option<&Option<TestBinary>> = None;
     // one `Running` line per binary: nextest reports the binaries interleaved
     let mut listed: Vec<&FailedTest> = all.iter().take(SUMMARY_MAX_TESTS).collect();
