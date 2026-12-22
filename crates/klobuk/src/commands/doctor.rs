@@ -201,6 +201,54 @@ fn checkout_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// The `.worktrees/` folders git does not list as a worktree (a `prunable` entry is not one either): what
+/// a removal that could not finish leaves behind. Advisory (`required: false`).
+fn worktrees_check(ctx: &Ctx) -> Check {
+    let rel = ctx.config.repo.worktrees_dir.trim_end_matches('/');
+    let check = |ok, detail| Check {
+        name: "worktrees",
+        ok,
+        required: false,
+        detail,
+    };
+    let listed = match Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&ctx.root)
+        .output()
+    {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(out) => return check(false, format!("git worktree list failed: {}", first_line(&out))),
+        Err(e) => return check(false, format!("git worktree list: {e}")),
+    };
+    // one record per worktree, separated by a blank line
+    let known: HashSet<PathBuf> = listed
+        .replace("\r\n", "\n")
+        .split("\n\n")
+        .filter(|record| !record.lines().any(|l| l.starts_with("prunable")))
+        .filter_map(|record| record.lines().find_map(|l| l.strip_prefix("worktree ")))
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .collect();
+    let mut left: Vec<String> = fs::read_dir(ctx.root.join(rel))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter(|e| fs::canonicalize(e.path()).is_ok_and(|p| !known.contains(&p)))
+        .map(|e| format!("{rel}/{}", e.file_name().to_string_lossy()))
+        .collect();
+    left.sort();
+    if left.is_empty() {
+        return check(true, format!("no leftover folders in {rel}/"));
+    }
+    check(
+        false,
+        format!(
+            "not a git worktree: {}; look inside, then delete the folder and run `git worktree prune`",
+            left.join(", ")
+        ),
+    )
+}
+
 /// The private file of watched words and allowed e-mail addresses: its path and how many entries each
 /// list holds, never an entry. Advisory (`required: false`): the export works without the file, but a
 /// file that cannot be read stops it, and a file inside a git work tree can be committed by accident.
@@ -473,6 +521,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(github_check(&ctx));
     checks.push(gitignore_check(&ctx));
     checks.push(checkout_check(&ctx));
+    checks.push(worktrees_check(&ctx));
     checks.push(private_check());
     checks.push(loop_check(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);

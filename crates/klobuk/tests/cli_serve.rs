@@ -3369,3 +3369,61 @@ fn until_done_waits_for_a_pending_permission_request_and_names_it() {
     );
     assert!(running, "the loop waits for the answer");
 }
+
+/// Starts a worker on `issue`, finishes it and merges it while Herdr refuses to close its pane.
+fn merged_with_its_pane_left(repo: &Repo, issue: &str, rt: &klobuk_runtime::FakeRuntime) {
+    repo.ok(&["run", "start", issue]);
+    let wt = repo.path().join(".worktrees").join(issue);
+    commit_in(&wt, &format!("{issue}.txt"), "done\n");
+    let report = wt.join(".factory").join("runs").join(issue).join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    let report = report.to_str().unwrap();
+    repo.ok(&["--lane", issue, "issue", "finish", issue, "--report", report]);
+    let res = repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
+    rt.script(serde_json::json!({ "close_workspace": [{ "error": "socket closed" }] }))
+        .unwrap();
+    let res = repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+}
+
+#[test]
+fn serve_closes_a_finished_runs_leftover_workspace_and_no_other() {
+    use klobuk_core::{AgentRuntime, IssueStore, OpenWorkspace};
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let rt = klobuk_runtime::FakeRuntime::new(repo.path().join(".factory/fake-runtime.json"));
+    let ready = |title: &str, file: &str| repo.create_issue(title, &["--ready", "--scope", file]);
+
+    // w1: restored by Herdr with its own session after a restart
+    let leftover = ready("leftover", "asf-1.txt");
+    merged_with_its_pane_left(&repo, &leftover, &rt);
+    // w2: its id now holds someone else's session, as ids do after a restart of Herdr
+    let reused = ready("reused", "asf-2.txt");
+    merged_with_its_pane_left(&repo, &reused, &rt);
+    // w3: a worker at work; w4: the owner's own workspace
+    let active = ready("active", "asf-3.txt");
+    repo.ok(&["run", "start", &active]);
+    rt.open_workspace(&OpenWorkspace {
+        cwd: repo.path().to_path_buf(),
+        label: "mine".into(),
+        env: Vec::new(),
+    })
+    .unwrap();
+    let store = klobuk_store::SqliteStore::open(&repo.path().join(".factory/factory.db")).unwrap();
+    let session = |id: &str| {
+        let runs = store.runs(Some(&id.parse().unwrap()), false).unwrap();
+        runs[0].claude_session_id.clone().unwrap()
+    };
+    rt.restart_computer(&leftover, &session(&leftover)).unwrap();
+    rt.restart_computer(&reused, "0f0e0d0c-0000-4000-8000-000000000000")
+        .unwrap();
+    assert_eq!(rt.open_workspaces(), ["f:w1", "f:w2", "f:w3", "f:w4"]);
+
+    repo.ok(&["serve", "--once"]);
+    assert_eq!(rt.open_workspaces(), ["f:w2", "f:w3", "f:w4"]);
+    let events = store.events_since(0, 10_000).unwrap();
+    let closed: Vec<_> = events.iter().filter(|e| e.kind == "workspace.closed").collect();
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].payload["workspace_id"], "f:w1");
+}

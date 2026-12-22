@@ -1304,3 +1304,23 @@ fn a_permission_request_and_its_answer_are_plain_sentences() {
         ]
     );
 }
+
+#[test]
+fn a_leftover_workspace_and_a_failed_close_are_told() {
+    let closed = serde_json::json!({ "workspace_id": "w3D" });
+    let failed = serde_json::json!({ "workspace_id": "w4A", "error": "io: socket closed\nmore" });
+    let s = log_desk(vec![
+        ev(2, NOW, "workspace.close_failed", Some("asf-24"), failed),
+        ev(1, NOW, "workspace.closed", Some("asf-25"), closed),
+    ]);
+    assert_eq!(
+        lines(&s),
+        [
+            "✗ Herdr workspace w4A is still open · io: socket closed".to_string(),
+            format!(
+                "{} Herdr workspace w3D closed (run had finished)",
+                Sym::Done.glyph()
+            ),
+        ]
+    );
+}

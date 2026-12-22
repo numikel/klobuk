@@ -605,7 +605,7 @@ too; the merge queue does not check them again.
 The merge queue processes items in order: rebase onto the default branch (a conflict is never
 resolved automatically: the item and the issue go `blocked` with a BLOCKER naming the files),
 scope re-check, gates again after the rebase, then `git merge --ff-only`. The issue becomes
-`done`, the worker's Herdr workspace is closed and an FYI comment is posted. With
+`done`, the Herdr workspaces of its runs are closed (see below) and an FYI comment is posted. With
 `[merge] verify_main_after = true` the gates run once more in the repository root after every
 merge: a red default branch keeps the item `merged` (the commit is there), records the failing
 gate on it, posts a BLOCKER and stops the queue for that tick so nothing else lands on a red branch.
@@ -660,6 +660,15 @@ stops and asks you to decide. From then on `klobuk merge retry <id>` (and `r` in
 at once, before a rebase or a gate runs, unless that exact patch was already approved. To allow one
 more round, raise the limit with `klobuk config set review.max_rounds <n>` and retry.
 
+At a merge klobuk closes the Herdr workspace of every run of the issue, earlier and aborted ones
+included, and of its review runs. When `klobuk serve` starts, it also closes the workspaces that
+finished runs of done or cancelled issues left open, for example a pane Herdr brought back after a
+restart. A workspace id alone proves nothing, because Herdr gives the ids of closed workspaces out
+again after a restart. klobuk therefore closes one only when a `claude` in it still runs that run's
+session or settings file. Anything else stays open, so your own workspaces and other repositories'
+factories are not touched, and neither is a pane of klobuk's where only the shell is left: close that
+one in Herdr. A close that fails shows in the Log view with the workspace and the error.
+
 An approved branch can also meet a main checkout with uncommitted changes to tracked files (see
 [Configuration](#configuration) for which files count). The item is then parked: it stays `reviewing`
 with its approval, no reviewer runs, and nothing moves until the checkout is clean. The Queue view
@@ -705,6 +714,10 @@ klobuk lane list                 # active claims and their worktrees
 klobuk lane clean mp-3 --dry-run
 klobuk lane clean mp-3           # removes .worktrees/mp-3 once merged; refuses dirty or unmerged lanes
 ```
+
+A removal that could not finish can leave a folder under `.worktrees/` that git no longer lists as a
+worktree. `klobuk repo doctor` names such folders; look inside, delete the folder and run
+`git worktree prune`.
 
 ## How a worker runs
 

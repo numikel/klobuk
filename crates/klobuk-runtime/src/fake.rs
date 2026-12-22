@@ -102,6 +102,9 @@ struct Script {
     read_visible: VecDeque<Value>,
     #[serde(default)]
     rows: Option<u32>,
+    /// One entry per `close_workspace`; `{"error": …}` makes that call fail and leaves the workspace.
+    #[serde(default)]
+    close_workspace: VecDeque<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -208,7 +211,17 @@ impl FakeRuntime {
         if s.rows.is_some() {
             st.script.rows = s.rows;
         }
+        if !s.close_workspace.is_empty() {
+            st.script.close_workspace = s.close_workspace;
+        }
         self.save(&st)
+    }
+
+    /// The workspaces that are open, by id.
+    pub fn open_workspaces(&self) -> Vec<String> {
+        self.load()
+            .map(|s| s.workspaces.into_keys().collect())
+            .unwrap_or_default()
     }
 
     pub fn log(&self) -> Vec<LogEntry> {
@@ -342,6 +355,11 @@ impl AgentRuntime for FakeRuntime {
                     r.pane_id,
                     crate::herdr::PANE_BUSY_CODE
                 )));
+            }
+            if st.agents.get(&r.name).is_some_and(|a| a.pane_id != r.pane_id) {
+                if let Some(old) = st.agents.remove(&r.name) {
+                    st.agents.insert(format!("unnamed:{}", old.pane_id), old);
+                }
             }
             let agent = st.agents.entry(r.name.clone()).or_insert_with(|| Agent {
                 info: AgentInfo {
@@ -503,11 +521,14 @@ impl AgentRuntime for FakeRuntime {
     fn command_lines(&self, h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
         self.with("command_lines", json!({ "pane_id": h.pane_id }), |st| {
             // by pane, as Herdr's `pane process-info` does: the agent's name may be gone
-            let a = st
-                .agents
-                .values()
-                .find(|a| a.pane_id == h.pane_id)
-                .ok_or_else(|| RuntimeError::NotFound(format!("pane {} not found", h.pane_id)))?;
+            let Some(a) = st.agents.values().find(|a| a.pane_id == h.pane_id) else {
+                // a pane without an agent holds its shell; a closed one is not there at all
+                return if st.workspaces.values().any(|p| *p == h.pane_id) {
+                    Ok(vec![vec!["pwsh".to_string()]])
+                } else {
+                    Err(RuntimeError::NotFound(format!("pane {} not found", h.pane_id)))
+                };
+            };
             let mut argv = vec!["claude".to_string()];
             argv.extend(a.args.iter().cloned());
             Ok(vec![argv])
@@ -587,7 +608,15 @@ impl AgentRuntime for FakeRuntime {
 
     fn close_workspace(&self, workspace_id: &str) -> Result<(), RuntimeError> {
         self.with("close_workspace", json!({ "workspace_id": workspace_id }), |st| {
-            st.workspaces.remove(workspace_id);
+            let scripted = st.script.close_workspace.pop_front();
+            if let Some(why) = scripted.as_ref().and_then(|v| v["error"].as_str()) {
+                return Err(RuntimeError::Io(format!("{why} (fake)")));
+            }
+            if st.workspaces.remove(workspace_id).is_none() {
+                return Err(RuntimeError::NotFound(format!(
+                    "workspace {workspace_id} not found"
+                )));
+            }
             st.agents.retain(|_, a| a.workspace_id != workspace_id);
             Ok(())
         })

@@ -1380,6 +1380,109 @@ impl GateSlot {
     }
 }
 
+/// Event for a workspace the loop found left open by a finished run and closed.
+pub(crate) const WORKSPACE_CLOSED: &str = "workspace.closed";
+
+/// Event for a workspace that could not be closed; the payload names the `workspace_id` and the `error`.
+pub(crate) const WORKSPACE_CLOSE_FAILED: &str = "workspace.close_failed";
+
+fn record_workspace(ctx: &Ctx, kind: &str, run: &Run, payload: serde_json::Value) {
+    // whatever is being done goes on: a close that cannot even be logged must not undo it
+    let _ = ctx.store.append_event(&NewEvent {
+        kind: kind.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some(LANE_ORCHESTRATOR.into()),
+        payload,
+    });
+}
+
+fn record_close_failure(ctx: &Ctx, run: &Run, workspace: &str, error: &RuntimeError) {
+    let payload = json!({ "workspace_id": workspace, "error": error.to_string() });
+    record_workspace(ctx, WORKSPACE_CLOSE_FAILED, run, payload);
+}
+
+/// Closes `workspace` of `run`. One that is already gone counts as closed; a failure is recorded.
+/// `true` when this call closed it.
+fn close_recorded(ctx: &Ctx, rt: &dyn AgentRuntime, run: &Run, workspace: &str) -> bool {
+    match rt.close_workspace(workspace) {
+        Ok(()) => true,
+        Err(RuntimeError::NotFound(_)) => false,
+        Err(e) => {
+            record_close_failure(ctx, run, workspace, &e);
+            false
+        }
+    }
+}
+
+/// Whether a `claude` in the pane runs the session of `run`: its session id, or the run's settings file.
+fn runs_the_session(ctx: &Ctx, run: &Run, lines: &[Vec<String>]) -> bool {
+    let dir = Worker::runs_dir(&ctx.root.join(&run.worktree), &run.issue_id);
+    let settings = fwd(&dir.join("settings.json"));
+    let session = run.claude_session_id.as_deref();
+    claude_lines(lines)
+        .flatten()
+        .any(|a| Some(a.as_str()) == session || a.replace('\\', "/") == settings)
+}
+
+/// Closes the workspace recorded on `run`, if it still holds that run's session. The id alone proves
+/// nothing: after a restart Herdr gives the ids of closed workspaces out again, so it may be the owner's
+/// own or another repository's by now. `true` when this call closed it.
+pub(crate) fn close_run_workspace(ctx: &Ctx, rt: &dyn AgentRuntime, run: &Run) -> bool {
+    let (Some(workspace), Some(pane)) = (&run.workspace_id, &run.pane_id) else {
+        return false;
+    };
+    let handle = AgentHandle {
+        name: run.issue_id.to_string(),
+        pane_id: pane.clone(),
+        workspace_id: workspace.clone(),
+    };
+    match rt.command_lines(&handle) {
+        Ok(lines) if runs_the_session(ctx, run, &lines) => close_recorded(ctx, rt, run, workspace),
+        Ok(_) | Err(RuntimeError::NotFound(_)) => false,
+        Err(e) => {
+            record_close_failure(ctx, run, workspace, &e);
+            false
+        }
+    }
+}
+
+/// When the loop starts: closes what finished runs of done or cancelled issues left open (a pane Herdr
+/// brought back after a restart, one an older klobuk did not close). `beat` runs before every look.
+pub(crate) fn close_leftover_workspaces(ctx: &Ctx, beat: &mut dyn FnMut()) -> Result<(), AppError> {
+    let mut leftovers = Vec::new();
+    for run in ctx.store.runs(None, false)? {
+        if !run.state.is_terminal() || run.workspace_id.is_none() {
+            continue;
+        }
+        let issue = ctx.store.get_issue(&run.issue_id)?;
+        if issue.is_some_and(|i| i.status.is_terminal()) {
+            leftovers.push(run);
+        }
+    }
+    if leftovers.is_empty() {
+        return Ok(());
+    }
+    // without a runtime there is nothing to look at, and one failure per old run would flood the log
+    let Ok(rt) = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root) else {
+        return Ok(());
+    };
+    if rt.health().is_err() {
+        return Ok(());
+    }
+    // shortcut: one runtime call per finished run, when a start takes noticeably long (thousands of
+    // runs), list the workspaces once instead (needs a method on `AgentRuntime`)
+    for run in leftovers {
+        beat();
+        if close_run_workspace(ctx, &*rt, &run) {
+            let workspace = run.workspace_id.clone().unwrap_or_default();
+            eprintln!("klobuk serve: Herdr workspace {workspace} closed (run had finished)");
+            record_workspace(ctx, WORKSPACE_CLOSED, &run, json!({ "workspace_id": workspace }));
+        }
+    }
+    Ok(())
+}
+
 fn fwd(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     s.strip_prefix("//?/").map(str::to_string).unwrap_or(s)
@@ -2458,7 +2561,7 @@ impl<'a> Worker<'a> {
                         actor: Some(LANE_ORCHESTRATOR.into()),
                         payload: json!({ "reason": first.to_string(), "workspace_id": ws.workspace_id }),
                     })?;
-                    let _ = self.rt.close_workspace(&ws.workspace_id);
+                    close_recorded(self.ctx, &*self.rt, &run, &ws.workspace_id);
                     let pane = self.open_pane(l, &run).map_err(fail_run)?;
                     (run, ws, start, handle) = (pane.run, pane.ws, pane.start, pane.handle);
                     self.start_and_await(&start, &handle)
@@ -3217,7 +3320,10 @@ impl<'a> Worker<'a> {
             // the restored process goes with it: two must not write one conversation
             match self.rt.close_workspace(ws) {
                 Ok(()) | Err(RuntimeError::NotFound(_)) => {}
-                Err(e) => return Ok(Err(e.to_string())),
+                Err(e) => {
+                    record_close_failure(self.ctx, run, ws, &e);
+                    return Ok(Err(e.to_string()));
+                }
             }
         }
         let pane = match self.open_pane(&launch, run) {
@@ -3226,7 +3332,7 @@ impl<'a> Worker<'a> {
         };
         if let Err(e) = self.start_and_await(&pane.start, &pane.handle) {
             // a session left behind would pass for a healthy one and take what is typed next
-            let _ = self.rt.close_workspace(&pane.handle.workspace_id);
+            close_recorded(self.ctx, &*self.rt, run, &pane.handle.workspace_id);
             return Ok(Err(e.to_string()));
         }
         Ok(Ok(()))
@@ -3245,7 +3351,7 @@ impl<'a> Worker<'a> {
             let h = Self::handle(&now).map_err(|e| e.message)?;
             let screen = self.rt.read_visible(&h).unwrap_or_default();
             if RESUME_DIALOGS.iter().any(|d| screen.contains(d)) {
-                let _ = self.rt.close_workspace(&h.workspace_id);
+                close_recorded(self.ctx, &*self.rt, run, &h.workspace_id);
                 return Err("Claude Code asks how to resume the conversation".into());
             }
             Ok(())
@@ -3458,7 +3564,7 @@ impl<'a> Worker<'a> {
         if !l.reviewer {
             return self.block_start(run, handle, e);
         }
-        let _ = self.rt.close_workspace(&handle.workspace_id);
+        close_recorded(self.ctx, &*self.rt, run, &handle.workspace_id);
         let err = fail_run(AppError::new(
             ErrorCode::Blocked,
             format!("reviewer {} could not start: {e}", run.issue_id),
@@ -4315,7 +4421,7 @@ impl<'a> Worker<'a> {
             let _ = self.rt.send_keys(&h, &["ctrl+c"]);
         }
         if let Some(ws) = &run.workspace_id {
-            let _ = self.rt.close_workspace(ws);
+            close_recorded(self.ctx, &*self.rt, &run, ws);
         }
         let run = self.set_state(&run, RunState::Aborted, Some("aborted by operator".into()))?;
         let _ = self.ctx.store.release(id);
@@ -4509,7 +4615,7 @@ impl<'a> Worker<'a> {
     /// start goes on from the kept worktree and branch.
     fn lose_run(&self, run: &Run, issue: &Issue, why: &str) -> Result<Transition, AppError> {
         if let Some(ws) = &run.workspace_id {
-            let _ = self.rt.close_workspace(ws);
+            close_recorded(self.ctx, &*self.rt, run, ws);
         }
         self.set_state(run, RunState::Failed, Some(why.to_string()))?;
         self.ctx.store.append_event(&NewEvent {

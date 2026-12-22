@@ -1125,6 +1125,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         if let Some(u) = check_uncommitted(&ctx) {
             eprintln!("klobuk serve: {}", warning_text(&u, &[]));
         }
+        worker::close_leftover_workspaces(&ctx, &mut || {})?;
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false)?;
         return Rendered::new(&t, text(&t));
     }
@@ -1183,6 +1184,10 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
             hb.stop(format!("error: {}", e.message));
             return Err(e);
         }
+    }
+    if let Err(e) = worker::close_leftover_workspaces(&ctx, &mut || hb.touch()) {
+        hb.stop(format!("error: {}", e.message));
+        return Err(e);
     }
     // the big warning before any work starts; the ticks repeat it
     let uncommitted = check_uncommitted(&ctx);

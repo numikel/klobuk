@@ -18,8 +18,9 @@ use crate::cli::{Cli, MergeCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 use crate::worker::{
-    cut_output, gate_note, is_environmental, klobuk_cmd, recheck, record_validation, Failure, Finished, Fix,
-    GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
+    close_run_workspace, cut_output, gate_note, is_environmental, klobuk_cmd, recheck, record_validation,
+    Failure, Finished, Fix, GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED,
+    SENT_BACK,
 };
 
 use super::lane;
@@ -2218,8 +2219,8 @@ fn close_reviews_as(ctx: &Ctx, id: &IssueId, reason: &str, run_state: RunState, 
             continue;
         }
         for r in ctx.store.runs(Some(&rid), true).unwrap_or_default() {
-            if let (Some(rt), Some(ws)) = (&rt, &r.workspace_id) {
-                let _ = rt.close_workspace(ws);
+            if let Some(rt) = &rt {
+                close_run_workspace(ctx, &**rt, &r);
             }
             let _ = ctx.store.update_run(
                 &r.id,
@@ -2259,20 +2260,25 @@ fn finalize_merged(
         .set_status(&item.issue_id, Status::Done, LANE_ORCHESTRATOR)?;
     let _ = ctx.store.release(&item.issue_id);
     close_reviews(ctx, &item.issue_id, "review approved, branch merged");
-    if let Some(r) = run {
-        if let Some(ws) = &r.workspace_id {
-            if let Ok(rt) = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root) {
-                let _ = rt.close_workspace(ws);
-                let _ = rt.notify(
-                    &format!("klobuk {} merged", item.issue_id),
-                    &format!(
-                        "{} -> {default_branch} {}",
-                        item.branch,
-                        &new_head[..7.min(new_head.len())]
-                    ),
-                    Some("done"),
-                );
+    if let Ok(rt) = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root) {
+        // every run, not only the item's: an aborted one may have left its pane, as may a reviewer
+        let mut issues = vec![item.issue_id.clone()];
+        issues.extend(review_children(ctx, &item.issue_id).unwrap_or_default());
+        for id in &issues {
+            for r in ctx.store.runs(Some(id), false).unwrap_or_default() {
+                close_run_workspace(ctx, &*rt, &r);
             }
+        }
+        if run.as_ref().is_some_and(|r| r.workspace_id.is_some()) {
+            let _ = rt.notify(
+                &format!("klobuk {} merged", item.issue_id),
+                &format!(
+                    "{} -> {default_branch} {}",
+                    item.branch,
+                    &new_head[..7.min(new_head.len())]
+                ),
+                Some("done"),
+            );
         }
     }
     comment(
@@ -2288,7 +2294,7 @@ fn finalize_merged(
     ctx.store.append_event(&NewEvent {
         kind: "merge.merged".into(),
         issue_id: Some(item.issue_id.clone()),
-        run_id: item.run_id.clone(),
+        run_id: updated.run_id.clone(),
         actor: Some(LANE_ORCHESTRATOR.into()),
         payload: serde_json::json!({ "head": new_head, "branch": item.branch, "pr_url": updated.pr_url }),
     })?;

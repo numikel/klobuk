@@ -1062,3 +1062,37 @@ fn doctor_accepts_installed_gate_programs_and_built_in_cargo_commands() {
     );
     assert_eq!(found["ok"], true, "{found}");
 }
+
+#[test]
+fn doctor_lists_a_folder_under_worktrees_that_git_does_not_know() {
+    let r = Repo::initialised();
+    let report = |r: &Repo| {
+        let out = r.klobuk().args(["repo", "doctor", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "a leftover only warns");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        check(&v["result"], "worktrees").clone()
+    };
+    assert_eq!(report(&r)["ok"], true, "no .worktrees/ yet");
+
+    common::git(r.path(), &["commit", "-q", "--allow-empty", "-m", "base"]);
+    common::git(
+        r.path(),
+        &["worktree", "add", "-q", ".worktrees/kept", "-b", "kept"],
+    );
+    common::git(
+        r.path(),
+        &["worktree", "add", "-q", ".worktrees/broken", "-b", "broken"],
+    );
+    std::fs::remove_file(r.path().join(".worktrees/broken/.git")).unwrap();
+    std::fs::create_dir_all(r.path().join(".worktrees/kb-12/.claude")).unwrap();
+    let c = report(&r);
+    assert_eq!(c["ok"], false, "{c}");
+    assert_eq!(c["required"], false, "{c}");
+    let d = c["detail"].as_str().unwrap();
+    assert!(d.contains(".worktrees/broken, .worktrees/kb-12;"), "{d}");
+    assert!(!d.contains("kept"), "{d}");
+    assert!(
+        d.contains("delete the folder") && d.contains("git worktree prune"),
+        "{d}"
+    );
+}

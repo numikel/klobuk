@@ -4201,3 +4201,66 @@ fn a_verdict_without_criterion_numbers_records_no_ticks() {
     );
     assert!(show_text(&f).contains("acceptance:\n  [ ] 1. greets\n"));
 }
+
+fn fake(f: &F) -> FakeRuntime {
+    FakeRuntime::new(f.repo.path().join(".factory/fake-runtime.json"))
+}
+
+fn events_of_kind(f: &F, kind: &str) -> Vec<Event> {
+    let all = store(f).events_since(0, 10_000).unwrap();
+    all.into_iter().filter(|e| e.kind == kind).collect()
+}
+
+/// The asf-260 history: queued with a first run that is aborted and whose pane stays, then a second run.
+#[test]
+fn a_merge_closes_the_workspaces_of_every_run_and_the_item_names_the_newest() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    f.repo.ok(&["merge", "enqueue", &f.issue, "--force"]);
+    let rt = fake(&f);
+    rt.script(serde_json::json!({ "close_workspace": [{ "error": "socket closed" }] }))
+        .unwrap();
+    f.repo.ok(&["run", "abort", &f.issue]);
+    assert_eq!(rt.open_workspaces(), ["f:w1"], "the aborted run's pane is left");
+
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let runs = store(&f).runs(Some(&f.issue.parse().unwrap()), false).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        store(&f).merge_queue().unwrap()[0].run_id.as_deref(),
+        Some(runs[1].id.as_str())
+    );
+
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert_eq!(res["items"][0]["run_id"], runs[1].id.as_str(), "{res}");
+    assert_eq!(rt.open_workspaces(), Vec::<String>::new());
+    let merged = events_of_kind(&f, "merge.merged");
+    assert_eq!(merged[0].run_id.as_deref(), Some(runs[1].id.as_str()));
+}
+
+#[test]
+fn a_workspace_that_cannot_be_closed_is_recorded_with_its_error() {
+    let f = setup();
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let rt = fake(&f);
+    rt.script(serde_json::json!({ "close_workspace": [{ "error": "socket closed" }] }))
+        .unwrap();
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    let failed = events_of_kind(&f, "workspace.close_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].payload["workspace_id"], "f:w1");
+    let error = failed[0].payload["error"].as_str().unwrap();
+    assert!(error.contains("socket closed"), "{error}");
+}
+
+#[test]
+fn a_workspace_that_is_already_gone_records_nothing() {
+    let f = setup();
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    fake(&f).close_workspace("f:w1").unwrap();
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert!(events_of_kind(&f, "workspace.close_failed").is_empty());
+}
