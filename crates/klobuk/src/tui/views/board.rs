@@ -182,7 +182,7 @@ pub const BINDINGS: &[Binding] = &[
         Slot::Hint,
     ),
     b(
-        "PgUp/PgDn",
+        "PageUp / PageDown",
         "scroll",
         "scroll the full details by ten lines",
         Group::Board,
@@ -1384,7 +1384,7 @@ fn render_detail(
     if let Some(scroll) = scroll {
         let below = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
         if below > 0 {
-            block = block.title_bottom(" PgUp/PgDn scroll ");
+            block = block.title_bottom(" PageUp / PageDown scroll ");
         }
         top = scroll.get().min(u16::try_from(below).unwrap_or(u16::MAX));
         scroll.set(top);
