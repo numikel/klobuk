@@ -358,7 +358,9 @@ struct LimitNews {
 /// The pause in force at the end of a tick, the age of the reading behind it, and the notification
 /// about the pause or about its end.
 fn limits_news(ctx: &Ctx, worker: &Worker<'_>, reminders: &mut RemindState) -> Result<LimitNews, AppError> {
-    let pause = ctx.brake().pause();
+    // a loop with nothing to start or send asks nowhere else, and a reset by hand must still end its
+    // pause: `Ctx::pause` probes first once the reading is old
+    let pause = ctx.brake().pause().and_then(|_| ctx.pause());
     let now = local_now();
     let notice = remind::notify_limits(ctx, &*worker.rt, reminders, pause.as_ref(), now)?;
     let reading_age_s = pause

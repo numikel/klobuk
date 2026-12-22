@@ -35,6 +35,12 @@ const SAME_RESET_S: u64 = 300;
 /// How far a reset of `/usage` may lie outside the window it belongs to.
 const RESET_SLACK: Duration = Duration::HOUR;
 
+/// A drop of at least this many points within one window, seen by a response at least
+/// [`CLEARLY_NEWER_S`] later, is a reset of the limits by hand: the rounding of `/usage` is under a
+/// point, and responses that arrive out of order are seconds and a few points apart.
+const RESET_DROP_PCT: f64 = 10.0;
+const CLEARLY_NEWER_S: i64 = 60;
+
 /// Where a window's numbers came from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,8 +117,9 @@ impl Reading {
         (reading != Reading::default()).then_some(reading)
     }
 
-    /// `self` with what `newer` adds to it, window by window (see [`newest`]). A window `newer` lacks
-    /// stays: Claude Code may leave either out, and that says nothing about the limit.
+    /// `self` with what `newer` adds to it, window by window (see [`newest`], which may keep the stored
+    /// numbers, or take lower ones after a reset by hand). A window `newer` lacks stays: Claude Code
+    /// may leave either out, and that says nothing about the limit.
     pub fn updated(self, newer: Reading) -> Reading {
         Reading {
             five_hour: newest(self.five_hour, newer.five_hour),
@@ -156,13 +163,11 @@ impl Reading {
     }
 
     /// The window of `kind` when it says something at `now`: it has not reset, and it is either not
-    /// older than the maximum age of `cfg` or at its level (use only grows within a window, so an old
-    /// "used up" is still true).
+    /// older than the maximum age of `cfg` or at its level. An old "used up" holds until the reset of the
+    /// window, or until a newer reading shows that the limits were reset by hand (see [`newest`]).
     pub fn counted(&self, kind: WindowKind, cfg: &LimitsCfg, now: i64) -> Option<Window> {
-        self.valid(kind, now).filter(|w| {
-            at_level(w, reserve(cfg, kind))
-                || now - w.observed_at <= i64::from(cfg.max_reading_age_minutes) * 60
-        })
+        self.valid(kind, now)
+            .filter(|w| at_level(w, reserve(cfg, kind)) || current(w, cfg, now))
     }
 
     /// When the newest of the windows was read.
@@ -183,8 +188,10 @@ impl Reading {
 }
 
 /// The truth about one window after `new` was reported next to the stored `old`. A later reset is a new
-/// window and an earlier one a past window. Within one window use only rises until the reset, so the
-/// higher value is the newer one: a lower value changes nothing, an equal one confirms it.
+/// window and an earlier one a past window. Within one window use rises, unless the owner resets the
+/// limits by hand. So the higher value wins, whichever came first (an idle session repeats old, lower
+/// numbers), and an equal one confirms it. The exception is a reset by hand (see [`reset_between`]):
+/// then the later response wins, against a repeat of the higher number too.
 fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
     let (Some(old), Some(new)) = (old, new) else {
         return new.or(old);
@@ -195,6 +202,10 @@ fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
         } else {
             old
         }
+    } else if reset_between(&old, &new) {
+        new
+    } else if reset_between(&new, &old) {
+        old
     } else if new.used_percentage > old.used_percentage {
         new
     } else if new.used_percentage < old.used_percentage {
@@ -209,6 +220,12 @@ fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
     } else {
         old
     })
+}
+
+/// Whether `after` shows that the limits were reset by hand since `before`, two readings of one window.
+fn reset_between(before: &Window, after: &Window) -> bool {
+    after.observed_at - before.observed_at >= CLEARLY_NEWER_S
+        && before.used_percentage - after.used_percentage >= RESET_DROP_PCT
 }
 
 /// What the file remembers of one session, to tell a new API response from a timer run.
@@ -361,11 +378,23 @@ pub fn judge(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> Brake {
     }
 }
 
-/// Whether a window the brake watches has no counted reading at `now`: the moment to probe.
+/// Whether a window the brake watches has no current reading at `now` (none, one of a window that has
+/// reset, or one older than the maximum age): the moment to probe. That includes an old reading at its
+/// level, which still counts: only a newer one shows that the limits were reset by hand.
 pub fn blind(reading: Option<&Reading>, cfg: &LimitsCfg, now: i64) -> bool {
     [WindowKind::FiveHour, WindowKind::Weekly]
         .into_iter()
-        .any(|kind| reserve(cfg, kind) > 0 && reading.and_then(|r| r.counted(kind, cfg, now)).is_none())
+        .any(|kind| {
+            reserve(cfg, kind) > 0
+                && !reading
+                    .and_then(|r| r.valid(kind, now))
+                    .is_some_and(|w| current(&w, cfg, now))
+        })
+}
+
+/// Whether `w` is not older than the maximum age of `cfg`.
+fn current(w: &Window, cfg: &LimitsCfg, now: i64) -> bool {
+    now - w.observed_at <= i64::from(cfg.max_reading_age_minutes) * 60
 }
 
 /// Whether the probe may run again after its last attempt at `last`; never with an interval of 0.
@@ -557,5 +586,125 @@ pub fn resume_after(window: WindowKind, line: &str, now: OffsetDateTime) -> i64 
         Some(t) if window == WindowKind::FiveHour && t - unix > SESSION_WINDOW_S => unix,
         Some(t) => t,
         None => unix + SESSION_WINDOW_S,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A manual reset of the limits (asf-315); every number is invented.
+
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_900_000_000;
+    const RESET: i64 = NOW + 400_000;
+
+    /// A status line run of `session` with the weekly use it last received.
+    fn run(session: &str, api_ms: u64, used: f64) -> Value {
+        json!({
+            "session_id": session,
+            "cost": { "total_api_duration_ms": api_ms },
+            "rate_limits": { "seven_day": { "used_percentage": used, "resets_at": RESET } }
+        })
+    }
+
+    fn week(used: f64, observed_at: i64) -> Reading {
+        Reading {
+            five_hour: None,
+            seven_day: Some(Window {
+                used_percentage: used,
+                resets_at: RESET,
+                observed_at,
+                source: Source::Session,
+            }),
+        }
+    }
+
+    fn seen(reading: &Reading) -> (f64, i64) {
+        let w = reading.seven_day.unwrap();
+        (w.used_percentage, w.observed_at)
+    }
+
+    #[test]
+    fn a_sessions_report_after_a_manual_reset_replaces_the_stored_use() {
+        let mut s = Stored::default();
+        s.report(&run("idle", 100, 88.0), NOW);
+        s.report(&run("a", 100, 92.0), NOW + 30);
+        s.report(&run("a", 200, 5.0), NOW + 600);
+        assert_eq!(seen(&s.reading), (5.0, NOW + 600));
+        // sessions that have had no response since repeat their higher numbers: not the truth any more
+        s.report(&run("idle", 100, 88.0), NOW + 660);
+        s.report(&run("other", 1, 5.0), NOW + 700);
+        s.report(&run("idle", 100, 88.0), NOW + 720);
+        assert_eq!(seen(&s.reading), (5.0, NOW + 700));
+        // and use rises again from there
+        s.report(&run("a", 300, 7.0), NOW + 800);
+        assert_eq!(seen(&s.reading), (7.0, NOW + 800));
+    }
+
+    #[test]
+    fn a_probe_after_a_manual_reset_replaces_the_stored_use() {
+        let stored = week(92.0, NOW);
+        let mut probe = week(5.0, NOW + 600);
+        let w = probe.seven_day.as_mut().unwrap();
+        // the probe prints the reset to the minute
+        (w.resets_at, w.source) = (RESET - 40, Source::Probe);
+        let merged = stored.clone().updated(probe.aligned_to(&stored));
+        let w = merged.seven_day.unwrap();
+        assert_eq!(
+            (w.used_percentage, w.resets_at, w.observed_at, w.source),
+            (5.0, RESET, NOW + 600, Source::Probe)
+        );
+    }
+
+    #[test]
+    fn an_older_response_with_a_lower_use_changes_nothing() {
+        let merged = week(92.0, NOW).updated(week(5.0, NOW - 600));
+        assert_eq!(seen(&merged), (92.0, NOW));
+    }
+
+    #[test]
+    fn a_lower_number_an_idle_session_repeats_changes_nothing() {
+        let mut s = Stored::default();
+        s.report(&run("idle", 100, 40.0), NOW);
+        s.report(&run("a", 100, 92.0), NOW + 300);
+        for tick in [360, 3_600, 7_200] {
+            s.report(&run("idle", 100, 40.0), NOW + tick);
+        }
+        assert_eq!(seen(&s.reading), (92.0, NOW + 300));
+    }
+
+    #[test]
+    fn a_drop_within_the_noise_changes_nothing() {
+        for used in [91.0, 85.0, 82.5] {
+            let merged = week(92.0, NOW).updated(week(used, NOW + 3_600));
+            assert_eq!(seen(&merged), (92.0, NOW), "{used}");
+        }
+        // a large one that is not clearly newer may be two responses that arrived out of order
+        let merged = week(92.0, NOW).updated(week(5.0, NOW + 59));
+        assert_eq!(seen(&merged), (92.0, NOW));
+        // a drop of exactly the threshold, exactly the margin later: a reset
+        let merged = week(92.0, NOW).updated(week(82.0, NOW + 60));
+        assert_eq!(seen(&merged), (82.0, NOW + 60));
+    }
+
+    #[test]
+    fn the_rounding_of_the_probe_changes_no_use() {
+        let stored = week(9.6, NOW);
+        let probe = week(9.0, NOW + 3_600);
+        let merged = stored.clone().updated(probe.aligned_to(&stored));
+        assert_eq!(seen(&merged), (9.6, NOW + 3_600), "confirmed, not lowered");
+    }
+
+    #[test]
+    fn an_old_reading_at_the_level_still_counts_and_is_worth_a_probe() {
+        let cfg = LimitsCfg {
+            five_hour_reserve_pct: 0,
+            ..LimitsCfg::default()
+        };
+        let full = week(92.0, NOW);
+        assert!(!blind(Some(&full), &cfg, NOW + 300));
+        assert!(blind(Some(&full), &cfg, NOW + 301), "a manual reset would show");
+        assert!(full.counted(WindowKind::Weekly, &cfg, NOW + 301).is_some());
     }
 }

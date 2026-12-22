@@ -3036,3 +3036,105 @@ fn the_loop_keeps_an_over_budget_run_over_budget_while_its_agent_works() {
     assert_eq!(repo.ok(&["run", "list"])[0]["state"], "over_budget");
     live.stop();
 }
+
+// ---- a manual reset of the usage limits (asf-315); every reading is invented ----
+
+/// A reading of `repo` with one window at `used`, read `age` seconds ago; returns its reset.
+fn usage_read_ago(repo: &Repo, window: &str, used: f64, age: i64) -> i64 {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let resets_at = now + 3_600;
+    let w = serde_json::json!({ "used_percentage": used, "resets_at": resets_at, "observed_at": now - age });
+    usage_file(repo, &serde_json::json!({ window: w }).to_string());
+    resets_at
+}
+
+/// A status line run of a session whose latest response brought `used` for `window`.
+fn report_use(repo: &Repo, window: &str, used: f64, resets_at: i64) {
+    let mut limits = serde_json::Map::new();
+    limits.insert(
+        window.into(),
+        serde_json::json!({ "used_percentage": used, "resets_at": resets_at }),
+    );
+    let input = serde_json::json!({
+        "session_id": "after-the-reset",
+        "cost": { "total_api_duration_ms": 1_000 },
+        "rate_limits": limits,
+    });
+    let mut hook = repo
+        .klobuk()
+        .args(["hook", "status"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut hook.stdin.take().unwrap(), input.to_string().as_bytes()).unwrap();
+    assert!(hook.wait().unwrap().success());
+}
+
+#[test]
+fn a_manual_reset_ends_the_pause_unless_after_reset_is_wait() {
+    for (window, after_reset) in [
+        ("five_hour", "resume"),
+        ("seven_day", "resume"),
+        ("five_hour", "wait"),
+        ("seven_day", "wait"),
+    ] {
+        let repo = Repo::initialised();
+        use_fake_runtime(&repo);
+        repo.ok(&["config", "set", "limits.after_reset", after_reset]);
+        let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+        let resets_at = usage_read_ago(&repo, window, 92.0, 120);
+        let pulse = || -> serde_json::Value {
+            std::fs::read_to_string(repo.path().join(".factory/runs/serve.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        };
+        let mut live = LiveServe::start(&repo, &["serve", "--until-done", "--dispatch", "--interval", "1"]);
+        assert!(live.first["result"]["paused"].is_string(), "{}", live.first);
+
+        report_use(&repo, window, 5.0, resets_at);
+        if after_reset == "resume" {
+            live.wait_until(|lines| {
+                lines
+                    .iter()
+                    .any(|l| l["result"]["started"] == serde_json::json!([a.clone()]))
+            });
+            assert!(pulse()["paused"].is_null(), "{window}: {}", pulse());
+            live.stop();
+        } else {
+            let seen = pulse()["ticks"].as_u64().unwrap_or(0);
+            live.wait_until(|_| pulse()["ticks"].as_u64().is_some_and(|t| t >= seen + 2));
+            assert!(
+                pulse()["paused"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("until you resume")),
+                "{window}: {}",
+                pulse()
+            );
+            live.stop();
+            assert!(ops(&repo, "start_agent").is_empty(), "{window}: nothing started");
+        }
+    }
+}
+
+/// With nothing to start and nothing to send, only the probe can bring the reading that ends a pause.
+#[test]
+fn a_paused_loop_asks_the_probe_once_its_reading_is_old() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let tick = || {
+        let out = repo
+            .klobuk()
+            .env(common::ENV_PROBE, "klobuk-no-such-program")
+            .args(["serve", "--once", "--dispatch", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        repo.ok(&["repo", "status"])["probe_failure"].clone()
+    };
+    usage(&repo, Some((10.0, 3_600)), Some((92.0, 400_000)));
+    assert!(tick().is_null(), "a current reading needs no probe");
+    usage_read_ago(&repo, "seven_day", 92.0, 1_800);
+    assert_eq!(tick(), "claude is not installed or not on PATH");
+}

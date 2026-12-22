@@ -364,7 +364,8 @@ alone can use both up. `klobuk serve` therefore keeps a reserve of each:
 | `limits.after_reset` | `resume` | After the reset of a window the loop paused for: `resume` goes on by itself, `wait` stays paused until you start `klobuk serve` again |
 
 When a window's use reaches 100 minus its reserve, the loop pauses. By default it goes on by itself
-once that window resets. With `limits.after_reset = "wait"` it stays paused past the reset until you
+once that window resets, or once a newer reading shows that you reset the limits by hand. With
+`limits.after_reset = "wait"` it stays paused past either until you
 stop it (`klobuk serve --stop`, or `X` in the TUI) and start `klobuk serve` again; a single `klobuk serve --once` does not resume it.
 During the pause it starts no worker or reviewer, sends no review findings,
 gate failure or conflict back to a worker, and sends no turn again after an API error.
@@ -386,8 +387,9 @@ file (see [What the export keeps out of git](#what-the-export-keeps-out-of-git))
 repositories of your user. klobuk reads no credentials and calls no endpoint itself.
 
 **When no session reports**, the reading ages out: between tasks, or while gates run for half an
-hour. Before it starts a worker or a reviewer, sends findings back or prompts a worker again,
-`klobuk serve` then asks Claude Code itself: it runs `claude -p /usage`, without a shell, in
+hour. Before it starts a worker or a reviewer, sends findings back or prompts a worker again, and
+while it is paused, `klobuk serve` then asks Claude Code itself: it runs `claude -p /usage`, without
+a shell, in
 `--safe-mode`, and reads the two lines `Current session` and `Current week (all models)`. That makes
 no model request and costs nothing. The answer is stored in `limits.json` like a reading of a
 session, dated by the time of the probe. The probe runs at most once in
@@ -409,8 +411,11 @@ while a session only waits. What it passes then is what the session last receive
 API response: it remembers `cost.total_api_duration_ms` ("Total time spent waiting for API
 responses") per session, and a run in which that number has not changed does not make the reading
 younger. Several sessions report into the same file, some of them with old numbers. Within one window
-(the same `resets_at`) use only rises, so the highest value seen is kept until a later `resets_at`
-starts the next window.
+(the same `resets_at`) use normally only rises, so the highest value seen is kept until a later
+`resets_at` starts the next window. The exception is a reset of the limits by hand, which lowers the
+use and keeps `resets_at`: a value at least 10 points lower, from a response at least 60 seconds
+newer, replaces the stored one, and the older, higher numbers that idle sessions repeat are then
+ignored.
 
 The TUI's second header line shows the latest percentages, the time left until each window resets and
 the age of the newest response behind them and where it came from, a factory session or the probe,
@@ -418,7 +423,8 @@ for example
 `limits: 5-hour 69% (resets in 2 h 05 min) · weekly 30% (resets in 6 d 08 h) · read 40 s ago (session)`
 (on a narrow terminal the weekly countdown is shortened first). A reading older than
 `max_reading_age_minutes` is unknown, with one exception: a window that was at its level keeps the
-loop paused until it resets. Without a reading the line says why. With no worker or reviewer turn in
+loop paused until it resets or a newer reading shows a reset by hand. Without a reading the line says
+why. With no worker or reviewer turn in
 progress (for example while gates run) nothing can report, so it reads
 `limits: not measured, no session is running (last: 5-hour 33%, 6 min ago)`, followed by the probe's
 failure when it had one. It reads `limits: unknown (…)` while a session should be reporting, and
