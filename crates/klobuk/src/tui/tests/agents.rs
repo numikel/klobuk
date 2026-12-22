@@ -76,7 +76,7 @@ fn agents_rows_follow_the_mockup_at_120_columns() {
     );
     assert_eq!(
         words(&agents_row(&t, "asf-30")),
-        "◆ asf-30 reviewer reviewing serve: reload config · opus · r1 $0.21 / $10 ░░░░░░░░░░ 1 min 3 s ago",
+        "◆ asf-30 reviewer reviewing asf-28 · opus · round 1 $0.21 / $10 ░░░░░░░░░░ 1 min 3 s ago",
         "{t}"
     );
     let header = t.lines().find(|l| l.contains("last activity")).unwrap();
@@ -94,8 +94,10 @@ fn agents_rows_fit_100_columns_and_cut_the_task_with_an_ellipsis() {
     for line in t.lines() {
         assert!(text_width(line) <= 100, "{line:?}");
     }
+    let worker = agents_row(&t, "asf-29");
+    assert!(worker.contains('…'), "{worker:?}");
     let reviewer = agents_row(&t, "asf-30");
-    assert!(reviewer.contains('…'), "{reviewer:?}");
+    assert!(reviewer.contains("asf-28 · opus · round 1"), "{reviewer:?}");
     assert!(reviewer.trim_end().ends_with("3 s ago"), "{reviewer:?}");
     let asking = words(&agents_row(&t, "asf-27"));
     assert!(
@@ -229,7 +231,7 @@ fn the_reviewer_without_a_known_round_shows_task_and_model_only() {
     s.events.retain(|e| e.kind != "merge.review_started");
     let t = render_to_text(&agents_app(s), 120, 30);
     let row = words(&agents_row(&t, "asf-30"));
-    assert!(row.contains("serve: reload config · opus $0.21"), "{row}");
+    assert!(row.contains("asf-28 · opus $0.21"), "{row}");
 }
 
 #[test]
@@ -287,7 +289,9 @@ fn the_title_of_a_reviewer_uses_the_review_session_name() {
     a.set_pane_preview(id("asf-30"), pane_text(2));
     let t = render_to_text(&a, 120, 30);
     assert!(
-        t.contains("pane preview · asf-30 · review-asf-28-serve-reload-config · live"),
+        t.contains(
+            "pane preview · asf-30 · asf-28 · opus · round 1 · review-asf-28-serve-reload-config · live"
+        ),
         "{t}"
     );
 }

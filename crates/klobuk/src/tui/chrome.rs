@@ -196,7 +196,9 @@ fn tab_bar(app: &App) -> Tabs<'static> {
 
 /// The one-line banner naming the oldest thing that needs the human, cut to `width` with
 /// ` (+K more)` always kept.
-fn banner_line(needs: &[Need], width: usize, theme: &Theme) -> Line<'static> {
+fn banner_line(snap: &Snapshot, width: usize, theme: &Theme) -> Line<'static> {
+    let needs = &snap.needs_you;
+    let name = |n: &Need| snap.id_label(&n.issue);
     let more = needs.len().saturating_sub(1);
     let suffix = if more > 0 {
         format!(" (+{more} more)")
@@ -209,15 +211,15 @@ fn banner_line(needs: &[Need], width: usize, theme: &Theme) -> Line<'static> {
         Some(n) if n.source == NeedSource::BlockedRun => trunc(
             &format!(
                 "{mark} {} is waiting for your answer · a answer · f focus pane",
-                n.issue
+                name(n)
             ),
             room,
         ),
         Some(n) => {
             let prefix = match n.source {
-                NeedSource::Question(_) => format!("{mark} {} asks: ", n.issue),
-                NeedSource::Reply(_) => format!("{mark} {} waits for your reply: ", n.issue),
-                _ => format!("{mark} {} {}: ", n.issue, n.label),
+                NeedSource::Question(_) => format!("{mark} {} asks: ", name(n)),
+                NeedSource::Reply(_) => format!("{mark} {} waits for your reply: ", name(n)),
+                _ => format!("{mark} {} {}: ", name(n), n.label),
             };
             let left = room.saturating_sub(super::snapshot::text_width(&prefix)).max(1);
             format!("{prefix}{}", trunc(&n.text, left))
@@ -325,7 +327,7 @@ fn banner(snap: &Snapshot, width: usize, theme: &Theme) -> Line<'static> {
             trunc(&format!("{} {notice}", Mark::Needs.glyph()), width),
             theme.warn(),
         ),
-        _ => banner_line(&snap.needs_you, width, theme),
+        _ => banner_line(snap, width, theme),
     }
 }
 

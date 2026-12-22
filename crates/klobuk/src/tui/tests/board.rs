@@ -277,7 +277,7 @@ fn a_review_is_listed_under_the_epic_of_the_task_it_reviews_but_does_not_count_f
     let t = render_to_text(&board_app(s), 100, 30);
     assert!(!t.contains("No epic"), "{t}");
     assert!(line_with(&t, "▾ asf-1").contains("0/1"), "{t}");
-    row(&t, "asf-3");
+    line_with(&t, "asf-3 (review of asf-2)");
 }
 
 #[test]

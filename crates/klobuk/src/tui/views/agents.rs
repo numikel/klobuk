@@ -212,16 +212,13 @@ fn entry<'a>(snap: &'a Snapshot, run: &'a Run) -> Entry<'a> {
         s => s.to_string(),
     };
     let own = issue.map_or("(issue not found)", |i| i.title.as_str());
-    let task = if reviewer {
-        let link = snap.review_of.get(&run.issue_id);
-        let reviewed = link
-            .and_then(|l| snap.issue(&l.reviews))
-            .map_or(own, |i| i.title.as_str());
-        let mut task = format!("{reviewed} · {}", snap.review_model);
-        if let Some(round) = link.and_then(|l| l.round) {
-            task.push_str(&format!(" · r{round}"));
-        }
-        task
+    let reviewing = if reviewer {
+        snap.reviewer_text(&run.issue_id)
+    } else {
+        String::new()
+    };
+    let task = if !reviewing.is_empty() {
+        reviewing
     } else if let Some(n) = stopped {
         format!("{} · a reply: {own}", n.text)
     } else {
@@ -418,12 +415,17 @@ fn preview(frame: &mut Frame, area: Rect, snap: &Snapshot, entry: &Entry, theme:
                 return session_name(id.as_str(), title);
             }
             // `worker::start_review` names the session after the REVIEWED issue, not the review issue.
-            let reviewed = snap.review_of.get(id).map_or(id, |l| &l.reviews);
+            let reviewed = snap.reviewed(id).unwrap_or(id);
             let title = snap.issue(reviewed).map_or("", |i| i.title.as_str());
             session_name(&format!("review-{reviewed}"), title)
         });
+    // a reviewer's title line says what its row says, ahead of the session name
+    let of = match snap.reviewed(id) {
+        Some(_) => format!("{} · ", entry.task),
+        None => String::new(),
+    };
     let title = trunc(
-        &format!(" pane preview · {id} · {name} · live "),
+        &format!(" pane preview · {id} · {of}{name} · live "),
         area.width.saturating_sub(4) as usize,
     );
     let block = Block::bordered().title(Span::styled(title, theme.bold()));

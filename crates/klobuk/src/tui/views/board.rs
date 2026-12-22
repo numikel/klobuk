@@ -997,7 +997,17 @@ fn card_lines(
 ) -> Vec<Line<'static>> {
     let mark = issue_mark(snap, issue);
     let text = width.saturating_sub(1).max(1);
-    let wrapped = wrap_text(&issue.title, text);
+    // a review issue names what it reviews: after the id when the column holds both, else in front
+    // of the title, where it wraps
+    let room = width.saturating_sub(3);
+    let name = snap.id_label(&issue.id);
+    let (name, title) = match snap.reviewed(&issue.id) {
+        Some(of) if text_width(&name) > room => {
+            (issue.id.to_string(), format!("(review of {of}) {}", issue.title))
+        }
+        _ => (name, issue.title.clone()),
+    };
+    let wrapped = wrap_text(&title, text);
     let second = if wrapped.len() > 2 {
         trunc(&wrapped[1..].join(" "), text)
     } else {
@@ -1013,7 +1023,7 @@ fn card_lines(
             Span::raw(if selected { "▸" } else { " " }),
             Span::styled(mark.glyph(), theme.mark(mark)),
             Span::raw(" "),
-            Span::styled(trunc(issue.id.as_str(), width.saturating_sub(3)), theme.bold()),
+            Span::styled(trunc(&name, room), theme.bold()),
         ]),
         Line::styled(
             format!(" {}", trunc(wrapped.first().map_or("", String::as_str), text)),
@@ -1280,11 +1290,16 @@ fn issue_line(
         } else {
             Style::default()
         };
+    // a review issue names what it reviews; the title of its row gives up the columns
+    let name = snap.id_label(&i.id);
+    let name_w = id_w.max(text_width(&name));
+    let avail = avail.saturating_sub(name_w - id_w).max(8);
+    let dep_title_w = dep_title_w.saturating_sub(name_w - id_w).max(4);
     let mut spans = vec![
         Span::raw(format!("   {} ", if selected { "▸" } else { " " })),
         Span::styled(mark.glyph(), theme.mark(mark)),
         Span::raw(" "),
-        Span::styled(fit(i.id.as_str(), id_w), theme.bold()),
+        Span::styled(fit(&name, name_w), theme.bold()),
         Span::raw("  "),
         Span::styled(fit(&label, LABEL_W), label_style),
         Span::raw(" "),
@@ -1354,6 +1369,14 @@ fn detail_lines(snap: &Snapshot, id: &IssueId, width: usize, theme: &Theme) -> V
     }
     out.push(Line::from(head));
     out.extend(wrap_text(&i.title, width).into_iter().map(Line::from));
+    if let Some(of) = snap.reviewed(&i.id) {
+        let title = snap.issue(of).map_or("(issue not found)", |x| x.title.as_str());
+        out.extend(field(
+            "Reviews",
+            wrap_text(&format!("{of} · {title}"), width.saturating_sub(FIELD_W)),
+            theme,
+        ));
+    }
 
     if i.kind == IssueType::Epic {
         out.extend(cost_lines(snap, &i.id, theme));

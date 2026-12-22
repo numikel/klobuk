@@ -67,7 +67,7 @@ pub struct RunRow {
     pub reviewer: bool,
     /// The run state, or `review` for a reviewer.
     pub state: String,
-    /// The issue title, or `<model> · round N` for a reviewer.
+    /// The issue title, or `<reviewed id> · <model> · round N` for a reviewer.
     pub title: String,
     pub cost: f64,
     pub budget: Option<f64>,
@@ -216,11 +216,14 @@ pub fn running(snap: &Snapshot) -> Vec<RunRow> {
         .map(|r| {
             let issue = snap.issue(&r.issue_id);
             let reviewer = issue.is_some_and(|i| i.kind == IssueType::Review);
-            let title = if reviewer {
-                reviewer_title(snap, &r.issue_id, issue)
+            let mut title = if reviewer {
+                snap.reviewer_text(&r.issue_id)
             } else {
-                issue.map(|i| i.title.clone()).unwrap_or_default()
+                String::new()
             };
+            if title.is_empty() {
+                title = issue.map(|i| i.title.clone()).unwrap_or_default();
+            }
             RunRow {
                 issue: r.issue_id.clone(),
                 reviewer,
@@ -241,23 +244,6 @@ pub fn running(snap: &Snapshot) -> Vec<RunRow> {
             }
         })
         .collect()
-}
-
-/// `opus · round 1`: the review model and the round the merge queue started for the reviewed issue.
-fn reviewer_title(snap: &Snapshot, review: &IssueId, issue: Option<&Issue>) -> String {
-    let round = snap.review_of.get(review).and_then(|l| l.round);
-    let mut parts = Vec::new();
-    if !snap.review_model.is_empty() {
-        parts.push(snap.review_model.clone());
-    }
-    if let Some(n) = round {
-        parts.push(format!("round {n}"));
-    }
-    if parts.is_empty() {
-        issue.map(|i| i.title.clone()).unwrap_or_default()
-    } else {
-        parts.join(" · ")
-    }
 }
 
 /// The UP NEXT line: how many `ready` + `backlog` tasks there are, the first few ids and, when they
@@ -627,13 +613,19 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         } else {
             (format!("  {}", age(&snap.now, &n.since)), Style::default())
         };
+        // a review issue names what it reviews; the text of the row gives up the columns
+        let name = snap.id_label(&n.issue);
+        let name_w = id_w.max(text_width(&name));
         lines.push(
             Line::from(vec![
                 Span::raw(format!(" {}", select_marker(i))),
                 Span::styled(format!("{} ", mark.glyph()), theme.mark(mark)),
-                Span::styled(format!("{}  ", fit(n.issue.as_str(), id_w)), theme.bold()),
+                Span::styled(format!("{}  ", fit(&name, name_w)), theme.bold()),
                 Span::raw(fit(&n.label, 15)),
-                Span::raw(format!("{}  ", fit(&n.text, text_w))),
+                Span::raw(format!(
+                    "{}  ",
+                    fit(&n.text, text_w.saturating_sub(name_w - id_w).max(8))
+                )),
                 Span::styled(fit(&waited, AGE_W), waited_style),
                 Span::styled(n.act.hint(), theme.key()),
             ])

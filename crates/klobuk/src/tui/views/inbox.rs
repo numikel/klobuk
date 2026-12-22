@@ -604,9 +604,9 @@ fn hint_line(parts: &[Part], cols: &Cols, theme: &Theme) -> Line<'static> {
     under_line(spans, cols)
 }
 
-fn id_width(rows: &[Row]) -> usize {
+fn id_width(snap: &Snapshot, rows: &[Row]) -> usize {
     rows.iter()
-        .map(|r| text_width(r.issue().as_str()))
+        .map(|r| text_width(&snap.id_label(r.issue())))
         .max()
         .unwrap_or(0)
         .max(6)
@@ -625,7 +625,12 @@ fn need_lines(
     let mut lines = vec![head_line(
         selected,
         Mark::Needs,
-        (need.issue.as_str(), need_kind(need), &since, &summary.title),
+        (
+            &snap.id_label(&need.issue),
+            need_kind(need),
+            &since,
+            &summary.title,
+        ),
         cols,
         theme,
     )];
@@ -641,7 +646,7 @@ fn comment_line(snap: &Snapshot, c: &Comment, selected: bool, cols: &Cols, theme
         selected,
         info_mark(c),
         (
-            c.issue_id.as_str(),
+            &snap.id_label(&c.issue_id),
             &info_kind(c),
             &age(&snap.now, &c.created_at),
             &info_text(c),
@@ -672,7 +677,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         return;
     }
     let rows = rows_in(snap, state);
-    let cols = Cols::new(width, id_width(&rows));
+    let cols = Cols::new(width, id_width(snap, &rows));
     let selected = selected(snap, state);
     let mut lines: Vec<Line<'static>> = Vec::new();
     // the lines of the selected item, so it can be highlighted and kept on screen

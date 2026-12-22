@@ -871,7 +871,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         .max(ISSUE_MIN);
     let items: Vec<ListItem> = rows
         .iter()
-        .map(|e| ListItem::new(row_line(e, issue_w, area.width as usize, theme)))
+        .map(|e| ListItem::new(row_line(snap, e, issue_w, area.width as usize, theme)))
         .collect();
     let at = state.selected.min(rows.len() - 1);
     let mut list_state = ListState::default();
@@ -902,8 +902,10 @@ fn header(state: &State, shown: usize, total: usize, theme: &Theme) -> Line<'sta
 }
 
 /// One row, cut to `width` display columns.
-fn row_line(e: &Entry, issue_w: usize, width: usize, theme: &Theme) -> Line<'static> {
-    let issue = e.issue.as_ref().map(ToString::to_string).unwrap_or_default();
+fn row_line(snap: &Snapshot, e: &Entry, issue_w: usize, width: usize, theme: &Theme) -> Line<'static> {
+    let issue = e.issue.as_ref().map(|i| snap.id_label(i)).unwrap_or_default();
+    // only the row of a review issue is wider than the column; its sentence gives up the room
+    let issue_w = issue_w.max(text_width(&issue));
     let glyph_w = if e.sym == Sym::None { 0 } else { 2 };
     let room = width.saturating_sub(LEAD + issue_w + 2 + glyph_w);
     let sentence = e.sentence();

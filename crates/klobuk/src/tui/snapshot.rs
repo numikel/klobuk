@@ -366,6 +366,35 @@ impl Snapshot {
         }
     }
 
+    /// The issue that the review issue `id` reviews; `None` for any other issue.
+    pub fn reviewed(&self, id: &IssueId) -> Option<&IssueId> {
+        self.review_of.get(id).map(|l| &l.reviews)
+    }
+
+    /// `asf-31 (review of asf-24)` for a review issue, the plain id for any other: how a list names
+    /// an issue.
+    pub fn id_label(&self, id: &IssueId) -> String {
+        match self.reviewed(id) {
+            Some(of) => format!("{id} (review of {of})"),
+            None => id.to_string(),
+        }
+    }
+
+    /// `asf-24 · opus · round 1`, what a reviewer's row reads: the reviewed issue comes first, so a
+    /// cut row still names it. Parts that are unknown are left out.
+    pub fn reviewer_text(&self, review: &IssueId) -> String {
+        let link = self.review_of.get(review);
+        [
+            link.map(|l| l.reviews.to_string()),
+            Some(self.review_model.clone()).filter(|m| !m.is_empty()),
+            link.and_then(|l| l.round).map(|n| format!("round {n}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
+
     pub fn issue(&self, id: &IssueId) -> Option<&Issue> {
         self.issues.iter().find(|i| &i.id == id)
     }
