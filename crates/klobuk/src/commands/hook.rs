@@ -6,8 +6,10 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use globset::{Glob, GlobSetBuilder};
+use klobuk_core::config::Questions;
 use klobuk_core::redact::redact_home_paths;
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED};
 use klobuk_core::*;
@@ -18,8 +20,9 @@ use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
 use crate::tui::snapshot::unanswered_questions;
 use crate::worker::{
-    dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, dialog_record, klobuk_cmd, note_alive,
-    open_dialog_questions, DialogRecord, COST_OFFSET, DIALOG_RETURNED, REOPENING,
+    answer_of, delivered_answers, dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, dialog_record,
+    grant_scope, held_ids_asking, held_questions, hold_mark, hold_release, klobuk_cmd, mark_waiting,
+    note_alive, open_dialog_questions, DialogRecord, COST_OFFSET, DIALOG_RETURNED, HELD, REOPENING,
 };
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
@@ -90,7 +93,10 @@ fn inner(cli: &Cli, cmd: &HookCmd) -> Result<String, AppError> {
     note_alive(&ctx.root, &run);
     let dialog = input.get("tool_name").and_then(Value::as_str) == Some("AskUserQuestion");
     match cmd {
-        HookCmd::PreTool if dialog => record_dialog(&ctx, &run, &input).map(|()| String::new()),
+        HookCmd::PreTool if dialog => match ctx.config.worker.questions {
+            Questions::Dialog => record_dialog(&ctx, &run, &input, false).map(|_| String::new()),
+            Questions::Klobuk => ask_in_klobuk(&ctx, &run, &input),
+        },
         HookCmd::PreTool => pre_tool(&ctx, &run, &input),
         HookCmd::PostTool => {
             if dialog {
@@ -293,17 +299,30 @@ fn question_body(q: &Value) -> Option<String> {
 
 /// One QUESTION to the human per question of the dialog that is about to open. An open record of the
 /// same question is closed: one the worker posted by hand, or one of an earlier dialog that ended
-/// without an answer. The new record carries the question on.
-fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
+/// without an answer. The new record carries the question on. With `held` (klobuk asks, no dialog) a
+/// record of the very same question whose answer no session has got is taken over instead, so a
+/// question asked again after a lost session is not open twice and finds its answer. Returns the
+/// id and the text of each.
+fn record_dialog(ctx: &Ctx, run: &Run, input: &Value, held: bool) -> Result<Vec<(i64, String)>, AppError> {
     let Some(questions) = input.pointer("/tool_input/questions").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let author = format!("agent:{}", run.issue_id);
     let mut recorded = Vec::new();
+    let mut asked_ids = Vec::new();
     for q in questions {
         let (Some(text), Some(body)) = (q["question"].as_str(), question_body(q)) else {
             continue;
         };
+        if held {
+            if let Some(id) =
+                taken_over(ctx, &run.issue_id, q)?.filter(|id| !asked_ids.iter().any(|(i, _)| i == id))
+            {
+                asked_ids.push((id, text.to_string()));
+                recorded.push(json!({ "id": id, "text": text, "ask": q }));
+                continue;
+            }
+        }
         let before = ctx.store.comments(&run.issue_id)?;
         let open = unanswered_questions(&before);
         let earlier = dialog_ids_asking(ctx, &run.issue_id, text)?;
@@ -334,20 +353,170 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             // bookkeeping, nothing to type into the pane
             note_sent(ctx, run, closed.id)?;
         }
-        recorded.push(json!({ "id": asked.id, "text": text }));
+        asked_ids.push((asked.id, text.to_string()));
+        recorded.push(if held {
+            json!({ "id": asked.id, "text": text, "ask": q })
+        } else {
+            json!({ "id": asked.id, "text": text })
+        });
+    }
+    let mut payload = json!({ "tool_use_id": input["tool_use_id"], "questions": recorded });
+    if held {
+        payload["mode"] = HELD.into();
+        // before the event: the loop must never see held questions without a waiting hook
+        hold_mark(&ctx.root, run);
     }
     ctx.store.append_event(&NewEvent {
         kind: DIALOG_ASKED.into(),
         issue_id: Some(run.issue_id.clone()),
         run_id: Some(run.id.clone()),
         actor: Some("hook".into()),
-        payload: json!({ "tool_use_id": input["tool_use_id"], "questions": recorded }),
+        payload,
     })?;
+    Ok(asked_ids)
+}
+
+/// The record of exactly the question `q` that klobuk held on `id` and whose answer no session has got.
+fn taken_over(ctx: &Ctx, id: &IssueId, q: &Value) -> Result<Option<i64>, AppError> {
+    let comments = ctx.store.comments(id)?;
+    let delivered = delivered_answers(&ctx.store, id)?;
+    let open = unanswered_questions(&comments);
+    Ok(held_ids_asking(ctx, id, q)?
+        .into_iter()
+        .rev()
+        .find(|c| match answer_of(&comments, *c) {
+            Some(a) => !delivered.contains(&a.id),
+            None => open.contains(c),
+        }))
+}
+
+/// How often the waiting hook looks for the answers, renews its mark and notes that the session lives.
+const ASK_POLL: Duration = Duration::from_millis(500);
+const ASK_MARK_EVERY: Duration = Duration::from_secs(5);
+const ASK_SEEN_EVERY: Duration = Duration::from_secs(30);
+/// Replaces the milliseconds of a minute of `question_wait_minutes`, so a test need not wait minutes.
+const ENV_TEST_MINUTE_MS: &str = "KLOBUK_TEST_MINUTE_MS";
+
+/// `[worker] questions = "klobuk"`: records the questions, waits until each has an ANSWER in the store
+/// and hands the answers back as the input of the tool, which then draws no window. Nothing of the
+/// pane or of the runtime is asked. No transaction is held while it waits.
+fn ask_in_klobuk(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
+    let asked = record_dialog(ctx, run, input, true)?;
+    let Some((newest, _)) = asked.last() else {
+        return Ok(String::new());
+    };
+    let minutes = ctx.config.worker.question_wait_minutes;
+    let minute = std::env::var(ENV_TEST_MINUTE_MS)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60_000);
+    let limit = (minutes > 0).then(|| Duration::from_millis(minutes.saturating_mul(minute)));
+    let started = Instant::now();
+    let (mut marked, mut seen) = (started, started);
+    let mut waiting = false;
+    let answers = loop {
+        // a store that is busy or briefly unreadable must not end the wait: that would draw the window
+        match look_for_answers(ctx, run, &asked) {
+            Ok(Some(answers)) => break Some(answers),
+            Ok(None) if !waiting => match mark_waiting(&ctx.store, run, *newest) {
+                Ok(_) => waiting = true,
+                Err(e) => eprintln!("klobuk hook: {} (retried)", e.message),
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("klobuk hook: {} (retried)", e.message),
+        }
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            break None;
+        }
+        if marked.elapsed() >= ASK_MARK_EVERY {
+            marked = Instant::now();
+            hold_mark(&ctx.root, run);
+            note_alive(&ctx.root, run);
+        }
+        if seen.elapsed() >= ASK_SEEN_EVERY {
+            seen = Instant::now();
+            let patch = RunPatch {
+                last_seen_at: Some(now_rfc3339()),
+                ..RunPatch::default()
+            };
+            if let Err(e) = ctx.store.update_run(&run.id, &patch) {
+                eprintln!("klobuk hook: {e} (retried)");
+            }
+        }
+        std::thread::sleep(ASK_POLL);
+    };
+    ctx.store.append_event(&NewEvent {
+        kind: DIALOG_RETURNED.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some("hook".into()),
+        payload: json!({ "tool_use_id": input["tool_use_id"] }),
+    })?;
+    let Some(answers) = answers else {
+        hold_release(&ctx.root, run);
+        return Ok(deny(&format!(
+            "klobuk: the owner has not answered within {minutes} min. The questions stay open, and klobuk sends you the answers when they are there. Commit what you have (explicit paths), do not ask again and end your turn now."
+        )));
+    };
+    let mut tool_input = input["tool_input"].clone();
+    let mut given = serde_json::Map::new();
+    for ((_, text), answer) in asked.iter().zip(&answers) {
+        grant_scope(&ctx.store, &run.issue_id, text, &answer.body)?;
+        note_sent(ctx, run, answer.id)?;
+        given.insert(text.clone(), Value::String(answer.body.clone()));
+    }
+    tool_input["answers"] = Value::Object(given);
+    // after `note_sent`: without the mark the loop types every answer no session has got
+    hold_release(&ctx.root, run);
+    let now = ctx.store.get_run(&run.id)?.unwrap_or_else(|| run.clone());
+    if now.state == RunState::Blocked {
+        ctx.store.update_run(
+            &run.id,
+            &RunPatch {
+                state: Some(RunState::Working),
+                exit_reason: Some("resumed after the owner answered".into()),
+                last_seen_at: Some(now_rfc3339()),
+                ..RunPatch::default()
+            },
+        )?;
+    }
+    mark_dialogs_read(ctx, run)?;
+    Ok(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": tool_input
+        }
+    })
+    .to_string())
+}
+
+/// The answer of every question of `asked`, in its order; `None` while one is missing.
+fn look_for_answers(ctx: &Ctx, run: &Run, asked: &[(i64, String)]) -> Result<Option<Vec<Comment>>, AppError> {
+    let comments = ctx.store.comments(&run.issue_id)?;
+    Ok(asked
+        .iter()
+        .map(|(id, _)| answer_of(&comments, *id).cloned())
+        .collect())
+}
+
+/// The read cursor is per issue: it moves only when no dialog question, of this call or of another
+/// one still pending, waits for the human.
+fn mark_dialogs_read(ctx: &Ctx, run: &Run) -> Result<(), AppError> {
+    let open = unanswered_questions(&ctx.store.comments(&run.issue_id)?);
+    if dialog_ids(ctx, &run.issue_id)?
+        .iter()
+        .all(|id| !open.contains(id))
+    {
+        ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+    }
     Ok(())
 }
 
 /// The owner interrupted the turn (Esc): a dialog that was open is closed without a choice.
 fn record_interrupt(ctx: &Ctx, run: &Run) -> Result<(), AppError> {
+    // Esc ends a waiting hook with it
+    hold_release(&ctx.root, run);
     if dialog_record(&ctx.store, run)? != DialogRecord::Open {
         return Ok(());
     }
@@ -403,9 +572,7 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
         };
         // the grant first: a record answered elsewhere meanwhile does not take it back
         let grant = dialog_grant(text, &chosen);
-        if let Some(globs) = &grant {
-            extend_scope(ctx, &run.issue_id, globs)?;
-        }
+        grant_scope(&ctx.store, &run.issue_id, text, &chosen)?;
         let comments = ctx.store.comments(&run.issue_id)?;
         if comments
             .iter()
@@ -438,16 +605,7 @@ fn record_answers(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             payload: json!({ "ids": unanswered }),
         })?;
     }
-    // the read cursor is per issue: it moves only when no dialog question, of this call or of another
-    // one still pending, waits for the human
-    let open = unanswered_questions(&ctx.store.comments(&run.issue_id)?);
-    if dialog_ids(ctx, &run.issue_id)?
-        .iter()
-        .all(|id| !open.contains(id))
-    {
-        ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
-    }
-    Ok(())
+    mark_dialogs_read(ctx, run)
 }
 
 fn note_sent(ctx: &Ctx, run: &Run, comment: i64) -> Result<(), AppError> {
@@ -458,27 +616,6 @@ fn note_sent(ctx: &Ctx, run: &Run, comment: i64) -> Result<(), AppError> {
         actor: Some("hook".into()),
         payload: json!({ "comment_id": comment }),
     })?;
-    Ok(())
-}
-
-fn extend_scope(ctx: &Ctx, id: &IssueId, globs: &[String]) -> Result<(), AppError> {
-    let issue = ctx
-        .store
-        .get_issue(id)?
-        .ok_or_else(|| AppError::not_found("issue of run"))?;
-    let mut scope = issue.file_scope;
-    for g in globs {
-        if !scope.contains(g) {
-            scope.push(g.clone());
-        }
-    }
-    ctx.store.update_issue(
-        id,
-        &IssuePatch {
-            file_scope: Some(scope),
-            ..IssuePatch::default()
-        },
-    )?;
     Ok(())
 }
 
@@ -574,7 +711,8 @@ fn stop(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         .get_issue(&run.issue_id)?
         .ok_or_else(|| AppError::not_found("issue of run"))?;
     // a worker that asked the human may stop: the factory shows it as waiting for the owner
-    let asked = owner_ask(run, &ctx.store.comments(&run.issue_id)?).is_some();
+    let asked = owner_ask(run, &ctx.store.comments(&run.issue_id)?).is_some()
+        || !held_questions(&ctx.store, run)?.is_empty();
     if asked
         || issue.status == Status::InReview
         || active

@@ -118,6 +118,18 @@ impl Repo {
     }
 }
 
+/// Sets `[worker] questions` of the repository at `root` to `mode` (`klobuk` or `dialog`).
+pub fn set_questions(root: &Path, mode: &str) {
+    let cfg = root.join(".factory/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("questions = "))
+        .expect("the config template sets `questions`");
+    let text = text.replace(line, &format!("questions = \"{mode}\""));
+    std::fs::write(&cfg, text).unwrap();
+}
+
 /// A `klobuk` command that runs in `cwd` and cannot see the real user: no worker variables, the
 /// private file pointed at a file under `root` that does not exist, and no account variables. So no
 /// test reads a real private file or watches the real account name; a test that needs either sets it

@@ -2,7 +2,8 @@ mod common;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use common::Repo;
 use klobuk_core::redact::redact_home_paths;
@@ -18,6 +19,8 @@ fn hook(cwd: &Path, event: &str, env: &[(&str, &str)], stdin: &serde_json::Value
         .env_remove("KLOBUK_ISSUE")
         // the usage reading lives next to the private file: never the real user's
         .env(common::ENV_PRIVATE_FILE, cwd.join("no-private-file.toml"))
+        // a hook that waits for an answer gives up in seconds, not after `question_wait_minutes`
+        .env("KLOBUK_TEST_MINUTE_MS", "100")
         .env("PATH", path_with_klobuk());
     for (k, v) in env {
         c.env(k, v);
@@ -694,6 +697,7 @@ fn dialog(questions: &[serde_json::Value], response: Option<serde_json::Value>) 
 }
 
 fn run_dialog(f: &Fixture, questions: &[serde_json::Value], response: Option<serde_json::Value>) {
+    common::set_questions(f.repo.path(), "dialog");
     let env = [
         ("KLOBUK_RUN", f.run_id.as_str()),
         ("KLOBUK_ISSUE", f.issue.as_str()),
@@ -968,6 +972,7 @@ fn the_unanswered_question_of_a_two_question_dialog_is_closed() {
 #[test]
 fn two_dialogs_pending_at_once_are_each_answered() {
     let f = fixture(None);
+    common::set_questions(f.repo.path(), "dialog");
     let env = [
         ("KLOBUK_RUN", f.run_id.as_str()),
         ("KLOBUK_ISSUE", f.issue.as_str()),
@@ -1270,6 +1275,7 @@ fn a_stop_with_a_running_task_stays_silent_while_the_human_is_asked() {
 // ---- a question asked again (asf-307) -------------------------------------------------------------
 
 fn call(f: &Fixture, event: &str, id: &str, q: serde_json::Value, answers: Option<serde_json::Value>) {
+    common::set_questions(f.repo.path(), "dialog");
     let mut v = dialog(&[q], answers.map(|a| serde_json::json!({ "answers": a })));
     v["tool_use_id"] = id.into();
     let env = [
@@ -1355,4 +1361,216 @@ fn another_worktree_is_no_main_checkout_when_the_config_spells_the_directory_wit
     )));
     let other = f.repo.path().join(".worktrees").join("asf-2").join("x.rs");
     assert!(refusal(&f, &other).contains("the only place you may write"));
+}
+
+// ---- `[worker] questions = "klobuk"`: the hook waits for the answers in the store (asf-319) ----------
+
+/// Every wait of these tests ends long before this; it only keeps a broken hook from hanging them.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+/// Starts the `PreToolUse` hook of a dialog and leaves it running. `minute_ms` is how long a minute of
+/// `question_wait_minutes` lasts.
+fn spawn_ask(f: &Fixture, questions: &[serde_json::Value], minute_ms: &str) -> Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_klobuk"));
+    c.args(["hook", "pre-tool"])
+        .current_dir(&f.wt)
+        .env_remove("KLOBUK_ISSUE")
+        .env("KLOBUK_RUN", &f.run_id)
+        .env(common::ENV_PRIVATE_FILE, f.wt.join("no-private-file.toml"))
+        .env("KLOBUK_TEST_MINUTE_MS", minute_ms)
+        .env("PATH", path_with_klobuk())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let input = dialog(questions, None).to_string();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child
+}
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < PATIENCE, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The recorded questions, once the hook waits on them.
+fn waiting_for(f: &Fixture, count: usize) -> Vec<Comment> {
+    until("the hook to wait", || {
+        of_kind(f, CommentType::Question).len() == count && run_of(f).state == RunState::Blocked
+    });
+    of_kind(f, CommentType::Question)
+}
+
+fn answer(f: &Fixture, question: i64, body: &str) {
+    let q = question.to_string();
+    f.repo.ok(&[
+        "--lane",
+        "human",
+        "issue",
+        "comment",
+        "asf-1",
+        "--type",
+        "ANSWER",
+        "--reply-to",
+        &q,
+        "--body",
+        body,
+    ]);
+}
+
+/// What the hook printed, once it has ended.
+fn decision(mut child: Child) -> serde_json::Value {
+    until("the hook to end", || child.try_wait().unwrap().is_some());
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(text.trim()).expect("a JSON decision")
+}
+
+/// The answers of an `allow` decision, checked for the documented form.
+fn answers_of(v: &serde_json::Value, questions: &[serde_json::Value]) -> serde_json::Value {
+    let out = &v["hookSpecificOutput"];
+    assert_eq!(out["hookEventName"], "PreToolUse");
+    assert_eq!(out["permissionDecision"], "allow");
+    assert_eq!(out["updatedInput"]["questions"], serde_json::json!(questions));
+    out["updatedInput"]["answers"].clone()
+}
+
+#[test]
+fn a_question_waits_for_the_answer_in_the_store_and_returns_it() {
+    let f = fixture(None);
+    let child = spawn_ask(&f, &[drink()], "60000");
+    let asked = waiting_for(&f, 1);
+    assert!(asked[0].body.contains("hot leaves"), "{}", asked[0].body);
+    answer(&f, asked[0].id, "Tea");
+    let v = decision(child);
+    assert_eq!(
+        answers_of(&v, &[drink()]),
+        serde_json::json!({ "Which drink?": "Tea" })
+    );
+    assert_eq!(run_of(&f).state, RunState::Working);
+    assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
+}
+
+#[test]
+fn several_questions_are_returned_together_with_a_multi_choice_and_a_typed_text() {
+    let f = fixture(None);
+    let mut size = question("Which size?", &[("Small", "one cup"), ("Large", "two cups")]);
+    size["multiSelect"] = true.into();
+    let asked_now = [drink(), size];
+    let mut child = spawn_ask(&f, &asked_now, "60000");
+    let asked = waiting_for(&f, 2);
+    let typed = "zażółć \"quoted\" $HOME `x`\nsecond line";
+    answer(&f, asked[0].id, typed);
+    // one answer of two hands nothing over
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the hook ended with one answer of two"
+    );
+    answer(&f, asked[1].id, "Small, Large");
+    let v = decision(child);
+    assert_eq!(
+        answers_of(&v, &asked_now),
+        serde_json::json!({ "Which drink?": typed, "Which size?": "Small, Large" })
+    );
+}
+
+#[test]
+fn a_granted_scope_request_is_in_the_scope_when_the_answer_returns() {
+    let f = fixture(None);
+    let child = spawn_ask(&f, &[scope_question()], "60000");
+    let asked = waiting_for(&f, 1);
+    answer(&f, asked[0].id, "Grant docs/a.md");
+    let v = decision(child);
+    let answers = answers_of(&v, &[scope_question()]);
+    assert_eq!(
+        answers["SCOPE: docs/a.md because the page is there"],
+        "Grant docs/a.md"
+    );
+    assert_eq!(scope_of(&f), ["src/**", "docs/a.md"]);
+}
+
+#[test]
+fn after_the_wait_the_worker_is_told_to_end_and_the_question_stays_open() {
+    let f = fixture(None);
+    // 60 minutes of 10 ms
+    let v = decision(spawn_ask(&f, &[drink()], "10"));
+    let out = &v["hookSpecificOutput"];
+    assert_eq!(out["permissionDecision"], "deny");
+    let reason = out["permissionDecisionReason"].as_str().unwrap();
+    for part in [
+        "60 min",
+        "stay open",
+        "Commit",
+        "do not ask again",
+        "end your turn",
+    ] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
+    assert!(of_kind(&f, CommentType::Answer).is_empty());
+    assert_eq!(run_of(&f).state, RunState::Blocked);
+    // and the stop hook lets the turn end
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    let stop = serde_json::json!({ "hook_event_name": "Stop", "stop_hook_active": false });
+    let (_, out, _) = hook(&f.wt, "stop", &env, &stop);
+    assert_eq!(out, "", "a worker that waits may stop");
+}
+
+#[test]
+fn a_question_asked_again_after_a_lost_session_takes_over_the_open_record() {
+    let f = fixture(None);
+    let mut lost = spawn_ask(&f, &[drink()], "60000");
+    let first = waiting_for(&f, 1);
+    lost.kill().unwrap();
+    lost.wait().unwrap();
+    let again = spawn_ask(&f, &[drink()], "60000");
+    until("the second hook to record its call", || {
+        let events = store(&f).events_since(0, 200).unwrap();
+        events.iter().filter(|e| e.kind == "dialog.asked").count() == 2
+    });
+    assert_eq!(
+        of_kind(&f, CommentType::Question).len(),
+        1,
+        "no second open record"
+    );
+    answer(&f, first[0].id, "Tea");
+    assert_eq!(answers_of(&decision(again), &[drink()])["Which drink?"], "Tea");
+}
+
+#[test]
+fn an_answer_given_while_the_session_was_lost_is_returned_at_once() {
+    let f = fixture(None);
+    let mut lost = spawn_ask(&f, &[drink()], "60000");
+    let first = waiting_for(&f, 1);
+    lost.kill().unwrap();
+    lost.wait().unwrap();
+    answer(&f, first[0].id, "Coffee");
+    let v = decision(spawn_ask(&f, &[drink()], "60000"));
+    assert_eq!(answers_of(&v, &[drink()])["Which drink?"], "Coffee");
+    assert_eq!(of_kind(&f, CommentType::Question).len(), 1);
+    // once delivered, the same question is a new one
+    let next = spawn_ask(&f, &[drink()], "60000");
+    let asked = waiting_for(&f, 2);
+    answer(&f, asked[1].id, "Tea");
+    assert_eq!(answers_of(&decision(next), &[drink()])["Which drink?"], "Tea");
+}
+
+#[test]
+fn a_switch_to_dialog_holds_for_a_session_that_already_runs() {
+    let f = fixture(None);
+    let child = spawn_ask(&f, &[drink()], "60000");
+    let asked = waiting_for(&f, 1);
+    answer(&f, asked[0].id, "Tea");
+    decision(child);
+    common::set_questions(f.repo.path(), "dialog");
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    let (code, out, _) = hook(&f.wt, "pre-tool", &env, &dialog(&[drink()], None));
+    assert_eq!(
+        (code, out.as_str()),
+        (0, ""),
+        "no decision: Claude Code draws its window"
+    );
 }

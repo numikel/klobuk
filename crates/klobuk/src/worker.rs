@@ -3,7 +3,7 @@
 //! Completion is never inferred from the agent's screen state: a run is verified only after the
 //! worker ran `klobuk issue finish` (issue `in-review`), and only the orchestrator decides `succeeded`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -330,6 +330,167 @@ fn shows_question_dialog(screen: &str) -> bool {
         || (bottom.contains("submit answers") && matches!(dialog_step(screen), DialogStep::Review { .. }))
 }
 
+/// `mode` of a [`DIALOG_ASKED`] event whose questions klobuk holds itself (`[worker] questions`):
+/// no window is drawn and the hook waits for the answers in the store. Its questions also keep what was
+/// asked, under `ask`.
+pub(crate) const HELD: &str = "klobuk";
+
+/// A waiting hook writes its mark every few seconds; an older one is of a hook that is gone.
+const HELD_FRESH_S: i64 = 60;
+
+/// One question klobuk holds for a run whose answer the session has not got yet.
+pub(crate) struct HeldQuestion {
+    pub id: i64,
+    pub text: String,
+    pub answer: Option<Comment>,
+}
+
+/// The newest ANSWER to `id` from the owner or the orchestrator: an agent cannot answer for them.
+pub(crate) fn answer_of(comments: &[Comment], id: i64) -> Option<&Comment> {
+    comments
+        .iter()
+        .filter(|c| c.kind == CommentType::Answer && c.reply_to == Some(id))
+        .filter(|c| c.author == LANE_HUMAN || c.author == LANE_ORCHESTRATOR)
+        .max_by_key(|c| c.id)
+}
+
+/// The ids of the answers that went to a session, or could not.
+pub(crate) fn delivered_answers(store: &impl IssueStore, id: &IssueId) -> Result<BTreeSet<i64>, AppError> {
+    Ok(events_in(store, id, &[ANSWER_SENT, ANSWER_UNSENT])?
+        .iter()
+        .filter_map(|e| e.payload["comment_id"].as_i64())
+        .collect())
+}
+
+/// The questions klobuk holds for `run` that its session has no answer to, answered in the store or
+/// not. One the owner interrupted (Esc) is left to the ordinary wait for an open QUESTION.
+pub(crate) fn held_questions(store: &impl IssueStore, run: &Run) -> Result<Vec<HeldQuestion>, AppError> {
+    // most runs never asked: no scan of the events for them
+    if store.last_run_event(&run.id, DIALOG_ASKED)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let events = events_in(store, &run.issue_id, &[DIALOG_ASKED, DIALOG_CLOSED])?;
+    let interrupted: BTreeSet<i64> = events
+        .iter()
+        .filter(|e| e.kind == DIALOG_CLOSED && e.payload["interrupted"] == true)
+        .flat_map(|e| e.payload["ids"].as_array().into_iter().flatten())
+        .filter_map(serde_json::Value::as_i64)
+        .collect();
+    let asked: BTreeMap<i64, String> = events
+        .iter()
+        .filter(|e| e.kind == DIALOG_ASKED && e.run_id.as_ref() == Some(&run.id))
+        .filter(|e| e.payload["mode"] == HELD)
+        .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
+        .filter_map(|q| Some((q["id"].as_i64()?, q["text"].as_str()?.to_string())))
+        .filter(|(id, _)| !interrupted.contains(id))
+        .collect();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let comments = store.comments(&run.issue_id)?;
+    let delivered = delivered_answers(store, &run.issue_id)?;
+    Ok(asked
+        .into_iter()
+        .map(|(id, text)| HeldQuestion {
+            id,
+            text,
+            answer: answer_of(&comments, id).cloned(),
+        })
+        .filter(|q| q.answer.as_ref().is_none_or(|a| !delivered.contains(&a.id)))
+        .collect())
+}
+
+fn hold_file(root: &Path, run: &Run) -> PathBuf {
+    report_dir(root, &run.issue_id).join("held")
+}
+
+/// The mark of the hook that waits for the answers of `run`.
+pub(crate) fn hold_mark(root: &Path, run: &Run) {
+    let written = std::fs::create_dir_all(report_dir(root, &run.issue_id))
+        .and_then(|()| std::fs::write(hold_file(root, run), format!("{}\n{}", run.id, now_rfc3339())));
+    if let Err(e) = written {
+        eprintln!("klobuk: cannot note that {} waits for answers: {e}", run.issue_id);
+    }
+}
+
+pub(crate) fn hold_release(root: &Path, run: &Run) {
+    let _ = std::fs::remove_file(hold_file(root, run));
+}
+
+/// Whether a hook of `run` waits for answers right now.
+pub(crate) fn is_held(root: &Path, run: &Run) -> bool {
+    std::fs::read_to_string(hold_file(root, run))
+        .ok()
+        .and_then(|mark| {
+            let (id, at) = mark.split_once('\n')?;
+            (id == run.id).then(|| age_s(at)).flatten()
+        })
+        .is_some_and(|age| age <= HELD_FRESH_S)
+}
+
+/// Shows `run` as waiting for the owner with the question `comment`: `blocked`, with its first line as
+/// the reason. `true` when that changed the run. A run stopped for its budget, or past its work, stays.
+pub(crate) fn mark_waiting(store: &impl IssueStore, run: &Run, comment: i64) -> Result<bool, AppError> {
+    let run = store.get_run(&run.id)?.unwrap_or_else(|| run.clone());
+    if !matches!(
+        run.state,
+        RunState::Working | RunState::Stalled | RunState::Blocked
+    ) || owner_wait_of(store, &run)?.is_some()
+    {
+        return Ok(false);
+    }
+    let reason = store
+        .comments(&run.issue_id)?
+        .iter()
+        .find(|c| c.id == comment)
+        .map(|c| klobuk_core::remind::first_line(&c.body));
+    store.update_run(
+        &run.id,
+        &RunPatch {
+            state: Some(RunState::Blocked),
+            exit_reason: reason,
+            ..RunPatch::default()
+        },
+    )?;
+    store.append_event(&NewEvent {
+        kind: OWNER_WAIT.into(),
+        issue_id: Some(run.issue_id.clone()),
+        run_id: Some(run.id.clone()),
+        actor: Some(LANE_ORCHESTRATOR.into()),
+        payload: json!({ "comment_id": comment }),
+    })?;
+    Ok(true)
+}
+
+/// Extends the scope of `id` when `answer` grants the `SCOPE:` request `question`.
+pub(crate) fn grant_scope(
+    store: &impl IssueStore,
+    id: &IssueId,
+    question: &str,
+    answer: &str,
+) -> Result<(), AppError> {
+    let Some(globs) = dialog_grant(question, answer) else {
+        return Ok(());
+    };
+    let issue = store
+        .get_issue(id)?
+        .ok_or_else(|| AppError::not_found("issue of run"))?;
+    let mut scope = issue.file_scope;
+    for g in globs {
+        if !scope.contains(&g) {
+            scope.push(g);
+        }
+    }
+    store.update_issue(
+        id,
+        &IssuePatch {
+            file_scope: Some(scope),
+            ..IssuePatch::default()
+        },
+    )?;
+    Ok(())
+}
+
 /// The record of one AskUserQuestion call of `run`, by its `tool_use_id`: a newer call may be pending.
 pub(crate) fn dialog_call(
     ctx: &Ctx,
@@ -348,6 +509,21 @@ pub(crate) fn dialog_ids_asking(ctx: &Ctx, id: &IssueId, text: &str) -> Result<B
         .iter()
         .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
         .filter(|q| q["text"].as_str() == Some(text))
+        .filter_map(|q| q["id"].as_i64())
+        .collect())
+}
+
+/// The QUESTION comments klobuk held on `id` for exactly the question `ask`, oldest first.
+pub(crate) fn held_ids_asking(
+    ctx: &Ctx,
+    id: &IssueId,
+    ask: &serde_json::Value,
+) -> Result<Vec<i64>, AppError> {
+    Ok(events_of(ctx, id, &[DIALOG_ASKED])?
+        .iter()
+        .filter(|e| e.payload["mode"] == HELD)
+        .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
+        .filter(|q| &q["ask"] == ask)
         .filter_map(|q| q["id"].as_i64())
         .collect())
 }
@@ -389,6 +565,16 @@ const SILENT_AFTER_S: i64 = 300;
 const SILENT_CONFIRM_S: i64 = 3 * STATUS_REFRESH_S as i64;
 /// A silence is shown to the owner only past the refreshes a healthy session needs after a sleep.
 const SILENT_SHOWN_S: i64 = 2 * STATUS_REFRESH_S as i64;
+
+fn waiting_transition(run: &Run, question: &str) -> Transition {
+    Transition {
+        run_id: run.id.clone(),
+        issue_id: run.issue_id.clone(),
+        from: run.state,
+        to: RunState::Blocked,
+        detail: format!("waits for you: {}", klobuk_core::remind::first_line(question)),
+    }
+}
 
 fn report_dir(root: &Path, id: &IssueId) -> PathBuf {
     root.join(FACTORY_DIR).join(RUNS_DIR).join(id.as_str())
@@ -2858,7 +3044,8 @@ impl<'a> Worker<'a> {
 
     /// Whether `run` stopped to wait for the owner: its question stays open and it is told nothing.
     fn waits_for_owner(&self, run: &Run) -> Result<bool, AppError> {
-        if owner_wait_of(&self.ctx.store, run)?.is_some() {
+        if owner_wait_of(&self.ctx.store, run)?.is_some() || !held_questions(&self.ctx.store, run)?.is_empty()
+        {
             return Ok(true);
         }
         let comments = self.ctx.store.comments(&run.issue_id)?;
@@ -3248,6 +3435,7 @@ impl<'a> Worker<'a> {
         if !run.state.is_terminal() {
             run = self.guarded(run)?.0;
         }
+        self.refuse_while_held(&run)?;
         // both read before the text goes out: a send takes a while, and the loop looks meanwhile
         let asked = self.newest_open_question(&run.issue_id)?;
         let waiting = self.stopped_with(&run)?;
@@ -3318,7 +3506,29 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// Nothing is typed into a session whose hook waits for answers: they go through the store.
+    fn refuse_while_held(&self, run: &Run) -> Result<(), AppError> {
+        if !is_held(&self.ctx.root, run) {
+            return Ok(());
+        }
+        let ids: Vec<String> = held_questions(&self.ctx.store, run)?
+            .iter()
+            .filter(|q| q.answer.is_none())
+            .map(|q| format!("#{}", q.id))
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        Err(AppError::conflict(format!(
+            "not delivered: the worker of {id} waits for your answer to {ids}; answer with `a` in the TUI or \
+             `klobuk issue comment {id} --type ANSWER --reply-to <n> --body \"...\"`",
+            id = run.issue_id,
+            ids = ids.join(", ")
+        )))
+    }
+
     fn send_text(&self, run: &Run, text: &str) -> Result<(), AppError> {
+        self.refuse_while_held(run)?;
         let h = Self::handle(run)?;
         // a prompt typed into a dialog would pick an option
         if dialog_record(&self.ctx.store, run)? == DialogRecord::Open
@@ -3394,6 +3604,13 @@ impl<'a> Worker<'a> {
                 if let Some(q) = asked.filter(|q| !scope(q) && !hooked.contains(&q.id)) {
                     self.answer_comment(run, q.id, answer)?;
                 }
+            }
+        }
+        // the reply is what the worker is told about every question the hook gave up on
+        for q in held_questions(&self.ctx.store, run)? {
+            match q.answer {
+                Some(a) => self.note_sent(run, a.id)?,
+                None => self.answer_comment(run, q.id, answer)?,
             }
         }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
@@ -3688,6 +3905,7 @@ impl<'a> Worker<'a> {
     /// [`Worker::keys`] with the wait for the review page given, so a test need not sit through it.
     fn keys_with(&self, id: &IssueId, keys: &[String], wait: Duration) -> Result<Run, AppError> {
         let run = self.run_for(id)?;
+        self.refuse_while_held(&run)?;
         let h = Self::handle(&run)?;
         let asked = self.newest_open_question(&run.issue_id)?;
         // only a wait the loop has marked: a stray key on an idle pane answers nothing
@@ -3995,6 +4213,18 @@ impl<'a> Worker<'a> {
                 transitions.extend(t);
                 continue;
             }
+            // while the hook waits for answers, neither the pane nor the agent state is asked
+            if issue.status == Status::InProgress && is_held(&self.ctx.root, run) {
+                let held = held_questions(store, run)?;
+                if let Some(open) = held.iter().rev().find(|q| q.answer.is_none()) {
+                    if mark_waiting(store, run, open.id)? {
+                        transitions.push(waiting_transition(run, &open.text));
+                    }
+                }
+                if !held.is_empty() {
+                    continue;
+                }
+            }
             let looked = self.rt.info(&handle);
             // only a runtime that answers can say a pane does not exist
             let pane_gone = matches!(looked, Err(RuntimeError::NotFound(_))) && self.rt.health().is_ok();
@@ -4050,6 +4280,10 @@ impl<'a> Worker<'a> {
                     transitions.extend(self.recover_limit(run, &handle, end)?);
                     continue;
                 }
+            }
+            if let Some(t) = self.held_answers(run, &issue, info.as_ref())? {
+                transitions.extend(t);
+                continue;
             }
             if let Some(t) = self.owner_wait(run, &issue, info.as_ref())? {
                 transitions.extend(t);
@@ -4186,6 +4420,53 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// The questions of a hook that gave up (`question_wait_minutes`) or is gone: the run waits, also
+    /// while the worker still commits, and once all are answered and its turn has ended the answers are
+    /// typed into the session. `Some` when this decides the run for this pass.
+    fn held_answers(
+        &self,
+        run: &Run,
+        issue: &Issue,
+        agent: Option<&AgentInfo>,
+    ) -> Result<Option<Option<Transition>>, AppError> {
+        if issue.status != Status::InProgress
+            || !matches!(
+                run.state,
+                RunState::Working | RunState::Stalled | RunState::Blocked
+            )
+        {
+            return Ok(None);
+        }
+        let held = held_questions(&self.ctx.store, run)?;
+        if held.is_empty() {
+            return Ok(None);
+        }
+        if let Some(open) = held.iter().rev().find(|q| q.answer.is_none()) {
+            let changed = mark_waiting(&self.ctx.store, run, open.id)?;
+            return Ok(Some(changed.then(|| waiting_transition(run, &open.text))));
+        }
+        if !agent.is_some_and(|a| matches!(a.state, AgentState::Idle | AgentState::Done)) {
+            return Ok(Some(None));
+        }
+        let mut parts = Vec::new();
+        let mut ids = Vec::new();
+        for q in &held {
+            let Some(a) = &q.answer else { continue };
+            grant_scope(&self.ctx.store, &run.issue_id, &q.text, &a.body)?;
+            let line = |s: &str| s.lines().collect::<Vec<_>>().join(" ");
+            parts.push(format!("`{}` -> {}", line(&q.text), line(&a.body)));
+            ids.push(a.id);
+        }
+        let text = format!("The owner answered on {}: {}", run.issue_id, parts.join("; "));
+        Ok(Some(self.send_answers(run, &ids, &text)?.then(|| Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to: RunState::Working,
+            detail: "the answer was sent to the worker".into(),
+        })))
+    }
+
     /// A worker that ended its turn with an open BLOCKER or QUESTION to the human waits for the owner:
     /// the run is `blocked` with the first line of the comment as the reason, until the worker goes on or
     /// the comment is answered. `Some` when this decides the run for this pass.
@@ -4290,25 +4571,26 @@ impl<'a> Worker<'a> {
     /// the run. `false` keeps the run waiting: the usage limits hold the prompt, or it could not be
     /// sent (said once in a BLOCKER, then left to `klobuk run reply`).
     fn send_answer(&self, run: &Run, reply: &Comment) -> Result<bool, AppError> {
+        let body = reply.body.lines().collect::<Vec<_>>().join(" ");
+        let text = format!("The owner answered on {}: {body}", run.issue_id);
+        self.send_answers(run, &[reply.id], &text)
+    }
+
+    /// [`Worker::send_answer`] for the answers `ids`, all in the one prompt `text`.
+    fn send_answers(&self, run: &Run, ids: &[i64], text: &str) -> Result<bool, AppError> {
         if self.ctx.pause().is_some() {
             return Ok(false);
         }
         if events_of(self.ctx, &run.issue_id, &[ANSWER_UNSENT])?
             .iter()
-            .any(|e| e.payload["comment_id"].as_i64() == Some(reply.id))
+            .any(|e| e.payload["comment_id"].as_i64().is_some_and(|c| ids.contains(&c)))
         {
             return Ok(false);
         }
-        let body = reply.body.lines().collect::<Vec<_>>().join(" ");
-        let text = format!("The owner answered on {}: {body}", run.issue_id);
-        if let Err(e) = self.deliver(run, &Self::handle(run)?, &text) {
-            self.ctx.store.append_event(&NewEvent {
-                kind: ANSWER_UNSENT.into(),
-                issue_id: Some(run.issue_id.clone()),
-                run_id: Some(run.id.clone()),
-                actor: Some(LANE_ORCHESTRATOR.into()),
-                payload: json!({ "comment_id": reply.id }),
-            })?;
+        if let Err(e) = self.deliver(run, &Self::handle(run)?, text) {
+            for id in ids {
+                self.run_event(ANSWER_UNSENT, run, json!({ "comment_id": id }))?;
+            }
             self.blocker(
                 run,
                 format!(
@@ -4320,7 +4602,9 @@ impl<'a> Worker<'a> {
             )?;
             return Ok(false);
         }
-        self.note_sent(run, reply.id)?;
+        for id in ids {
+            self.note_sent(run, *id)?;
+        }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
         self.set_state(
             run,

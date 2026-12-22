@@ -3066,6 +3066,7 @@ fn a_run_waiting_for_the_gate_slot_is_no_session_to_read_limits_from() {
 
 /// Sends the hook input of one AskUserQuestion dialog event.
 fn dialog_hook(f: &F, command: &str, event: &str) -> String {
+    common::set_questions(f.repo.path(), "dialog");
     let input = serde_json::json!({ "questions": [{
         "question": "Which colour?", "header": "Colour",
         "options": [{ "label": "Blue", "description": "a" }, { "label": "Green", "description": "b" }]
@@ -3118,4 +3119,137 @@ fn a_returned_dialog_is_recorded_as_returned() {
     dialog_hook(&f, "pre-tool", "PreToolUse");
     dialog_hook(&f, "post-tool", "PostToolUse");
     assert_eq!(event_kinds(&f), ["dialog.asked", "dialog.returned"]);
+}
+
+// ---- questions klobuk holds itself (asf-319) --------------------------------------------------------
+
+fn colour_question() -> serde_json::Value {
+    serde_json::json!({
+        "session_id": "s", "transcript_path": "C:/x.jsonl", "hook_event_name": "PreToolUse",
+        "tool_name": "AskUserQuestion", "tool_use_id": "t1", "tool_input": { "questions": [{
+            "question": "Which colour?", "header": "Colour", "multiSelect": false,
+            "options": [{ "label": "Blue", "description": "a" }, { "label": "Green", "description": "b" }]
+        }] }
+    })
+}
+
+/// Starts the waiting hook of the worker; a minute of its wait lasts `minute_ms`.
+fn spawn_ask(f: &F, minute_ms: &str) -> std::process::Child {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["hook", "pre-tool"])
+        .current_dir(wt(f))
+        .env_remove("KLOBUK_ISSUE")
+        .env("KLOBUK_RUN", active_run(f).id)
+        .env("KLOBUK_TEST_MINUTE_MS", minute_ms)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = colour_question().to_string();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child
+}
+
+/// The decision of the hook, once it has ended.
+fn hook_decision(mut child: std::process::Child) -> serde_json::Value {
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(started.elapsed().as_secs() < 120, "the hook did not end");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    serde_json::from_slice(&out.stdout).expect("a JSON decision")
+}
+
+fn answer_colour(f: &F) {
+    let q = store(f)
+        .comments(&f.issue.parse().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == CommentType::Question)
+        .expect("the recorded question");
+    let id = q.id.to_string();
+    f.repo.ok(&[
+        "--lane",
+        "human",
+        "issue",
+        "comment",
+        &f.issue,
+        "--type",
+        "ANSWER",
+        "--reply-to",
+        &id,
+        "--body",
+        "Blue",
+    ]);
+}
+
+/// How often the runtime was asked about the pane or the agent, or typed into.
+fn pane_ops(f: &F) -> usize {
+    ["info", "read", "read_visible", "send_keys", "prompt"]
+        .iter()
+        .map(|op| count_op(f, op))
+        .sum()
+}
+
+#[test]
+fn a_held_question_goes_to_its_answer_without_the_pane_or_the_agent_state() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    fake(&f)
+        .script(serde_json::json!({ "info": [{ "state": "idle" }], "screen": "" }))
+        .unwrap();
+    let before = pane_ops(&f);
+    let child = spawn_ask(&f, "60000");
+    let started = std::time::Instant::now();
+    while active_run(&f).state != RunState::Blocked {
+        assert!(started.elapsed().as_secs() < 120, "the run never waited");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for _ in 0..3 {
+        watch_once(&f);
+    }
+    assert_eq!(active_run(&f).state, RunState::Blocked);
+    let (code, _, message) = f.repo.err(&["run", "reply", &f.issue, "go on"]);
+    assert_eq!(code, 3, "{message}");
+    assert!(message.contains("--type ANSWER"), "{message}");
+    answer_colour(&f);
+    let v = hook_decision(child);
+    assert_eq!(
+        v["hookSpecificOutput"]["updatedInput"]["answers"]["Which colour?"],
+        "Blue"
+    );
+    assert_eq!(pane_ops(&f), before);
+    assert_eq!(active_run(&f).state, RunState::Working);
+}
+
+#[test]
+fn an_answer_after_the_wait_is_typed_once_the_turn_has_ended() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let v = hook_decision(spawn_ask(&f, "10"));
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    let sent = prompts(&f).len();
+    // the worker still commits: the run goes on waiting
+    agent_reports(&f, "working");
+    watch_once(&f);
+    assert_eq!(active_run(&f).state, RunState::Blocked);
+    answer_colour(&f);
+    watch_once(&f);
+    assert_eq!(prompts(&f).len(), sent, "nothing is typed while the worker works");
+    agent_reports(&f, "idle");
+    watch_once(&f);
+    let now = prompts(&f);
+    assert_eq!(now.len(), sent + 1);
+    let text = now.last().unwrap();
+    assert!(
+        text.contains("The owner answered on") && text.contains("`Which colour?` -> Blue"),
+        "{text}"
+    );
+    assert_eq!(active_run(&f).state, RunState::Working);
+    watch_once(&f);
+    assert_eq!(prompts(&f).len(), sent + 1, "typed once");
 }

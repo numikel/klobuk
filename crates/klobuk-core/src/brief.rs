@@ -513,6 +513,12 @@ fn hook(cmd: String, timeout_s: u64) -> Value {
     json!({ "type": "command", "command": cmd, "timeout": timeout_s })
 }
 
+/// Time limit of the hook of `AskUserQuestion`, in seconds: with `[worker] questions = "klobuk"` it waits
+/// for the owner, so Claude Code must not end it first (it would then draw its own window). The wait
+/// itself is `question_wait_minutes`; this only has to be longer, also for `0`. It stays below the
+/// about 2 147 000 s a Node.js timer can hold.
+pub const QUESTION_HOOK_TIMEOUT_S: u64 = 2_000_000;
+
 pub fn render_settings(s: &SettingsInput<'_>) -> Value {
     let mut allow: Vec<String> = s.allowed_tools.to_vec();
     for g in s.scope {
@@ -557,7 +563,7 @@ pub fn render_settings(s: &SettingsInput<'_>) -> Value {
         "hooks": {
             "PreToolUse": [
                 { "matcher": "Edit|Write|MultiEdit", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] },
-                { "matcher": "AskUserQuestion", "hooks": [hook(format!("{bin} hook pre-tool"), s.hook_timeout_s)] }
+                { "matcher": "AskUserQuestion", "hooks": [hook(format!("{bin} hook pre-tool"), QUESTION_HOOK_TIMEOUT_S)] }
             ],
             "PostToolUse": [
                 { "matcher": "*", "hooks": [hook(format!("{bin} hook post-tool"), s.hook_timeout_s)] }

@@ -221,7 +221,11 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
         ("worker.remote_control", "Remote control", ConfigGroup::Flow),
         ("worker.self_test", "Worker self-test", ConfigGroup::Flow),
         ("worker.questions", "Worker questions", ConfigGroup::Flow),
-        ("worker.question_wait_minutes", "Question wait (min)", ConfigGroup::Flow),
+        (
+            "worker.question_wait_minutes",
+            "Question wait (min)",
+            ConfigGroup::Flow,
+        ),
         ("serve.interval_s", "Loop interval (s)", ConfigGroup::Flow),
         ("serve.max_ticks", "Loop tick limit", ConfigGroup::Flow),
         ("gate.slow_tests", "Slow tests to stop", ConfigGroup::Flow),
@@ -328,10 +332,7 @@ fn field_defaults_are_read_from_config_default() {
         get("worker.self_test").default_value().as_deref(),
         Some("targeted")
     );
-    assert_eq!(
-        get("worker.questions").default_value().as_deref(),
-        Some("klobuk")
-    );
+    assert_eq!(get("worker.questions").default_value().as_deref(), Some("klobuk"));
     assert_eq!(
         get("worker.question_wait_minutes").default_value().as_deref(),
         Some("60")
@@ -566,7 +567,10 @@ fn questions_default_to_klobuk_and_an_hour_and_refuse_other_words() {
     let c = Config::from_toml("").unwrap().worker;
     assert_eq!((c.questions, c.question_wait_minutes), (Questions::Klobuk, 60));
     let c = Config::from_toml("[worker]\nquestions = \"dialog\"\nquestion_wait_minutes = 0\n").unwrap();
-    assert_eq!((c.worker.questions, c.worker.question_wait_minutes), (Questions::Dialog, 0));
+    assert_eq!(
+        (c.worker.questions, c.worker.question_wait_minutes),
+        (Questions::Dialog, 0)
+    );
     assert!(Config::from_toml("[worker]\nquestions = \"phone\"\n").is_err());
 }
 
