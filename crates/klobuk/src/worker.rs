@@ -2781,6 +2781,14 @@ impl<'a> Worker<'a> {
         Ok(owner_ask(run, &comments).map(|c| c.id))
     }
 
+    /// The bottom of the pane: Herdr refuses a history read longer than the pane of a working agent, the
+    /// visible screen it gives in every state.
+    fn pane_in_any_state(&self, h: &AgentHandle) -> Result<String, RuntimeError> {
+        self.rt
+            .read(h, SCOPE_LIVE_LINES)
+            .or_else(|_| self.rt.read_visible(h))
+    }
+
     /// The state of the agent of `run`, corrected by what its hooks signalled: the runtime reads the
     /// pane and can take an open dialog for an idle prompt. The pane is the fallback for a signal that
     /// never came (an Esc before Claude Code 2.1.335, a session without the factory settings), and a
@@ -2791,10 +2799,10 @@ impl<'a> Worker<'a> {
         {
             return Ok(seen);
         }
+        // a working agent is never taken for waiting on a pane nobody could read
         let shown = self
-            .rt
-            .read(h, SCOPE_LIVE_LINES)
-            .map_or(true, |s| shows_question_dialog(&s));
+            .pane_in_any_state(h)
+            .map_or(seen != AgentState::Working, |s| shows_question_dialog(&s));
         Ok(match record {
             DialogRecord::Open if shown => AgentState::Blocked,
             // a stale screen: the owner has cancelled the dialog it still shows
@@ -2808,8 +2816,7 @@ impl<'a> Worker<'a> {
         // a prompt typed into a dialog would pick an option
         if dialog_record(&self.ctx.store, run)? == DialogRecord::Open
             && self
-                .rt
-                .read(&h, SCOPE_LIVE_LINES)
+                .pane_in_any_state(&h)
                 .is_ok_and(|s| shows_question_dialog(&s))
         {
             return Err(AppError::conflict(format!(
@@ -7325,6 +7332,35 @@ mod tests {
         tick_watch(&fx);
         let run = worker(&fx).keys(&fx.issue.id, &["2".to_string()]).unwrap();
         assert_eq!(run.state, RunState::Working);
+    }
+
+    fn shows_in_a_short_pane(fx: &Fx, state: &str, screen: &str) {
+        FakeRuntime::new(fake_path(fx))
+            .script(json!({ "info": [{ "state": state }], "screen": screen, "rows": 20 }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_refused_pane_read_does_not_block_a_working_agent() {
+        // Herdr refuses 40 lines of a working agent in a shorter pane
+        let fx = fixture();
+        asking(&fx, "idle", NEW_ONE);
+        shows_in_a_short_pane(&fx, "working", "● Bash(cargo test)");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+    }
+
+    #[test]
+    fn a_dialog_in_a_short_pane_of_a_working_agent_is_still_seen() {
+        let fx = fixture();
+        asking(&fx, "idle", NEW_ONE);
+        shows_in_a_short_pane(&fx, "working", NEW_ONE);
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Blocked);
+        shows_in_a_short_pane(&fx, "working", NEW_ONE);
+        let e = worker(&fx).reply(&fx.issue.id, "blue").unwrap_err();
+        assert!(e.message.contains("dialog"), "{}", e.message);
+        assert!(prompts(&fx).is_empty(), "{:?}", prompts(&fx));
     }
 
     fn silent_dir(fx: &Fx) -> PathBuf {
