@@ -20,7 +20,7 @@ use klobuk_core::run::{
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 
 use crate::commands::config::display;
-use crate::commands::merge::{GATES_REUSED, PARKED, UNPARKED};
+use crate::commands::merge::{GATES_REUSED, GATE_RERUN, PARKED, UNPARKED};
 use crate::commands::repo::listed_first;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::{b, Binding, Group, Slot, HELP_MOVE, HELP_OPEN, NORMAL};
@@ -30,7 +30,7 @@ use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
 use crate::worker::{COST_OFFSET, GO_ON, REOPENED, REOPENING, REOPEN_FAILED};
 use crate::worker::{DIALOG_RETURNED, PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
-use crate::worker::{WORKSPACE_CLOSED, WORKSPACE_CLOSE_FAILED};
+use crate::worker::{VERIFY_RERUN, WORKSPACE_CLOSED, WORKSPACE_CLOSE_FAILED};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -285,6 +285,8 @@ enum Gates {
     Passed(Vec<String>),
     Failed(Option<String>),
     Running,
+    /// Stopped by the infrastructure: the item is queued to run them again, and that event has its line.
+    Rerun,
 }
 
 /// The merge state a `merge.state` event moved to, for the merge item `merge_id`.
@@ -318,6 +320,14 @@ fn reused_after(snap: &Snapshot, idx: usize, merge_id: i64) -> bool {
 /// the last attempt, so the names of an older one are gone).
 fn gates_after(snap: &Snapshot, idx: usize, merge_id: i64) -> Gates {
     let newer = &snap.events[..idx];
+    let stopped = newer
+        .iter()
+        .rev()
+        .take_while(|e| merge_to(e, merge_id) != Some("gating"))
+        .any(|e| e.kind == GATE_RERUN && count(e, "merge_id") == Some(merge_id));
+    if stopped {
+        return Gates::Rerun;
+    }
     let later_attempt = newer.iter().any(|e| merge_to(e, merge_id) == Some("gating"));
     if !later_attempt {
         if let Some(item) = find_merge(snap, merge_id).filter(|m| !m.gate_results.is_empty()) {
@@ -399,6 +409,7 @@ fn merge_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
             ),
             Gates::Failed(None) => said(Sym::Failed, "merge failed · gates after rebase", &[]),
             Gates::Running => said(Sym::Working, "gates running after rebase", &[]),
+            Gates::Rerun => None,
         },
         // a failed gate has its line already, a reviewer's `changes` verdict has its own
         "failed" if text(e, "from") == Some("gating") => None,
@@ -571,6 +582,16 @@ fn permission_answered(e: &Event) -> Option<Said> {
     said(sym, format!("permission request #{n} {what}"), &[])
 }
 
+/// `gate <name> <what> · <why>`, for a gate run that the infrastructure stopped.
+fn rerun_line(e: &Event, what: &str) -> Option<Said> {
+    let gate = text(e, "gate").unwrap_or("?");
+    said(
+        Sym::Waiting,
+        format!("gate {gate} {what}"),
+        &[text(e, "why").map(str::to_string)],
+    )
+}
+
 /// The sentence of `snap.events[idx]`, or `None` when the event only repeats another line.
 fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
     let e = &snap.events[idx];
@@ -670,6 +691,8 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
         }
         UNPARKED => said(Sym::Done, "main is clean again, the merge goes on", &[]),
         "merge.sent_back" => said(Sym::Review, "review verdict: changes", &[]),
+        VERIFY_RERUN => rerun_line(e, "was stopped, the verification runs again"),
+        GATE_RERUN => rerun_line(e, "was stopped after the rebase, it runs again"),
         // a gate failure or a rebase conflict, sent to the worker: not a review verdict
         "run.fix_sent_back" => {
             let round = count(e, "round")

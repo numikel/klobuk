@@ -1324,3 +1324,51 @@ fn a_leftover_workspace_and_a_failed_close_are_told() {
         ]
     );
 }
+
+#[test]
+fn a_rerun_of_a_stopped_gate_is_told_with_its_reason() {
+    let why = "it ran past its timeout of 5400 s";
+    let s = log_desk(vec![ev(
+        1,
+        NOW,
+        "run.verify_rerun",
+        Some("asf-25"),
+        serde_json::json!({"head":"9c1e4aa","gate":"test","reason":"timeout","why":why,"tail":"x","limit_s":5400}),
+    )]);
+    assert_eq!(
+        lines(&s),
+        ["○ gate test was stopped, the verification runs again · it ran past its timeout of 5400 s"]
+    );
+}
+
+#[test]
+fn a_merge_gate_run_again_is_one_line_and_not_a_failed_merge() {
+    let mut s = log_desk(vec![
+        ev(
+            3,
+            NOW,
+            "merge.state",
+            Some("asf-25"),
+            serde_json::json!({"merge_id":4,"from":"gating","to":"queued"}),
+        ),
+        ev(
+            2,
+            NOW,
+            "merge.gate_rerun",
+            Some("asf-25"),
+            serde_json::json!({"merge_id":4,"attempt":1,"gate":"test","why":"it ran past its timeout of 5400 s"}),
+        ),
+        ev(
+            1,
+            NOW,
+            "merge.state",
+            Some("asf-25"),
+            serde_json::json!({"merge_id":4,"from":"rebasing","to":"gating"}),
+        ),
+    ]);
+    s.queue = vec![merge_item(4, "asf-25", MergeState::Queued, None, NOW)];
+    assert_eq!(
+        lines(&s),
+        ["○ gate test was stopped after the rebase, it runs again · it ran past its timeout of 5400 s"]
+    );
+}

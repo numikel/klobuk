@@ -582,6 +582,24 @@ then is the run `succeeded`, the issue becomes `validating` and the branch `feat
 A failed verification sets the issue to `blocked` with a BLOCKER; after a fix in the worktree,
 `klobuk run verify <id>` reruns it.
 
+#### Gate runs that are run again
+
+A gate that the machine stopped says nothing about the code, so it is not sent to the worker. The
+verification, or the gate run of the merge queue, is run once more by itself. The reasons are:
+
+| `reason` | What happened |
+|---|---|
+| `timeout` | the gate ran past its `timeout_s` |
+| `slow_tests` | `klobuk` stopped it on the gate's `slow_tests` or `slow_after_s` limit |
+| `linker_lock` | the linker reported a file it could not open (`LINK : fatal error LNK1104`) and no test ran; the same words quoted by a failing test or a panic do not count |
+| `no_exit_code` | it ended without an exit code although `klobuk` did not stop it (killed from outside, or never started); the last output line is named |
+
+The `run.verify_rerun` and `merge.gate_rerun` events record the reason in plain words and the last
+lines of the output, with home paths written as `~`; the Log view shows the reason. A second stop is
+a failure with a BLOCKER that gives it: in verification a second stop of the same run on the same
+commit, in the merge queue a second stop in a row for the item. An ordinary gate failure is not run
+again for these reasons.
+
 #### Commit rules
 
 Verification can also check the message of every commit the branch adds on top of the default
@@ -873,9 +891,10 @@ budget_usd = 5.0          # per planning step
 max_turns = 15
 ```
 
-Gates on Windows: the gate runner retries a gate whose output contains `LNK1104` (an antivirus
-holding a freshly linked test binary) up to five times and moves the locked file aside, so a
-scanner does not fail your merges.
+Gates on Windows: the gate runner retries a gate whose linker reported `LNK1104` (an antivirus
+holding a freshly linked test binary) up to five times without progress and moves the locked file
+aside, so a scanner does not fail your merges. See
+[Gate runs that are run again](#gate-runs-that-are-run-again).
 
 ## Methodologies
 

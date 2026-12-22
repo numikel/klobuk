@@ -435,7 +435,8 @@ fn conclude_finished(ctx: &Ctx, finished: Finished) -> Result<Vec<MergeItem>, Ap
 }
 
 /// The end of a merge-queue gate run that ran on the slot: the item goes on to review or to the merge,
-/// or fails with the gate's tail. `None` when the item is no longer `gating` (the operator skipped or
+/// fails with the gate's tail, or goes back to the queue once when the infrastructure stopped a gate.
+/// `None` when the item is no longer `gating` (the operator skipped or
 /// retried it while the gates ran): the result belongs to nobody. An error while concluding fails the
 /// item, so it cannot stay `gating` with no gate run behind it.
 pub fn conclude_merge(
@@ -1127,7 +1128,8 @@ fn verified_gate_results(
     Ok((!specs.is_empty() && reused.len() == specs.len()).then_some(reused))
 }
 
-/// The part of `process` after the gates: the gates' verdict, then the review (if one is wanted) and
+/// The part of `process` after the gates: the gates' verdict (a first infrastructure stop queues the
+/// item again, see [`GATE_RERUN`]), then the review (if one is wanted) and
 /// the integration. `mode` says where a check of the default branch after a merge will run.
 ///
 /// `None` when the item stopped being `gating` while a foreign rerun ran (the operator skipped or
