@@ -463,9 +463,19 @@ ends its turn. A run whose worker has ended its turn with an open BLOCKER or QUE
 header show the first line of the comment, and the reply (`a` in the TUI, or
 `klobuk run reply <id> "…"`) answers it and sends the worker on. An ANSWER posted with
 `klobuk issue comment` is typed into its pane on the next tick. A worker still inside its turn is not
-shown as waiting. A run whose pane is gone, or whose session stopped reporting (restored after a restart
-without the factory's settings), fails with that reason; its issue is `ready` again and a new start
-goes on from the kept branch.
+shown as waiting. A run whose pane is gone, or whose idle session stopped reporting, fails with that
+reason; its issue is `ready` again and a new start goes on from the kept branch.
+
+After a restart of the computer Herdr reopens the panes and starts each session as
+`claude --resume <id>`, without the factory's settings: no scope guard, budget check or record of
+questions. `klobuk serve` (and `klobuk run watch`) sees that on the command line of the pane's process
+and reopens the session itself: the same conversation, the settings and options of a fresh start, the
+same worktree, run and attempt; cost and tool calls go on. A worker that was in the middle of its work
+is told once to check `git status` and `git diff` and carry on. One that was waiting for you is told
+nothing: its question stays open and you answer it as before. A reviewer is reopened the same way, and
+so is a session before a reply, keys or review findings are typed into it. Until then the TUI shows the
+run as `restarted`. When the session cannot be reopened, the run fails with the reason and a new start
+goes on from the branch; a run over its budget stays stopped and you get a BLOCKER instead.
 
 When a worker asks a question (AskUserQuestion in its pane) or hits a permission prompt, its run
 becomes `blocked`, a BLOCKER comment with the last screen lines lands in your inbox, and every TUI
