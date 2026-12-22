@@ -2692,6 +2692,15 @@ fn worker_and_reviewer_status_lines_refresh_at_least_once_a_minute() {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(settings["statusLine"]["type"], "command", "{id}");
         assert_eq!(settings["statusLine"]["refreshInterval"], 60, "{id}");
+        // both can ask for a permission, and the hook waits as long as the config says
+        let hook = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert!(
+            hook["command"]
+                .as_str()
+                .is_some_and(|c| c.ends_with(" hook permission")),
+            "{id}"
+        );
+        assert!(hook["timeout"].as_u64().is_some_and(|t| t > 60 * 60), "{id}");
     }
 }
 
