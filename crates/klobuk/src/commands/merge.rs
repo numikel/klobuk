@@ -18,9 +18,9 @@ use crate::cli::{Cli, MergeCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 use crate::worker::{
-    close_run_workspaces, cut_output, gate_note, is_environmental, klobuk_cmd, recheck, record_validation,
-    Failure, Finished, Fix, GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED,
-    SENT_BACK,
+    close_run_workspaces, cut_output, events_of, gate_note, is_environmental, klobuk_cmd, recheck,
+    record_validation, rerun_payload, stop_reason, Failure, Finished, Fix, GateMode, GateSlot, Job, MainJob,
+    MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
 };
 
 use super::lane;
@@ -70,6 +70,11 @@ const REVIEW_SKIPPED: &str = "merge.review_skipped";
 /// Event the queue appends when a gate failed only on tests outside the branch and runs once more.
 /// Its payload names the `gate`, the `tests`, the `files` they live in and the `branch`.
 const GATE_RERUN_FOREIGN: &str = "merge.gate_rerun_foreign";
+
+/// Event for a gate run of the queue that is run again because a gate was stopped for an
+/// infrastructure reason. Its payload is that of `rerun_payload` plus the `merge_id` and the
+/// `attempt` that was stopped.
+pub const GATE_RERUN: &str = "merge.gate_rerun";
 
 /// Event the queue appends when it skips the gates of an item because the worker's verification passed
 /// them on this very commit (`[merge] reuse_verification`). Its payload has the `merge_id`, the `attempt`
@@ -849,8 +854,12 @@ fn process(ctx: &Ctx, item: &MergeItem) -> Result<MergeItem, AppError> {
         }
         Prepared::Reused(job, results) => (job, results),
     };
-    let id = job.item.id;
+    let (id, attempt) = (job.item.id, job.item.attempts + 1);
     match conclude(ctx, *job, results, GateMode::Inline)? {
+        // stopped by the infrastructure: it runs once more right away, ahead of the items behind it
+        Some(done) if done.state == MergeState::Queued && stopped_at(ctx, &done, attempt)? => {
+            process(ctx, &done)
+        }
         Some(done) => Ok(done),
         // the operator skipped or retried the item during a rerun: the item is theirs now
         None => ctx
@@ -1135,7 +1144,9 @@ fn conclude(
     };
     record_merge(ctx, &job, &rerun);
     let results = rerun;
-    let MergeJob { item, run, wt, .. } = job;
+    let MergeJob {
+        item, run, wt, head, ..
+    } = job;
     let item = &item;
     if let Some(bad) = results.iter().find(|r| !r.ok) {
         let msg = format!(
@@ -1147,6 +1158,15 @@ fn conclude(
         // a gate that really failed goes back to the idle worker; a timeout or a linker lock is the
         // machine's, so it stays with the human (and the retry) as before
         let mut note = String::new();
+        if let Some(why) = stop_reason(bad) {
+            // the first stop: once more, before anything is failed or anyone is told
+            if !stopped_at(ctx, item, item.attempts)? {
+                return rerun_stopped(ctx, item, bad, head.as_deref().unwrap_or_default()).map(Some);
+            }
+            note = format!(
+                "It was stopped for an infrastructure reason, not for a code failure, twice in a row: {why}.\n\n"
+            );
+        }
         if !is_environmental(bad) {
             let onto = rebased_onto_of(ctx, item).unwrap_or_else(|| ctx.config.repo.default_branch.clone());
             let failure = Failure {
@@ -1314,6 +1334,37 @@ fn file_flaky_issues(ctx: &Ctx, item: &MergeItem, gate: &str, tests: &[ForeignTe
             eprintln!("klobuk merge: cannot file the flaky test {}: {e}", t.name);
         }
     }
+}
+
+/// Whether the gate run of attempt `attempt` of `item` ended in [`GATE_RERUN`]; the attempt before
+/// this one did when this is the second stop in a row.
+fn stopped_at(ctx: &Ctx, item: &MergeItem, attempt: i64) -> Result<bool, AppError> {
+    Ok(events_of(ctx, &item.issue_id, &[GATE_RERUN])?
+        .iter()
+        .any(|e| e.payload["merge_id"] == item.id && e.payload["attempt"] == attempt))
+}
+
+/// Records why the gate `bad` was stopped and puts `item` back in the queue, where it keeps its place.
+fn rerun_stopped(ctx: &Ctx, item: &MergeItem, bad: &GateResult, head: &str) -> Result<MergeItem, AppError> {
+    let mut payload = rerun_payload(bad, head);
+    payload["merge_id"] = item.id.into();
+    payload["attempt"] = (item.attempts + 1).into();
+    ctx.store.append_event(&NewEvent {
+        kind: GATE_RERUN.into(),
+        issue_id: Some(item.issue_id.clone()),
+        run_id: item.run_id.clone(),
+        actor: Some(LANE_ORCHESTRATOR.into()),
+        payload,
+    })?;
+    set(
+        ctx,
+        item.id,
+        MergePatch {
+            state: Some(MergeState::Queued),
+            last_error: Some(None),
+            ..MergePatch::default()
+        },
+    )
 }
 
 /// Push + pull request, or a local fast-forward. With `park_if_dirty` (an approved review) a main

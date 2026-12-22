@@ -2848,6 +2848,96 @@ fn a_second_infrastructure_stop_blocks_the_issue_and_says_so() {
     assert_eq!(rerun_events(&f), 1);
 }
 
+/// The payloads of the `run.verify_rerun` events.
+fn rerun_payloads(f: &F) -> Vec<serde_json::Value> {
+    store(f)
+        .events_since(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "run.verify_rerun")
+        .map(|e| e.payload)
+        .collect()
+}
+
+/// A gate named `odd` that runs `cmd`, added to the config.
+fn add_gate(f: &F, cmd: &str) {
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str(&format!(
+        "\n[[gate]]\nname = \"odd\"\ncmd = {cmd}\ntimeout_s = 10\n"
+    ));
+    std::fs::write(&cfg, s).unwrap();
+}
+
+#[test]
+fn the_rerun_event_says_why_and_keeps_the_redacted_end_of_the_output() {
+    let f = setup();
+    let script = f.repo.path().join(".factory/loud_gate.py");
+    std::fs::write(
+        &script,
+        "import time\nprint('reading /home/anna/app/data.txt', flush=True)\ntime.sleep(60)\n",
+    )
+    .unwrap();
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str(&format!(
+        "\n[[gate]]\nname = \"odd\"\ncmd = ['python', '{}']\ntimeout_s = 10\n",
+        script.to_str().unwrap().replace('\\', "/")
+    ));
+    std::fs::write(&cfg, s).unwrap();
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    watch_once(&f);
+    let payload = rerun_payloads(&f).pop().expect("a rerun event");
+    assert_eq!(payload["gate"], "odd", "{payload}");
+    assert_eq!(payload["reason"], "timeout", "{payload}");
+    assert_eq!(payload["limit_s"], 10, "{payload}");
+    assert_eq!(payload["why"], "it ran past its timeout of 10 s", "{payload}");
+    let tail = payload["tail"].as_str().unwrap();
+    assert!(tail.contains("reading ~/app/data.txt"), "{tail}");
+    assert!(!tail.contains("anna"), "{tail}");
+    let run = active_run(&f);
+    assert!(
+        run.exit_reason
+            .as_deref()
+            .unwrap()
+            .contains("Reason: it ran past its timeout of 10 s."),
+        "{run:?}"
+    );
+}
+
+#[test]
+fn a_gate_without_an_exit_code_that_klobuk_did_not_stop_says_so_with_its_last_line() {
+    let f = setup();
+    add_gate(&f, "['no-such-gate-program']");
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    watch_once(&f);
+    let payload = rerun_payloads(&f).pop().expect("a rerun event");
+    assert_eq!(payload["reason"], "no_exit_code", "{payload}");
+    let why = payload["why"].as_str().unwrap();
+    assert!(
+        why.starts_with(
+            "it ended without an exit code and klobuk did not stop it; its last output line: cannot start `no-such-gate-program`"
+        ),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_failing_test_that_quotes_a_linker_lock_goes_back_to_the_worker() {
+    let f = setup();
+    add_gate(
+        &f,
+        r#"['python', '-c', "import sys; print('---- a::b stdout ----'); print('LINK : fatal error LNK1104: cannot open file a.exe'); sys.exit(101)"]"#,
+    );
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    let res = watch_once(&f);
+    assert_eq!(res["transitions"][0]["to"], "working", "{res}");
+    assert!(rerun_payloads(&f).is_empty());
+}
+
 // ---- a turn that ends because the account's usage limit was reached (asf-253) ----
 
 /// The screen text klobuk matches, as https://code.claude.com/docs/en/errors words it.

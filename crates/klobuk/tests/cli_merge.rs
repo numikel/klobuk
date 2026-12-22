@@ -2661,6 +2661,9 @@ fn a_gate_that_fails_only_after_the_rebase_goes_back_to_the_idle_worker_instead_
     );
     assert!(!prompts[0].contains("lint found a problem"), "{prompts:?}");
 
+    // an ordinary failure is not run again
+    assert!(gate_reruns(f).is_empty());
+
     // no BLOCKER, a STATUS for everyone, the run reopened so the item leaves NEEDS YOU
     assert!(
         comments_of(f, CommentType::Blocker).is_empty(),
@@ -2696,8 +2699,40 @@ fn a_gate_that_fails_only_after_the_rebase_goes_back_to_the_idle_worker_instead_
     assert!(main_has(f, "src/fixed.rs"));
 }
 
+/// The payloads of the `merge.gate_rerun` events, oldest first.
+fn gate_reruns(f: &F) -> Vec<serde_json::Value> {
+    store(f)
+        .events_since(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "merge.gate_rerun")
+        .map(|e| e.payload)
+        .collect()
+}
+
+/// Sleeps past its `timeout_s` on its first run after the rebase, then passes.
+const LINT_HANGS_ONCE: &str = "import os, sys, time\nseen = sys.argv[1] + '/seen'\nif os.path.exists('README.txt') and not os.path.exists(seen):\n    open(seen, 'w').write('x')\n    time.sleep(60)\n";
+
 #[test]
-fn a_gate_that_timed_out_is_not_sent_to_the_worker() {
+fn a_merge_gate_stopped_once_is_run_again_and_the_item_merges() {
+    let l = lint_setup(LINT_HANGS_ONCE, "timeout_s = 10\n");
+    let f = &l.f;
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["processed"], 1, "{res}");
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert_eq!(res["items"][0]["attempts"], 2, "{res}");
+    let reruns = gate_reruns(f);
+    assert_eq!(reruns.len(), 1, "{reruns:?}");
+    assert_eq!(reruns[0]["gate"], "lint");
+    assert_eq!(reruns[0]["reason"], "timeout");
+    assert_eq!(reruns[0]["limit_s"], 10);
+    assert_eq!(reruns[0]["why"], "it ran past its timeout of 10 s");
+    assert!(comments_of(f, CommentType::Blocker).is_empty());
+    assert!(prompts_with(f, "gate-").is_empty());
+}
+
+#[test]
+fn a_second_stop_in_a_row_fails_the_item_with_a_blocker_that_gives_the_reason() {
     let l = lint_setup(LINT_HANGS, "timeout_s = 1\n");
     let f = &l.f;
     let res = f.repo.ok(&["merge", "tick", "--once"]);
@@ -2708,6 +2743,7 @@ fn a_gate_that_timed_out_is_not_sent_to_the_worker() {
         Some(None),
         "a timeout has no exit code: {item:?}"
     );
+    assert_eq!(gate_reruns(f).len(), 1, "one rerun, not more");
     assert!(prompts_with(f, "gate-").is_empty());
     assert!(!run_file(f, "gate-1.md").exists());
     assert_eq!(
@@ -2721,6 +2757,13 @@ fn a_gate_that_timed_out_is_not_sent_to_the_worker() {
         blockers[0]
             .body
             .contains(&format!("klobuk merge retry {}", f.issue)),
+        "{}",
+        blockers[0].body
+    );
+    assert!(
+        blockers[0]
+            .body
+            .contains("twice in a row: it ran past its timeout of 1 s."),
         "{}",
         blockers[0].body
     );

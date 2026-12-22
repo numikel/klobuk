@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 use klobuk_core::commits;
 use klobuk_core::config::{GateWhen, SelfTest};
 use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
+use klobuk_core::redact::redact_home_paths;
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::*;
 use klobuk_store::serve_pulse;
-use klobuk_vcs::gates::{run_gates_watched, stage_specs, GateEvent};
+use klobuk_vcs::gates::{infra_stop, run_gates_watched, stage_specs, GateEvent, InfraStop};
 use klobuk_vcs::{run_gates, GitCli};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -160,9 +161,6 @@ pub const RUN_VERIFIED: &str = "run.verified";
 /// Event for a sent-back worker that was found idle with new commits and no `klobuk issue finish`.
 const AUTO_FINISHED: &str = "run.auto_finished";
 
-/// The linker could not open a file: on Windows the antivirus scanner holding a fresh test executable.
-const LINKER_LOCK: &str = "LNK1104";
-
 /// What a worker is sent back to fix beyond a reviewer's findings. Both count against `gate.max_rounds`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fix {
@@ -193,11 +191,49 @@ pub struct Failure {
     pub evidence: String,
 }
 
-/// A gate failure that says nothing about the code: a gate that timed out (no exit code) or a linker
-/// that could not open a file (`LNK1104`, which `run_gates` already reran). Such a gate is not sent to
-/// the worker, which could not fix it.
+/// A gate failure that says nothing about the code (see [`InfraStop`]): the runner stopped it, the
+/// linker could not open a file (which `run_gates` already reran) or it has no exit code. Such a gate
+/// is not sent to the worker, which could not fix it.
 pub fn is_environmental(r: &GateResult) -> bool {
-    r.exit_code.is_none() || r.tail.contains(LINKER_LOCK)
+    infra_stop(r).is_some()
+}
+
+/// The longest reason kept: it can quote a line of the gate output.
+const STOP_REASON_CHARS: usize = 300;
+
+/// `text` with every path under a home directory starting with `~`, as stored text has it.
+fn without_home(text: &str) -> String {
+    let homes: Vec<String> = ["USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|h| h.to_string_lossy().into_owned())
+        .collect();
+    let homes: Vec<&str> = homes.iter().map(String::as_str).collect();
+    redact_home_paths(text, &homes).into_owned()
+}
+
+/// Why `r` counts as stopped by the infrastructure, in plain words; `None` when it does not.
+pub fn stop_reason(r: &GateResult) -> Option<String> {
+    let why = without_home(&infra_stop(r)?.to_string());
+    Some(why.chars().take(STOP_REASON_CHARS).collect())
+}
+
+/// What a rerun event records about the stopped gate `r` that ran on `head`: `gate`, `head`, the
+/// `reason` (`timeout` with its `limit_s`, `slow_tests`, `linker_lock`, `no_exit_code`), the same in
+/// plain words (`why`) and the `tail` of the output.
+pub fn rerun_payload(r: &GateResult, head: &str) -> serde_json::Value {
+    let stop = infra_stop(r);
+    let mut payload = json!({
+        "head": head,
+        "gate": r.name,
+        "reason": stop.as_ref().map(InfraStop::code),
+        "why": stop_reason(r),
+        "tail": without_home(&tail(&r.tail, 15)),
+    });
+    if let Some(InfraStop::Timeout { limit_s }) = stop {
+        payload["limit_s"] = limit_s.into();
+    }
+    payload
 }
 
 /// Event for the first sight of an agent whose turn ended on an API or network error. Its payload
@@ -210,7 +246,7 @@ pub const API_ERROR: &str = "run.api_error";
 pub const API_RESEND: &str = "run.api_resend";
 
 /// Event for a verification that is run again because a gate was stopped for an infrastructure
-/// reason (see [`is_environmental`]). Its payload has the `head` the gates ran on and the `gate`.
+/// reason (see [`is_environmental`]). Its payload is that of [`rerun_payload`].
 pub const VERIFY_RERUN: &str = "run.verify_rerun";
 
 /// Event the hook records when the AskUserQuestion call `tool_use_id` returned; payload `{tool_use_id}`.
@@ -219,9 +255,9 @@ pub(crate) const DIALOG_RETURNED: &str = "dialog.returned";
 /// Every event of one of `kinds` that belongs to `id`, oldest first.
 // shortcut: full event scan per call (the store has no query by issue and kind), upgrade to one when
 // events > ~50k or ticks slow; callers scan once per send-back, once per agent found idle on an API
-// error and once per verification stopped by the infrastructure, and in `auto_finish` only for a run
+// error and once per gate run stopped by the infrastructure, and in `auto_finish` only for a run
 // that was reopened by a send-back.
-fn events_of(ctx: &Ctx, id: &IssueId, kinds: &[&str]) -> Result<Vec<Event>, AppError> {
+pub(crate) fn events_of(ctx: &Ctx, id: &IssueId, kinds: &[&str]) -> Result<Vec<Event>, AppError> {
     events_in(&ctx.store, id, kinds)
 }
 
@@ -5501,7 +5537,7 @@ impl<'a> Worker<'a> {
                     issue_id: Some(run.issue_id.clone()),
                     run_id: Some(run.id.clone()),
                     actor: Some(LANE_ORCHESTRATOR.into()),
-                    payload: json!({ "head": head_now, "gate": stopped.name }),
+                    payload: rerun_payload(stopped, &head_now),
                 })?;
                 return Ok(Transition {
                     run_id: run.id.clone(),
@@ -5509,8 +5545,9 @@ impl<'a> Worker<'a> {
                     from: run.state,
                     to: RunState::Verifying,
                     detail: format!(
-                        "gate `{}` was stopped for an infrastructure reason; the verification runs again",
-                        stopped.name
+                        "gate `{}` was stopped for an infrastructure reason ({}); the verification runs again",
+                        stopped.name,
+                        stop_reason(stopped).unwrap_or_default()
                     ),
                 });
             }
@@ -5566,13 +5603,16 @@ impl<'a> Worker<'a> {
         }
         problems.extend(commit_breaches);
         for r in results.iter().filter(|r| !r.ok) {
-            let why = if !is_environmental(r) {
-                String::new()
-            } else if rerun_used {
-                " It was stopped for an infrastructure reason, not for a code failure, and again when the verification ran a second time."
-                    .to_string()
-            } else {
-                " It was stopped for an infrastructure reason, not for a code failure.".to_string()
+            let why = match stop_reason(r) {
+                None => String::new(),
+                Some(reason) => {
+                    let again = if rerun_used {
+                        ", and again when the verification ran a second time"
+                    } else {
+                        ""
+                    };
+                    format!(" It was stopped for an infrastructure reason, not for a code failure{again}. Reason: {reason}.")
+                }
             };
             problems.push(format!(
                 "gate `{}` failed (exit {:?}):{why}\n{}",
@@ -5681,10 +5721,10 @@ pub fn record_validation(ctx: &Ctx, v: NewValidation) {
 
 /// The verdict of a gate run for its record: the first reason it is not green.
 pub fn gate_note(results: &[GateResult]) -> Option<String> {
-    results
-        .iter()
-        .find(|r| !r.ok)
-        .map(|r| format!("gate `{}` failed", r.name))
+    results.iter().find(|r| !r.ok).map(|r| match stop_reason(r) {
+        Some(why) => format!("gate `{}` failed: {why}", r.name),
+        None => format!("gate `{}` failed", r.name),
+    })
 }
 
 fn record_verification(ctx: &Ctx, job: &VerifyJob, results: &[GateResult]) {
