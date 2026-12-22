@@ -711,16 +711,33 @@ mod flow_tests {
         run_in(&fx, &prompted, RunState::Blocked, Some(PERMISSION_PROMPT));
         let silent = issue(&fx, "silent", Status::InProgress);
         run_in(&fx, &silent, RunState::Blocked, Some("some prompt"));
+        // `questions = "dialog"`: the window in the pane is open, its question recorded by the hook
+        let dialog = issue(&fx, "dialog", Status::InProgress);
+        let dq = comment(&fx, &dialog, CommentType::Question, "human", "which file?", None);
+        let windowed = run_in(&fx, &dialog, RunState::Blocked, Some("agent blocked"));
+        fx.ctx
+            .store
+            .append_event(&NewEvent {
+                kind: klobuk_core::run::DIALOG_ASKED.into(),
+                issue_id: Some(dialog.clone()),
+                run_id: Some(windowed.clone()),
+                actor: Some("hook".into()),
+                payload: serde_json::json!({
+                    "tool_use_id": "t1",
+                    "questions": [{ "id": dq, "text": "which file?" }],
+                }),
+            })
+            .unwrap();
 
         let runs = fx.ctx.store.runs(None, true).unwrap();
         assert_eq!(
             waiting_runs(&fx.ctx.store, &runs).unwrap(),
-            BTreeSet::from([stopped])
+            BTreeSet::from([stopped, windowed])
         );
         let sent = send_due(&fx.ctx, &fx.rt, &mut RemindState::new(), later(60)).unwrap();
         assert!(!sent.is_empty());
         for s in &sent {
-            assert!(s.text.ends_with(" (1 worker waits for you)"), "{}", s.text);
+            assert!(s.text.ends_with(" (2 workers wait for you)"), "{}", s.text);
         }
     }
 
