@@ -283,6 +283,16 @@ pub(crate) fn dialog_call(
         .find(|e| e.run_id.as_ref() == Some(&run.id) && &e.payload["tool_use_id"] == tool_use_id))
 }
 
+/// The ids of the QUESTION comments recorded from a dialog of `id` that asked exactly `text`.
+pub(crate) fn dialog_ids_asking(ctx: &Ctx, id: &IssueId, text: &str) -> Result<BTreeSet<i64>, AppError> {
+    Ok(events_of(ctx, id, &[DIALOG_ASKED])?
+        .iter()
+        .flat_map(|e| e.payload["questions"].as_array().into_iter().flatten())
+        .filter(|q| q["text"].as_str() == Some(text))
+        .filter_map(|q| q["id"].as_i64())
+        .collect())
+}
+
 /// The QUESTION comments the hook recorded from AskUserQuestion dialogs of `id`: the hook answers them.
 pub(crate) fn dialog_ids(ctx: &Ctx, id: &IssueId) -> Result<BTreeSet<i64>, AppError> {
     Ok(events_of(ctx, id, &[DIALOG_ASKED])?

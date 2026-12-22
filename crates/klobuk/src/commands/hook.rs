@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
+use klobuk_core::redact::redact_home_paths;
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED};
 use klobuk_core::*;
 use serde_json::{json, Value};
@@ -16,9 +17,13 @@ use crate::cli::{Cli, HookCmd};
 use crate::ctx::{limits_path, record_status, Ctx, ENV_ISSUE};
 use crate::output::{AppError, Rendered};
 use crate::tui::snapshot::unanswered_questions;
-use crate::worker::{dialog_call, dialog_grant, dialog_ids, note_alive};
+use crate::worker::{dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, klobuk_cmd, note_alive};
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
+
+/// How many running tasks the stop message names, and how long each name may be.
+const TASKS_NAMED: usize = 3;
+const TASK_CHARS: usize = 80;
 
 pub fn run(cli: &Cli, cmd: &HookCmd) -> Result<Rendered, AppError> {
     match inner(cli, cmd) {
@@ -149,6 +154,18 @@ fn relative_to_worktree(root: &Path, worktree_rel: &str, file: &Path) -> Option<
     Some(rel.to_string_lossy().replace('\\', "/"))
 }
 
+/// `text` with every path under a home directory starting with `~`: a worker may copy a hook message
+/// into a comment, which would put the account name into the public export.
+fn without_home(text: &str) -> String {
+    let homes: Vec<String> = ["USERPROFILE", "HOME"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|h| h.to_string_lossy().into_owned())
+        .collect();
+    let homes: Vec<&str> = homes.iter().map(String::as_str).collect();
+    redact_home_paths(text, &homes).into_owned()
+}
+
 /// Why the run may not edit any more, `None` when it may. The budget is decided by comparing the cost
 /// with the budget row, never by the stored state: an operator can raise the budget (`klobuk run budget`,
 /// or SQL) without the state following, and that must be enough (asf-66, 2026-11-09). The tool-call cap
@@ -175,20 +192,45 @@ fn pre_tool(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         return Ok(String::new());
     };
     if let Some(why) = edits_stopped(ctx, run) {
-        return Ok(deny(&format!(
-            "klobuk: run {} {why}; stop and report via `klobuk issue comment`",
-            run.id
-        )));
+        let reason = if run.state == RunState::Aborted {
+            format!(
+                "klobuk: run {} is aborted. Stop anything you started that is still running and end your turn. Change and commit nothing.",
+                run.id
+            )
+        } else {
+            format!(
+                "klobuk: run {} {why}, so every file edit is refused from now on, the report included. Do not change files any other way and do not run `issue finish`. Stop anything you started that is still running, commit what is already changed (explicit paths), post `{klobuk} issue comment {id} --type STATUS --to human --body \"...\"` saying what is done and what is left, then end your turn. The owner decides what happens next.",
+                run.id,
+                klobuk = klobuk_cmd(),
+                id = run.issue_id,
+            )
+        };
+        return Ok(deny(&reason));
     }
     let issue = ctx
         .store
         .get_issue(&run.issue_id)?
         .ok_or_else(|| AppError::not_found("issue of run"))?;
     let Some(rel) = relative_to_worktree(&ctx.root, &run.worktree, Path::new(file)) else {
-        let reason = format!(
-            "klobuk: `{file}` is outside the worktree `{}`; only edit files inside it",
-            run.worktree
-        );
+        // a path relative to the repo root that is not in a worktree belongs to the main checkout
+        let worktrees: PathBuf = Path::new(&ctx.config.repo.worktrees_dir)
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect();
+        let main_rel = relative_to_worktree(&ctx.root, "", Path::new(file))
+            .filter(|rel| !Path::new(rel).starts_with(&worktrees));
+        let shown = without_home(file);
+        let reason = match main_rel {
+            Some(rel) => format!(
+                "klobuk: `{shown}` is outside your worktree `{}`, the only place you may edit. You addressed the main checkout: make the change in your own copy, `{rel}` under your worktree.",
+                run.worktree
+            ),
+            None => format!(
+                "klobuk: `{shown}` is outside your worktree `{}`, the only place you may write. Write temporary files, logs and throwaway scripts to `.factory/runs/{id}/scratch/` inside your worktree instead, even if your system prompt names another temp or scratchpad directory.",
+                run.worktree,
+                id = run.issue_id,
+            ),
+        };
         ctx.store.append_event(&NewEvent {
             kind: "hook.denied".into(),
             issue_id: Some(run.issue_id.clone()),
@@ -216,9 +258,7 @@ fn pre_tool(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         return Ok(String::new());
     }
     let reason = format!(
-        "klobuk: `{rel}` is outside the file scope of {id} ({scope}). Edit only files matching the scope; if the scope is \
-         too narrow, ask with the AskUserQuestion tool: the question is `SCOPE: <path> because <reason>`, option 1 is \
-         `Grant <path>` and option 2 refuses. A granted path is in the scope when the dialog returns.",
+        "klobuk: `{rel}` is outside the file scope of {id} ({scope}), so this edit is refused. If the task needs this file, ask the owner for it instead of putting the change somewhere else. First finish and commit everything that does not depend on it. Then ask in your question dialog (AskUserQuestion in Claude Code): the question text is `SCOPE: <path> because <reason>`, option 1 is exactly `Grant <path>`, option 2 refuses. Ask for all the files you need right now at once, as one comma-separated `<path>` list in both places. Once granted, the files are in your scope when the dialog returns. More under \"Asking the owner\" in your brief.",
         id = issue.id,
         scope = issue.file_scope.join(", "),
     );
@@ -244,8 +284,9 @@ fn question_body(q: &Value) -> Option<String> {
     Some(body)
 }
 
-/// One QUESTION to the human per question of the dialog that is about to open. A record the worker
-/// posted by hand with the same text is closed: the new one carries the options.
+/// One QUESTION to the human per question of the dialog that is about to open. An open record of the
+/// same question is closed: one the worker posted by hand, or one of an earlier dialog that ended
+/// without an answer. The new record carries the question on.
 fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
     let Some(questions) = input.pointer("/tool_input/questions").and_then(Value::as_array) else {
         return Ok(());
@@ -257,6 +298,8 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             continue;
         };
         let before = ctx.store.comments(&run.issue_id)?;
+        let open = unanswered_questions(&before);
+        let earlier = dialog_ids_asking(ctx, &run.issue_id, text)?;
         let asked = ctx.store.add_comment(&NewComment {
             issue_id: run.issue_id.clone(),
             author: author.clone(),
@@ -265,12 +308,10 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
             body,
             reply_to: None,
         })?;
-        for by_hand in before.iter().filter(|c| {
-            c.kind == CommentType::Question
+        for old in before.iter().filter(|c| {
+            open.contains(&c.id)
                 && c.author == author
-                && c.to_lane == LANE_HUMAN
-                && c.resolved_at.is_none()
-                && c.body.trim() == text.trim()
+                && (c.body.trim() == text.trim() || earlier.contains(&c.id))
         }) {
             let closed = ctx.store.add_comment(&NewComment {
                 issue_id: run.issue_id.clone(),
@@ -281,7 +322,7 @@ fn record_dialog(ctx: &Ctx, run: &Run, input: &Value) -> Result<(), AppError> {
                     "asked again in the dialog, recorded with its options as #{}",
                     asked.id
                 ),
-                reply_to: Some(by_hand.id),
+                reply_to: Some(old.id),
             })?;
             // bookkeeping, nothing to type into the pane
             note_sent(ctx, run, closed.id)?;
@@ -455,11 +496,23 @@ fn post_tool(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
             run.id, run.issue_id, run.issue_id, run.issue_id
         );
         blocker(ctx, run, msg)?;
-        return Ok(block(&format!(
-            "klobuk: tool-call cap ({cap}) reached for {}. Stop working, write a short STATUS comment with \
-             `klobuk issue comment {} --type STATUS --to human --body \"...\"` and wait for the human.",
-            run.issue_id, run.issue_id
-        )));
+        let issue = ctx
+            .store
+            .get_issue(&run.issue_id)?
+            .ok_or_else(|| AppError::not_found("issue of run"))?;
+        let reason = if issue.kind == IssueType::Review {
+            format!(
+                "klobuk: tool-call cap ({cap}) reached for {}. Stop reviewing and end your turn now without posting a DECISION, although your brief asks for one: an unfinished review must not merge anything. The owner has been told and decides what happens next.",
+                run.issue_id
+            )
+        } else {
+            format!(
+                "klobuk: tool-call cap ({cap}) reached for {id}. Stop working on the task: every further file edit is refused, the report included. Do not change files any other way and do not run `issue finish`. Stop anything you started that is still running, commit what is already changed (explicit paths), post `{klobuk} issue comment {id} --type STATUS --to human --body \"...\"` saying what is done and what is left, then end your turn. The owner decides what happens next.",
+                id = run.issue_id,
+                klobuk = klobuk_cmd(),
+            )
+        };
+        return Ok(block(&reason));
     }
     Ok(String::new())
 }
@@ -501,14 +554,43 @@ fn stop(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         return Ok(String::new());
     }
     let report = format!(".factory/runs/{}/report.md", run.issue_id);
-    Ok(block(&format!(
-        "klobuk: before stopping, finish the ritual for {id}: make sure everything is committed (`git status` clean), \
-         write the report to `{report}` (what changed, how verified, open questions) and run \
-         `{klobuk} issue finish {id} --report {report}`. If you are blocked instead, post \
-         `klobuk issue comment {id} --type BLOCKER --to human --body \"...\"` and then stop.",
-        id = run.issue_id,
-        klobuk = crate::ctx::klobuk_bin()
-    )))
+    let id = &run.issue_id;
+    let klobuk = klobuk_cmd();
+    let reason = match running_tasks(input) {
+        Some(tasks) => format!(
+            "klobuk: {id} is not finished and something you started is still running: {tasks}. Do not end your turn while it runs and do not start it a second time: wait for it in the foreground, as \"Running commands\" in your brief describes. If it can never end by itself (a server, a watcher), stop it. Then commit, write the report and run `{klobuk} issue finish {id} --report {report}`, as \"Finish ritual\" in your brief says."
+        ),
+        None => format!(
+            "klobuk: {id} is not finished yet. Once every command you started has ended, commit everything (`git status` clean), write the report to `{report}` under the headings \"Finish ritual\" in your brief gives, and run `{klobuk} issue finish {id} --report {report}`. If you cannot finish without a decision from the owner, ask in your question dialog (AskUserQuestion in Claude Code) as \"Asking the owner\" says. Only when there is nothing to ask, such as a broken tool or machine, post `{klobuk} issue comment {id} --type BLOCKER --to human --body \"...\"` and end your turn."
+        ),
+    };
+    Ok(block(&reason))
+}
+
+/// The first few of the input's `background_tasks` (what the session started and still runs), `None`
+/// when there are none. A task is named by its command, else its description, else its type.
+fn running_tasks(input: &Value) -> Option<String> {
+    let tasks = input.get("background_tasks")?.as_array()?;
+    let names: Vec<String> = tasks
+        .iter()
+        .take(TASKS_NAMED)
+        .map(|task| {
+            let name = ["command", "description", "type"]
+                .iter()
+                .filter_map(|key| task.get(*key).and_then(Value::as_str))
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or("background task");
+            // the home directory first: a cut path would no longer be recognised
+            let line = without_home(&name.split_whitespace().collect::<Vec<_>>().join(" "));
+            if line.chars().count() > TASK_CHARS {
+                let head: String = line.chars().take(TASK_CHARS - 1).collect();
+                format!("`{head}…`")
+            } else {
+                format!("`{line}`")
+            }
+        })
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 fn status(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {

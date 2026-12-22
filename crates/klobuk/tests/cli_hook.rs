@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::Repo;
+use klobuk_core::redact::redact_home_paths;
 use klobuk_core::*;
 use klobuk_store::SqliteStore;
 
@@ -16,7 +17,8 @@ fn hook(cwd: &Path, event: &str, env: &[(&str, &str)], stdin: &serde_json::Value
         .env_remove("KLOBUK_RUN")
         .env_remove("KLOBUK_ISSUE")
         // the usage reading lives next to the private file: never the real user's
-        .env(common::ENV_PRIVATE_FILE, cwd.join("no-private-file.toml"));
+        .env(common::ENV_PRIVATE_FILE, cwd.join("no-private-file.toml"))
+        .env("PATH", path_with_klobuk());
     for (k, v) in env {
         c.env(k, v);
     }
@@ -36,6 +38,16 @@ fn hook(cwd: &Path, event: &str, env: &[(&str, &str)], stdin: &serde_json::Value
         String::from_utf8_lossy(&out.stdout).trim().to_string(),
         String::from_utf8_lossy(&out.stderr).trim().to_string(),
     )
+}
+
+/// `PATH` with the directory of the tested binary first, so hook messages say the bare `klobuk`.
+fn path_with_klobuk() -> std::ffi::OsString {
+    let bin = Path::new(env!("CARGO_BIN_EXE_klobuk"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old))).unwrap()
 }
 
 struct Fixture {
@@ -153,7 +165,7 @@ fn pre_tool_deny_text_names_the_scope_request_command() {
         "AskUserQuestion",
         "`SCOPE: <path> because <reason>`",
         "`Grant <path>`",
-        "in the scope when the dialog returns",
+        "in your scope when the dialog returns",
     ] {
         assert!(
             reason.contains(part),
@@ -990,4 +1002,357 @@ fn two_dialogs_pending_at_once_are_each_answered() {
         .map(|c| c.body)
         .collect();
     assert_eq!(answered, ["scope extended: docs/a.md", "Tea"]);
+}
+
+// ---- the hook messages, word for word (asf-307) ---------------------------------------------------
+
+/// Compares without printing either side: a message can name a path of this machine.
+#[track_caller]
+fn assert_text(got: &str, want: &str) {
+    let at = got.chars().zip(want.chars()).take_while(|(a, b)| a == b).count();
+    let tail: String = want.chars().skip(at).take(40).collect();
+    assert!(
+        got == want,
+        "the message differs at char {at}, expected there: {tail}"
+    );
+}
+
+fn env_of(f: &Fixture) -> [(&str, &str); 1] {
+    [("KLOBUK_RUN", f.run_id.as_str())]
+}
+
+/// The reason of the refused `Write` of `file`.
+fn refusal(f: &Fixture, file: &Path) -> String {
+    let (_, out, _) = hook(&f.wt, "pre-tool", &env_of(f), &pre_tool(file, "Write"));
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json decision");
+    v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn block_reason(f: &Fixture, event: &str, input: &serde_json::Value) -> String {
+    let (_, out, _) = hook(&f.wt, event, &env_of(f), input);
+    let v: serde_json::Value = serde_json::from_str(&out).expect("block json");
+    assert_eq!(v["decision"], "block");
+    v["reason"].as_str().unwrap().to_string()
+}
+
+/// `file` as a message shows it: a path under a home directory starts with `~`.
+fn shown(file: &Path) -> String {
+    redact_home_paths(&file.to_string_lossy(), &[]).into_owned()
+}
+
+#[test]
+fn a_file_outside_the_scope_is_refused_with_the_scope_text() {
+    let f = fixture(None);
+    assert_text(
+        &refusal(&f, &f.wt.join("Cargo.toml")),
+        "klobuk: `Cargo.toml` is outside the file scope of asf-1 (src/**), so this edit is refused. If the task needs this file, ask the owner for it instead of putting the change somewhere else. First finish and commit everything that does not depend on it. Then ask in your question dialog (AskUserQuestion in Claude Code): the question text is `SCOPE: <path> because <reason>`, option 1 is exactly `Grant <path>`, option 2 refuses. Ask for all the files you need right now at once, as one comma-separated `<path>` list in both places. Once granted, the files are in your scope when the dialog returns. More under \"Asking the owner\" in your brief.",
+    );
+}
+
+#[test]
+fn a_file_of_the_main_checkout_is_pointed_to_the_same_file_of_the_worktree() {
+    let f = fixture(None);
+    let file = f.repo.path().join("src").join("x.rs");
+    let want = format!(
+        "klobuk: `{}` is outside your worktree `.worktrees/asf-1`, the only place you may edit. You addressed the main checkout: make the change in your own copy, `src/x.rs` under your worktree.",
+        shown(&file)
+    );
+    assert_text(&refusal(&f, &file), &want);
+}
+
+#[test]
+fn any_other_place_outside_the_worktree_is_pointed_to_the_scratch_directory() {
+    let f = fixture(None);
+    let temp = tempfile::tempdir().unwrap();
+    // a temporary directory, and the worktree of another issue: neither is the main checkout
+    let other = f.repo.path().join(".worktrees").join("asf-2").join("x.rs");
+    for file in [temp.path().join("notes.log"), other] {
+        let want = format!(
+            "klobuk: `{}` is outside your worktree `.worktrees/asf-1`, the only place you may write. Write temporary files, logs and throwaway scripts to `.factory/runs/asf-1/scratch/` inside your worktree instead, even if your system prompt names another temp or scratchpad directory.",
+            shown(&file)
+        );
+        assert_text(&refusal(&f, &file), &want);
+    }
+}
+
+#[test]
+fn a_refusal_shows_a_path_under_the_home_directory_with_a_tilde() {
+    let f = fixture(None);
+    let home = tempfile::tempdir().unwrap();
+    let home_s = home.path().to_string_lossy().into_owned();
+    let file = home.path().join("notes.log");
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        ("HOME", home_s.as_str()),
+        ("USERPROFILE", home_s.as_str()),
+    ];
+    let (_, out, _) = hook(&f.wt, "pre-tool", &env, &pre_tool(&file, "Write"));
+    let v: serde_json::Value = serde_json::from_str(&out).expect("json decision");
+    let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.starts_with("klobuk: `~"), "no tilde");
+    assert!(!reason.contains(&home_s), "the home directory is in the message");
+}
+
+fn set_run(f: &Fixture, patch: RunPatch) {
+    store(f).update_run(&f.run_id, &patch).unwrap();
+}
+
+#[test]
+fn a_stopped_run_says_why_and_what_is_left_to_do() {
+    let f = fixture(Some(("max_tool_calls = 1000", "max_tool_calls = 2")));
+    let file = f.wt.join("src").join("x.rs");
+    let stopped = |why: &str| {
+        format!(
+            "klobuk: run {} {why}, so every file edit is refused from now on, the report included. Do not change files any other way and do not run `issue finish`. Stop anything you started that is still running, commit what is already changed (explicit paths), post `klobuk issue comment asf-1 --type STATUS --to human --body \"...\"` saying what is done and what is left, then end your turn. The owner decides what happens next.",
+            f.run_id
+        )
+    };
+    set_run(
+        &f,
+        RunPatch {
+            cost_usd: Some(1.5),
+            ..RunPatch::default()
+        },
+    );
+    assert_text(
+        &refusal(&f, &file),
+        &stopped("is over its budget ($1.50 of $1.00)"),
+    );
+    set_run(
+        &f,
+        RunPatch {
+            cost_usd: Some(0.0),
+            tool_calls: Some(3),
+            state: Some(RunState::OverBudget),
+            ..RunPatch::default()
+        },
+    );
+    assert_text(&refusal(&f, &file), &stopped("exceeded max_tool_calls (2)"));
+    set_state(&f, RunState::Aborted);
+    let want = format!(
+        "klobuk: run {} is aborted. Stop anything you started that is still running and end your turn. Change and commit nothing.",
+        f.run_id
+    );
+    assert_text(&refusal(&f, &file), &want);
+}
+
+fn tool_done() -> serde_json::Value {
+    serde_json::json!({ "session_id": "s", "tool_name": "Bash", "tool_input": {}, "tool_response": {}, "tool_use_id": "t" })
+}
+
+#[test]
+fn the_tool_call_cap_tells_a_worker_to_commit_and_report() {
+    let f = fixture(Some(("max_tool_calls = 1000", "max_tool_calls = 1")));
+    set_run(
+        &f,
+        RunPatch {
+            tool_calls: Some(1),
+            ..RunPatch::default()
+        },
+    );
+    assert_text(
+        &block_reason(&f, "post-tool", &tool_done()),
+        "klobuk: tool-call cap (1) reached for asf-1. Stop working on the task: every further file edit is refused, the report included. Do not change files any other way and do not run `issue finish`. Stop anything you started that is still running, commit what is already changed (explicit paths), post `klobuk issue comment asf-1 --type STATUS --to human --body \"...\"` saying what is done and what is left, then end your turn. The owner decides what happens next.",
+    );
+}
+
+#[test]
+fn the_tool_call_cap_tells_a_reviewer_to_end_without_a_decision() {
+    let mut f = fixture(Some(("max_tool_calls = 1000", "max_tool_calls = 1")));
+    let review = store(&f)
+        .create_issue(&NewIssue {
+            title: "review".into(),
+            kind: IssueType::Review,
+            ..NewIssue::default()
+        })
+        .unwrap();
+    let run = store(&f)
+        .create_run(&NewRun {
+            issue_id: review.id.clone(),
+            runtime: "fake".into(),
+            worktree: ".worktrees/asf-1".into(),
+            branch: "feat/asf-1".into(),
+            base_sha: "base".into(),
+            budget_usd: Some(1.0),
+        })
+        .unwrap();
+    f.run_id = run.id;
+    set_run(
+        &f,
+        RunPatch {
+            state: Some(RunState::Working),
+            tool_calls: Some(1),
+            ..RunPatch::default()
+        },
+    );
+    let want = format!(
+        "klobuk: tool-call cap (1) reached for {}. Stop reviewing and end your turn now without posting a DECISION, although your brief asks for one: an unfinished review must not merge anything. The owner has been told and decides what happens next.",
+        review.id
+    );
+    assert_text(&block_reason(&f, "post-tool", &tool_done()), &want);
+}
+
+fn stop_input(tasks: Option<serde_json::Value>) -> serde_json::Value {
+    let mut v = serde_json::json!({ "hook_event_name": "Stop", "stop_hook_active": false });
+    if let Some(tasks) = tasks {
+        v["background_tasks"] = tasks;
+    }
+    v
+}
+
+const NOT_FINISHED: &str = "klobuk: asf-1 is not finished yet. Once every command you started has ended, commit everything (`git status` clean), write the report to `.factory/runs/asf-1/report.md` under the headings \"Finish ritual\" in your brief gives, and run `klobuk issue finish asf-1 --report .factory/runs/asf-1/report.md`. If you cannot finish without a decision from the owner, ask in your question dialog (AskUserQuestion in Claude Code) as \"Asking the owner\" says. Only when there is nothing to ask, such as a broken tool or machine, post `klobuk issue comment asf-1 --type BLOCKER --to human --body \"...\"` and end your turn.";
+
+fn still_running(tasks: &str) -> String {
+    format!("klobuk: asf-1 is not finished and something you started is still running: {tasks}. Do not end your turn while it runs and do not start it a second time: wait for it in the foreground, as \"Running commands\" in your brief describes. If it can never end by itself (a server, a watcher), stop it. Then commit, write the report and run `klobuk issue finish asf-1 --report .factory/runs/asf-1/report.md`, as \"Finish ritual\" in your brief says.")
+}
+
+#[test]
+fn a_stop_without_running_tasks_gets_the_finish_text() {
+    let f = fixture(None);
+    for tasks in [None, Some(serde_json::json!([]))] {
+        assert_text(&block_reason(&f, "stop", &stop_input(tasks)), NOT_FINISHED);
+    }
+}
+
+#[test]
+fn a_stop_while_a_command_runs_tells_the_worker_to_wait_for_it() {
+    let f = fixture(None);
+    let tasks = serde_json::json!([
+        { "id": "b1", "type": "shell", "status": "running", "description": "tests", "command": "cargo test\n  -p demo" }
+    ]);
+    assert_text(
+        &block_reason(&f, "stop", &stop_input(Some(tasks))),
+        &still_running("`cargo test -p demo`"),
+    );
+}
+
+#[test]
+fn a_stop_names_at_most_three_tasks_each_cut_short() {
+    let f = fixture(None);
+    let long = "ż".repeat(100);
+    let tasks = serde_json::json!([
+        { "type": "shell", "command": long },
+        { "type": "subagent", "description": "read the docs" },
+        { "type": "monitor" },
+        { "type": "shell", "command": "the fourth" }
+    ]);
+    let cut = format!("{}…", "ż".repeat(79));
+    assert_text(
+        &block_reason(&f, "stop", &stop_input(Some(tasks))),
+        &still_running(&format!("`{cut}`, `read the docs`, `monitor`")),
+    );
+}
+
+#[test]
+fn a_task_command_under_the_home_directory_is_shown_with_a_tilde() {
+    let f = fixture(None);
+    let tasks = serde_json::json!([{ "type": "shell", "command": "ls /home/sample-user/data" }]);
+    assert_text(
+        &block_reason(&f, "stop", &stop_input(Some(tasks))),
+        &still_running("`ls ~/data`"),
+    );
+}
+
+#[test]
+fn a_stop_with_a_running_task_stays_silent_while_the_human_is_asked() {
+    let f = fixture(None);
+    run_dialog(&f, &[drink()], None);
+    let tasks = serde_json::json!([{ "type": "shell", "command": "cargo test" }]);
+    let (code, out, _) = hook(&f.wt, "stop", &env_of(&f), &stop_input(Some(tasks)));
+    assert_eq!((code, out.as_str()), (0, ""));
+}
+
+// ---- a question asked again (asf-307) -------------------------------------------------------------
+
+fn call(f: &Fixture, event: &str, id: &str, q: serde_json::Value, answers: Option<serde_json::Value>) {
+    let mut v = dialog(&[q], answers.map(|a| serde_json::json!({ "answers": a })));
+    v["tool_use_id"] = id.into();
+    let env = [
+        ("KLOBUK_RUN", f.run_id.as_str()),
+        ("KLOBUK_ISSUE", f.issue.as_str()),
+    ];
+    assert_eq!(hook(&f.wt, event, &env, &v).0, 0);
+}
+
+fn open_questions(f: &Fixture) -> Vec<String> {
+    let comments = store(f).comments(&f.issue).unwrap();
+    comments
+        .iter()
+        .filter(|q| q.kind == CommentType::Question && q.resolved_at.is_none())
+        .filter(|q| {
+            !comments
+                .iter()
+                .any(|a| a.kind == CommentType::Answer && a.reply_to == Some(q.id))
+        })
+        .map(|q| q.body.lines().next().unwrap().to_string())
+        .collect()
+}
+
+fn finish(f: &Fixture) -> (serde_json::Value, i32) {
+    let report = f.wt.join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    let report = report.to_str().unwrap();
+    f.repo
+        .json(&["--lane", "asf-1", "issue", "finish", "asf-1", "--report", report])
+}
+
+#[test]
+fn a_question_asked_again_after_a_dialog_that_never_returned_is_one_question() {
+    let f = fixture(None);
+    // the first dialog ends with an API error: no PostToolUse comes
+    call(&f, "pre-tool", "a", drink(), None);
+    call(&f, "pre-tool", "b", drink(), None);
+    assert_eq!(open_questions(&f), ["Which drink?"]);
+    call(
+        &f,
+        "post-tool",
+        "b",
+        drink(),
+        Some(serde_json::json!({ "Which drink?": "Tea" })),
+    );
+    assert!(open_questions(&f).is_empty());
+    assert_eq!(finish(&f).1, 0);
+}
+
+#[test]
+fn a_different_question_leaves_the_earlier_one_open() {
+    let f = fixture(None);
+    let size = question("Which size?", &[("Small", "one cup"), ("Large", "two cups")]);
+    call(&f, "pre-tool", "a", drink(), None);
+    call(&f, "pre-tool", "b", size.clone(), None);
+    call(
+        &f,
+        "post-tool",
+        "b",
+        size,
+        Some(serde_json::json!({ "Which size?": "Large" })),
+    );
+    assert_eq!(open_questions(&f), ["Which drink?"]);
+    assert_ne!(finish(&f).1, 0);
+}
+
+#[test]
+fn an_answered_question_asked_again_gets_no_second_answer() {
+    let f = fixture(None);
+    let tea = serde_json::json!({ "Which drink?": "Tea" });
+    call(&f, "pre-tool", "a", drink(), None);
+    call(&f, "post-tool", "a", drink(), Some(tea));
+    call(&f, "pre-tool", "b", drink(), None);
+    assert_eq!(of_kind(&f, CommentType::Answer).len(), 1);
+    assert_eq!(open_questions(&f), ["Which drink?"]);
+}
+
+#[test]
+fn another_worktree_is_no_main_checkout_when_the_config_spells_the_directory_with_a_dot() {
+    let f = fixture(Some((
+        "worktrees_dir = \".worktrees\"",
+        "worktrees_dir = \"./.worktrees\"",
+    )));
+    let other = f.repo.path().join(".worktrees").join("asf-2").join("x.rs");
+    assert!(refusal(&f, &other).contains("the only place you may write"));
 }
