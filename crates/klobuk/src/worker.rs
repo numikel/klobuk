@@ -4347,9 +4347,9 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             }
-            // the prompt on the screen is a request in the store, which the owner sees as such: no
-            // generic BLOCKER until its hook gives up
-            if info.as_ref().is_some_and(|i| i.state == AgentState::Blocked)
+            // the session waits in the hook of a request the owner sees as such: neither a generic BLOCKER
+            // for the prompt on its screen nor the handling of an idle session, until the hook gives up
+            if info.as_ref().is_some_and(|i| i.state != AgentState::Working)
                 && store.pending_permissions()?.iter().any(|p| p.run_id == run.id)
             {
                 continue;

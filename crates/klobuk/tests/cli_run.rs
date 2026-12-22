@@ -3449,6 +3449,15 @@ fn a_prompt_that_is_a_pending_permission_request_gets_no_generic_blocker() {
     assert_eq!(active_run(&f).state, RunState::Working);
     assert_eq!(blockers(&f), 0);
 
+    // neither is a session that looks idle while its hook waits taken for one that stopped on an error
+    agent_idle_showing(&f, &pane_after(API_ERROR_LINE, ""));
+    let res = watch_once(&f);
+    assert_eq!(res["transitions"], serde_json::json!([]), "{res}");
+    assert!(api_events(&f).is_empty());
+    fake(&f)
+        .script(serde_json::json!({ "info": [{"state": "blocked"}], "screen": "Allow Bash(make)? (y/n)" }))
+        .unwrap();
+
     // the hook gave up: the screen, the blocker and the keys are today's path again
     store(&f).close_permission(asked.id).unwrap();
     let res = f.repo.ok(&["run", "watch"]);
