@@ -967,7 +967,11 @@ pub(crate) fn resolve_blockers_tx(
             CommentType::Blocker.as_str(),
             LANE_HUMAN,
             // no author is empty, so that spares nobody
-            if spare_worker { format!("agent:{issue}") } else { String::new() }
+            if spare_worker {
+                format!("agent:{issue}")
+            } else {
+                String::new()
+            }
         ],
     )
     .map_err(backend)?;
