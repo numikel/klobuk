@@ -359,7 +359,7 @@ struct LimitNews {
 /// about the pause or about its end.
 fn limits_news(ctx: &Ctx, worker: &Worker<'_>, reminders: &mut RemindState) -> Result<LimitNews, AppError> {
     // a loop with nothing to start or send asks nowhere else, and a reset by hand must still end its
-    // pause: `Ctx::pause` probes first once the reading is old
+    // pause: `Ctx::pause` probes first once the reading is old, unless the pause waits for the owner
     let pause = ctx.brake().pause().and_then(|_| ctx.pause());
     let now = local_now();
     let notice = remind::notify_limits(ctx, &*worker.rt, reminders, pause.as_ref(), now)?;
@@ -1147,6 +1147,9 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // starting the loop is how the owner resumes a pause that `limits.after_reset = "wait"` held; here,
     // so that a refused second loop and a single `--once` tick leave it in place
     ctx.release_hold();
+    // asked before the first tick's `brake`, which would hold the pause again from an old reading, and
+    // a held pause asks no probe
+    ctx.pause();
     eprintln!(
         "klobuk serve: every {interval}s{} (Ctrl+C to stop)",
         if a.dispatch { " with dispatch" } else { "" }

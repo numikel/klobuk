@@ -367,6 +367,10 @@ When a window's use reaches 100 minus its reserve, the loop pauses. By default i
 once that window resets, or once a newer reading shows that you reset the limits by hand. With
 `limits.after_reset = "wait"` it stays paused past either until you
 stop it (`klobuk serve --stop`, or `X` in the TUI) and start `klobuk serve` again; a single `klobuk serve --once` does not resume it.
+The new loop asks for a fresh reading first (see below) when the stored one is older than
+`limits.max_reading_age_minutes` and the last probe is `limits.probe_interval_minutes` ago. If you
+reset the limits by hand and start it sooner, it pauses again on the old reading and then asks
+nobody: stop it and start it once more after those times (5 minutes each by default).
 During the pause it starts no worker or reviewer, sends no review findings,
 gate failure or conflict back to a worker, and sends no turn again after an API error.
 The merge queue goes on, because rebases, gates and merges use no account usage: an approved branch
@@ -390,8 +394,8 @@ repositories of your user. klobuk reads no credentials and calls no endpoint its
 
 **When no session reports**, the reading ages out: between tasks, or while gates run for half an
 hour. Before it starts a worker or a reviewer, sends findings back or prompts a worker again, and
-while it is paused, `klobuk serve` then asks Claude Code itself: it runs `claude -p /usage`, without
-a shell, in
+while it is paused (not while `after_reset = "wait"` holds the pause), `klobuk serve` then asks Claude
+Code itself: it runs `claude -p /usage`, without a shell, in
 `--safe-mode`, and reads the two lines `Current session` and `Current week (all models)`. That makes
 no model request and costs nothing. The answer is stored in `limits.json` like a reading of a
 session, dated by the time of the probe. The probe runs at most once in

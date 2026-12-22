@@ -331,12 +331,17 @@ struct LiveServe {
 
 impl LiveServe {
     fn start(repo: &Repo, args: &[&str]) -> LiveServe {
+        LiveServe::start_env(repo, args, &[])
+    }
+
+    fn start_env(repo: &Repo, args: &[&str], env: &[(&str, &str)]) -> LiveServe {
         use std::io::{BufRead, Read};
         use std::process::Stdio;
         let mut child = repo
             .klobuk()
             .args(args)
             .arg("--json")
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3137,4 +3142,36 @@ fn a_paused_loop_asks_the_probe_once_its_reading_is_old() {
     assert!(tick().is_null(), "a current reading needs no probe");
     usage_read_ago(&repo, "seven_day", 92.0, 1_800);
     assert_eq!(tick(), "claude is not installed or not on PATH");
+}
+
+/// The first brake of a tick would hold the pause again from the old reading, and a held pause asks no
+/// probe: the loop the owner starts again has to ask before that.
+#[test]
+fn starting_serve_again_in_wait_mode_asks_the_probe_before_it_holds_the_pause() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    repo.ok(&["config", "set", "limits.after_reset", "wait"]);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let window = |used: f64| serde_json::json!({ "used_percentage": used, "resets_at": now + 3_600, "observed_at": now - 1_800 });
+    usage_file(
+        &repo,
+        &serde_json::json!({ "five_hour": window(10.0), "seven_day": window(92.0) }).to_string(),
+    );
+    // a tick by hand holds the pause and, with nothing to start, asks nobody
+    let once = repo.ok(&["serve", "--once"]);
+    assert!(once["paused"].is_string(), "{once}");
+    assert!(repo.ok(&["repo", "status"])["probe_failure"].is_null());
+
+    let live = LiveServe::start_env(
+        &repo,
+        &["serve", "--dispatch", "--interval", "1"],
+        &[(common::ENV_PROBE, "klobuk-no-such-program")],
+    );
+    assert_eq!(
+        repo.ok(&["repo", "status"])["probe_failure"],
+        "claude is not installed or not on PATH",
+        "{}",
+        live.first
+    );
+    live.stop();
 }
