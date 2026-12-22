@@ -20,7 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Schema version written by `schema.sql` and produced by the migration; `klobuk doctor` expects it.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct SqliteStore {
@@ -101,8 +101,11 @@ impl SqliteStore {
         }
         match read_schema_version(&conn)? {
             SCHEMA_VERSION => Ok(()),
-            1 => migrate_v1_to_v2(&conn).and_then(|()| migrate_v2_to_v3(&conn)),
-            2 => migrate_v2_to_v3(&conn),
+            1 => migrate_v1_to_v2(&conn)
+                .and_then(|()| migrate_v2_to_v3(&conn))
+                .and_then(|()| migrate_v3_to_v4(&conn)),
+            2 => migrate_v2_to_v3(&conn).and_then(|()| migrate_v3_to_v4(&conn)),
+            3 => migrate_v3_to_v4(&conn),
             v => Err(StoreError::Backend(format!(
                 "unsupported schema version {v} (this build supports 1..={SCHEMA_VERSION})"
             ))),
@@ -261,6 +264,35 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<(), StoreError> {
         return Ok(());
     }
     tx.execute_batch(MIGRATE_V2_TO_V3_SQL).map_err(backend)?;
+    tx.commit().map_err(backend)
+}
+
+/// v3 -> v4 only adds the `permissions` table.
+const MIGRATE_V3_TO_V4_SQL: &str = "
+CREATE TABLE permissions (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  issue_id   TEXT NOT NULL,
+  run_id     TEXT NOT NULL REFERENCES runs(id),
+  tool       TEXT NOT NULL,
+  input      TEXT NOT NULL,
+  state      TEXT NOT NULL CHECK (state IN ('pending','allowed','allowed_run','denied','unanswered')),
+  reason     TEXT,
+  covered_by INTEGER REFERENCES permissions(id),
+  asked_at   TEXT NOT NULL,
+  seen_at    TEXT NOT NULL,
+  settled_at TEXT
+);
+CREATE INDEX permissions_run ON permissions (run_id, state);
+UPDATE meta SET value = '4' WHERE key = 'schema_version';
+";
+
+fn migrate_v3_to_v4(conn: &Connection) -> Result<(), StoreError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(backend)?;
+    // Another process may have finished the migration while this one waited for the write lock.
+    if read_schema_version(&tx)? != 3 {
+        return Ok(());
+    }
+    tx.execute_batch(MIGRATE_V3_TO_V4_SQL).map_err(backend)?;
     tx.commit().map_err(backend)
 }
 
@@ -831,6 +863,39 @@ impl IssueStore for SqliteStore {
 
     fn update_merge(&self, id: i64, p: &MergePatch) -> Result<MergeItem, StoreError> {
         runs::update_merge(self, id, p)
+    }
+
+    fn request_permission(&self, run_id: &str, tool: &str, input: &str) -> Result<Permission, StoreError> {
+        runs::request_permission(self, run_id, tool, input)
+    }
+
+    fn permission(&self, id: i64) -> Result<Option<Permission>, StoreError> {
+        runs::permission(self, id)
+    }
+
+    fn pending_permissions(&self) -> Result<Vec<Permission>, StoreError> {
+        runs::pending_permissions(self)
+    }
+
+    fn answer_permission(
+        &self,
+        id: i64,
+        a: &PermissionAnswer,
+        actor: &str,
+    ) -> Result<Permission, StoreError> {
+        runs::answer_permission(self, id, a, actor)
+    }
+
+    fn touch_permission(&self, id: i64) -> Result<(), StoreError> {
+        runs::touch_permission(self, id)
+    }
+
+    fn close_permissions(&self, run_id: &str, call: Option<(&str, &str)>) -> Result<(), StoreError> {
+        runs::close_permissions(self, run_id, call)
+    }
+
+    fn close_permission(&self, id: i64) -> Result<(), StoreError> {
+        runs::close_permission(self, id)
     }
 
     fn record_validation(&self, v: &NewValidation) -> Result<Validation, StoreError> {

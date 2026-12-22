@@ -247,6 +247,59 @@ mod tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionState {
+    Pending,
+    /// Allowed for one call.
+    Allowed,
+    /// Allowed, and the answer to later identical requests of the same run.
+    AllowedRun,
+    Denied,
+    /// Nobody answered through klobuk: the hook gave up, or the window of the session did.
+    Unanswered,
+}
+str_enum!(PermissionState, "permission state", {
+    Pending => "pending", Allowed => "allowed", AllowedRun => "allowed_run", Denied => "denied",
+    Unanswered => "unanswered",
+});
+
+/// One tool call a session asked permission for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permission {
+    pub id: i64,
+    pub issue_id: IssueId,
+    pub run_id: String,
+    pub tool: String,
+    /// The tool's input as JSON text, as the session sent it.
+    pub input: String,
+    pub state: PermissionState,
+    /// The reason of a denial.
+    pub reason: Option<String>,
+    /// The request whose "for this run" answer allowed this one.
+    pub covered_by: Option<i64>,
+    pub asked_at: String,
+    pub settled_at: Option<String>,
+}
+
+/// What the owner says to a pending [`Permission`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionAnswer {
+    Once,
+    /// This call, and every later one of the run with the same tool and input.
+    ForRun,
+    /// The sentence the session receives as the reason.
+    Deny(String),
+}
+
+/// How long after the last sign of its hook a pending request can still be answered.
+pub const PERMISSION_STALE_S: i64 = 60;
+
+/// Event: a session asked for permission; payload `{id, tool, state}`.
+pub const PERMISSION_ASKED: &str = "permission.asked";
+/// Event: the owner answered a request; payload `{id, state}`.
+pub const PERMISSION_ANSWERED: &str = "permission.answered";
+
 /// Event: a run whose worker ended its turn now waits for the owner; payload `{comment_id}`.
 pub const OWNER_WAIT: &str = "run.owner_wait";
 /// Event: the hook recorded an AskUserQuestion dialog; payload `{tool_use_id, questions:[{id,text}]}`.

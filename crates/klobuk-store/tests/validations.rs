@@ -119,8 +119,8 @@ fn a_store_written_by_the_previous_schema_migrates_and_keeps_its_rows() {
     }
 
     let s = SqliteStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 3);
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(s.schema_version().unwrap(), 4);
     let id: IssueId = "kb-1".parse().unwrap();
     assert_eq!(s.get_issue(&id).unwrap().unwrap().title, "old");
     assert_eq!(s.merge_queue().unwrap().len(), 1);

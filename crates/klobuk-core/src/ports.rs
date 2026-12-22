@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ClaimError, StoreError};
 use crate::ids::IssueId;
 use crate::model::*;
-use crate::run::{MergeItem, MergePatch, NewRun, NewValidation, Run, RunPatch, Validation};
+use crate::run::{
+    MergeItem, MergePatch, NewRun, NewValidation, Permission, PermissionAnswer, Run, RunPatch, Validation,
+};
 use crate::runtime::{AgentRuntime, RuntimeError};
 
 /// How `import_jsonl` treats existing rows.
@@ -130,6 +132,26 @@ pub trait IssueStore: Send + Sync {
     /// FIFO by id.
     fn merge_queue(&self) -> Result<Vec<MergeItem>, StoreError>;
     fn update_merge(&self, id: i64, p: &MergePatch) -> Result<MergeItem, StoreError>;
+
+    // ---- permission requests ----
+    /// Records a request of `run_id`, in **one** write transaction with the look for a grant: a request
+    /// an earlier `ForRun` answer of the same run covers comes back `allowed` with `covered_by` set,
+    /// any other one `pending`.
+    fn request_permission(&self, run_id: &str, tool: &str, input: &str) -> Result<Permission, StoreError>;
+    fn permission(&self, id: i64) -> Result<Option<Permission>, StoreError>;
+    /// The requests that wait for the owner, oldest first: `pending`, of a run that has not ended, whose
+    /// hook gave a sign within [`crate::run::PERMISSION_STALE_S`].
+    fn pending_permissions(&self) -> Result<Vec<Permission>, StoreError>;
+    /// `Conflict` when the request does not wait any more; `Validation` for a denial without a reason.
+    /// `ForRun` also allows the other pending requests of the run with the same tool and input.
+    fn answer_permission(&self, id: i64, a: &PermissionAnswer, actor: &str)
+        -> Result<Permission, StoreError>;
+    /// The hook of a pending request is still waiting.
+    fn touch_permission(&self, id: i64) -> Result<(), StoreError>;
+    /// Marks the pending requests of `run_id` `unanswered`; with `call`, only those of that tool and input.
+    fn close_permissions(&self, run_id: &str, call: Option<(&str, &str)>) -> Result<(), StoreError>;
+    /// Marks one request `unanswered` if it is still pending.
+    fn close_permission(&self, id: i64) -> Result<(), StoreError>;
 
     // ---- validation history ----
     /// Appends one finished validation run; `finished_at` is now. Nothing is ever pruned.

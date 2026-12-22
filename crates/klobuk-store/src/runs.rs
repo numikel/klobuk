@@ -2,6 +2,8 @@
 
 use klobuk_core::*;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use crate::{append_event_tx, backend, row, SqliteStore};
 
@@ -442,5 +444,210 @@ pub(crate) fn validations(
             .query_map(params![issue.map(IssueId::as_str)], validation_row)
             .map_err(backend)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+    })
+}
+
+const PERMISSION_COLS: &str =
+    "id, issue_id, run_id, tool, input, state, reason, covered_by, asked_at, settled_at";
+
+fn permission_row(r: &Row<'_>) -> rusqlite::Result<Permission> {
+    let issue: String = r.get(1)?;
+    let state: String = r.get(5)?;
+    Ok(Permission {
+        id: r.get(0)?,
+        issue_id: issue.parse().map_err(|e| conv(1, e))?,
+        run_id: r.get(2)?,
+        tool: r.get(3)?,
+        input: r.get(4)?,
+        state: state.parse().map_err(|e| conv(5, e))?,
+        reason: r.get(6)?,
+        covered_by: r.get(7)?,
+        asked_at: r.get(8)?,
+        settled_at: r.get(9)?,
+    })
+}
+
+fn permission_by_id(c: &Connection, id: i64) -> Result<Option<Permission>, StoreError> {
+    c.query_row(
+        &format!("SELECT {PERMISSION_COLS} FROM permissions WHERE id = ?1"),
+        params![id],
+        permission_row,
+    )
+    .optional()
+    .map_err(backend)
+}
+
+fn require_permission(c: &Connection, id: i64) -> Result<Permission, StoreError> {
+    permission_by_id(c, id)?.ok_or_else(|| StoreError::NotFound(format!("permission request #{id}")))
+}
+
+/// Whether the hook of a request seen last at `seen_at` can still take an answer.
+fn hook_waits(seen_at: &str) -> bool {
+    OffsetDateTime::parse(seen_at, &Rfc3339)
+        .is_ok_and(|t| (OffsetDateTime::now_utc() - t).whole_seconds() <= PERMISSION_STALE_S)
+}
+
+pub(crate) fn request_permission(
+    store: &SqliteStore,
+    run_id: &str,
+    tool: &str,
+    input: &str,
+) -> Result<Permission, StoreError> {
+    store.with_tx(|tx| {
+        let run = require_run(tx, run_id)?;
+        let grant: Option<i64> = if run.state.is_terminal() {
+            None
+        } else {
+            tx.query_row(
+                "SELECT id FROM permissions WHERE run_id = ?1 AND tool = ?2 AND input = ?3 AND state = 'allowed_run'
+                 ORDER BY id LIMIT 1",
+                params![run_id, tool, input],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(backend)?
+        };
+        let state = if grant.is_some() { PermissionState::Allowed } else { PermissionState::Pending };
+        let now = now_rfc3339();
+        tx.execute(
+            "INSERT INTO permissions (issue_id, run_id, tool, input, state, covered_by, asked_at, seen_at, settled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, CASE WHEN ?6 IS NULL THEN NULL ELSE ?7 END)",
+            params![run.issue_id.as_str(), run_id, tool, input, state.as_str(), grant, now],
+        )
+        .map_err(backend)?;
+        let id = tx.last_insert_rowid();
+        append_event_tx(
+            tx,
+            &NewEvent {
+                kind: PERMISSION_ASKED.into(),
+                issue_id: Some(run.issue_id.clone()),
+                run_id: Some(run_id.to_string()),
+                actor: Some("hook".into()),
+                payload: serde_json::json!({ "id": id, "tool": tool, "state": state.as_str() }),
+            },
+        )?;
+        require_permission(tx, id)
+    })
+}
+
+pub(crate) fn permission(store: &SqliteStore, id: i64) -> Result<Option<Permission>, StoreError> {
+    store.read(|c| permission_by_id(c, id))
+}
+
+pub(crate) fn pending_permissions(store: &SqliteStore) -> Result<Vec<Permission>, StoreError> {
+    store.read(|c| {
+        let mut stmt = c
+            .prepare(&format!(
+                "SELECT {PERMISSION_COLS}, seen_at FROM permissions WHERE state = 'pending' AND run_id IN
+                 (SELECT id FROM runs WHERE state NOT IN ('succeeded','failed','aborted')) ORDER BY id"
+            ))
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([], |r| Ok((permission_row(r)?, r.get::<_, String>(10)?)))
+            .map_err(backend)?;
+        let all = rows.collect::<Result<Vec<_>, _>>().map_err(backend)?;
+        Ok(all
+            .into_iter()
+            .filter(|(_, seen)| hook_waits(seen))
+            .map(|(p, _)| p)
+            .collect())
+    })
+}
+
+pub(crate) fn answer_permission(
+    store: &SqliteStore,
+    id: i64,
+    answer: &PermissionAnswer,
+    actor: &str,
+) -> Result<Permission, StoreError> {
+    let (state, reason) = match answer {
+        PermissionAnswer::Once => (PermissionState::Allowed, None),
+        PermissionAnswer::ForRun => (PermissionState::AllowedRun, None),
+        PermissionAnswer::Deny(why) if why.trim().is_empty() => {
+            return Err(StoreError::Validation("a denial needs a reason".into()))
+        }
+        PermissionAnswer::Deny(why) => (PermissionState::Denied, Some(why.trim())),
+    };
+    store.with_tx(|tx| {
+        let p = require_permission(tx, id)?;
+        let seen: String = tx
+            .query_row(
+                "SELECT seen_at FROM permissions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(backend)?;
+        let waits = p.state == PermissionState::Pending
+            && !require_run(tx, &p.run_id)?.state.is_terminal()
+            && hook_waits(&seen);
+        if !waits {
+            return Err(StoreError::Conflict(format!(
+                "permission request #{id} does not wait for an answer any more"
+            )));
+        }
+        let now = now_rfc3339();
+        tx.execute(
+            "UPDATE permissions SET state = ?2, reason = ?3, settled_at = ?4 WHERE id = ?1",
+            params![id, state.as_str(), reason, now],
+        )
+        .map_err(backend)?;
+        if state == PermissionState::AllowedRun {
+            tx.execute(
+                "UPDATE permissions SET state = 'allowed', covered_by = ?1, settled_at = ?2
+                 WHERE state = 'pending' AND run_id = ?3 AND tool = ?4 AND input = ?5",
+                params![id, now, p.run_id, p.tool, p.input],
+            )
+            .map_err(backend)?;
+        }
+        append_event_tx(
+            tx,
+            &NewEvent {
+                kind: PERMISSION_ANSWERED.into(),
+                issue_id: Some(p.issue_id.clone()),
+                run_id: Some(p.run_id.clone()),
+                actor: Some(actor.to_string()),
+                payload: serde_json::json!({ "id": id, "state": state.as_str() }),
+            },
+        )?;
+        require_permission(tx, id)
+    })
+}
+
+pub(crate) fn touch_permission(store: &SqliteStore, id: i64) -> Result<(), StoreError> {
+    store.with_tx(|tx| {
+        tx.execute(
+            "UPDATE permissions SET seen_at = ?2 WHERE id = ?1",
+            params![id, now_rfc3339()],
+        )
+        .map_err(backend)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn close_permissions(
+    store: &SqliteStore,
+    run_id: &str,
+    call: Option<(&str, &str)>,
+) -> Result<(), StoreError> {
+    let (tool, input) = call.unzip();
+    store.with_tx(|tx| {
+        tx.execute(
+            "UPDATE permissions SET state = 'unanswered', settled_at = ?4 WHERE state = 'pending' AND run_id = ?1
+             AND (?2 IS NULL OR tool = ?2 AND input = ?3)",
+            params![run_id, tool, input, now_rfc3339()],
+        )
+        .map_err(backend)?;
+        Ok(())
+    })
+}
+
+pub(crate) fn close_permission(store: &SqliteStore, id: i64) -> Result<(), StoreError> {
+    store.with_tx(|tx| {
+        tx.execute(
+            "UPDATE permissions SET state = 'unanswered', settled_at = ?2 WHERE id = ?1 AND state = 'pending'",
+            params![id, now_rfc3339()],
+        )
+        .map_err(backend)?;
+        Ok(())
     })
 }
