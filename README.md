@@ -560,7 +560,7 @@ klobuk run abort mp-3      # stop the worker, release the claim, keep the worktr
 ```
 
 TUI keys: `1`–`7` views (Now, Board, Agents, Inbox, Queue, Log, Config), `Tab`/`Shift+Tab` cycle,
-`j`/`k` move, `g`/`G` jump, `Enter` details, `a` answer, `s` start the selected ready issue,
+`j`/`k` move, `g`/`G` jump, `Enter` details (`PageUp`/`PageDown` scroll them), `a` answer, `s` start the selected ready issue,
 `m` enqueue for merge (in the Inbox: mark one issue read, `M` all), `f` focus the worker's pane,
 `v` re-verify a failed run, `x` abort, `t` tick, `S`/`X`/`L` start, stop and focus the loop, `?`
 every binding, `q` quit. The Now view is the
@@ -626,8 +626,21 @@ fails, which a read-only reviewer cannot do. The verdict carries a plain `Ran:` 
 it ran and a plain `Not run:` line with every criterion it did not run and the reason (`queue gate`
 or `needs a write`; `Not run: none` when there is nothing to list). A criterion that is neither
 readable from the diff, nor run, nor on `Not run:` is a reason for `changes`. The `Not run:` line is
-for you: it is read as part of the verdict but never sent to the author as a finding. The review
-brief is kept under `.factory/runs/<review-run-id>/brief.md` in the repository, next to the
+for you: it is read as part of the verdict but never sent to the author as a finding.
+
+Each criterion is also ticked off, so you can see afterwards which was checked and how. As its first
+step the reviewer puts the criteria into the task list of its session, one task per criterion, and
+completes each as it settles it; you watch that in its pane (klobuk turns the task tools on for
+reviewer sessions). The verdict names the criteria by number: `Ran:` puts the numbers before a
+command (`2: cargo test export`), `Read:` lists those read from the diff, `Not run:` gives a number
+with its reason (`4 (queue gate)`) and, under `changes:`, `Failing:` lists those that do not hold.
+When the loop reads the verdict it saves the result with the issue (round, time, reviewer run) and
+writes `checklist.md` next to the kept brief. `klobuk issue show` and the details in the Board view
+mark each criterion `[x]` confirmed, `[!]` failing, `[-]` not run or `[ ]` unsettled, with the
+command or the reason under it. A later round replaces the result, and a criterion whose text you
+edit starts unchecked. The ticks are only shown: no approve or merge is refused because of them.
+
+The review brief is kept under `.factory/runs/<review-run-id>/brief.md` in the repository, next to the
 reports, because the review worktree is removed after the merge. Briefs and send-back files call
 `klobuk` by its bare name when the running binary is the one on `PATH` and by its full path
 otherwise, so the account's home directory stays out of anything an agent may quote in a comment.
