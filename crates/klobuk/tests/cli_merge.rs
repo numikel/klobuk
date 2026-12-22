@@ -2710,6 +2710,66 @@ fn gate_reruns(f: &F) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The first run after the rebase hangs until its timeout; a second one says it began (`second`),
+/// waits for `go` and passes.
+const LINT_HANGS_THEN_WAITS: &str = "import os, sys, time\nd = sys.argv[1]\nif os.path.exists('README.txt'):\n    if not os.path.exists(d + '/first'):\n        open(d + '/first', 'w').write('x')\n        time.sleep(60)\n    else:\n        open(d + '/second', 'w').write('x')\n        for _ in range(600):\n            if os.path.exists(d + '/go'):\n                break\n            time.sleep(0.1)\n";
+
+/// Runs `merge tick --once` in a child process and skips the item as the operator would once the gate
+/// run that writes `marker` has begun. `timeout_s` leaves the skip time to land before the gate ends.
+fn skip_during_the_gate_run(marker: &str) -> Lint {
+    let l = lint_setup(LINT_HANGS_THEN_WAITS, "timeout_s = 20\n");
+    let f = &l.f;
+    let mut cmd = f.repo.klobuk();
+    cmd.args(["merge", "tick", "--once", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let tick = cmd.spawn().unwrap();
+    let began = l._dir.path().join(marker);
+    for _ in 0..1200 {
+        if began.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(began.exists(), "the gate run never began");
+    f.repo.ok(&["merge", "skip", &f.issue]);
+    std::fs::write(l._dir.path().join("go"), "x").unwrap();
+    let out = tick.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "tick: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    l
+}
+
+fn assert_left_skipped(f: &F) {
+    assert_eq!(store(f).merge_queue().unwrap()[0].state, MergeState::Skipped);
+    assert!(
+        !main_has(f, "src/greet.rs"),
+        "the skipped branch must not reach main"
+    );
+    assert!(comments_of(f, CommentType::Blocker).is_empty());
+}
+
+#[test]
+fn an_item_skipped_while_a_gate_that_then_times_out_runs_is_not_queued_again() {
+    let l = skip_during_the_gate_run("first");
+    assert_left_skipped(&l.f);
+    assert!(gate_reruns(&l.f).is_empty());
+    assert!(
+        !l._dir.path().join("second").exists(),
+        "the gate was not run again"
+    );
+}
+
+#[test]
+fn an_item_skipped_while_the_rerun_of_a_stopped_gate_runs_is_not_merged() {
+    let l = skip_during_the_gate_run("second");
+    assert_left_skipped(&l.f);
+}
+
 /// Sleeps past its `timeout_s` on its first run after the rebase, then passes.
 const LINT_HANGS_ONCE: &str = "import os, sys, time\nseen = sys.argv[1] + '/seen'\nif os.path.exists('README.txt') and not os.path.exists(seen):\n    open(seen, 'w').write('x')\n    time.sleep(60)\n";
 

@@ -862,7 +862,7 @@ fn process(ctx: &Ctx, item: &MergeItem) -> Result<MergeItem, AppError> {
             process(ctx, &done)
         }
         Some(done) => Ok(done),
-        // the operator skipped or retried the item during a rerun: the item is theirs now
+        // the operator skipped or retried the item while its gates ran: the item is theirs now
         None => ctx
             .store
             .merge_queue()?
@@ -1132,8 +1132,8 @@ fn verified_gate_results(
 /// item again, see [`GATE_RERUN`]), then the review (if one is wanted) and
 /// the integration. `mode` says where a check of the default branch after a merge will run.
 ///
-/// `None` when the item stopped being `gating` while a foreign rerun ran (the operator skipped or
-/// retried it): the result belongs to nobody and the item is left alone.
+/// `None` when the item stopped being `gating` while its gates or a foreign rerun ran (the operator
+/// skipped or retried it): the result belongs to nobody and the item is left alone.
 fn conclude(
     ctx: &Ctx,
     job: MergeJob,
@@ -1145,6 +1145,11 @@ fn conclude(
         return Ok(None);
     };
     record_merge(ctx, &job, &rerun);
+    // the operator may have skipped or retried the item while its gates ran (`merge tick` runs them in
+    // this process, so nothing else has looked): whatever they said, the item is theirs now
+    if !still_gating(ctx, job.item.id)? {
+        return Ok(None);
+    }
     let results = rerun;
     let MergeJob {
         item, run, wt, head, ..
