@@ -463,7 +463,10 @@ ends its turn. A run whose worker has ended its turn with an open BLOCKER or QUE
 header show the first line of the comment, and the reply (`a` in the TUI, or
 `klobuk run reply <id> "…"`) answers it and sends the worker on. An ANSWER posted with
 `klobuk issue comment` is typed into its pane on the next tick. A worker still inside its turn is not
-shown as waiting. A run whose pane is gone, or whose idle session stopped reporting, fails with that
+shown as waiting, unless klobuk holds its question (`questions = "klobuk"`): that run is shown as
+waiting while its hook waits, `klobuk run reply` stores your text as the ANSWER to every question still
+open and types nothing, and an ANSWER posted with `klobuk issue comment` is returned to the worker by
+the hook. A run whose pane is gone, or whose idle session stopped reporting, fails with that
 reason; its issue is `ready` again and a new start goes on from the kept branch.
 
 After a restart of the computer Herdr reopens the panes and starts each session as

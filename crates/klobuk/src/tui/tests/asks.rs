@@ -257,3 +257,39 @@ fn a_in_now_and_in_the_inbox_opens_the_window() {
         );
     }
 }
+
+/// The hook gave up and the commit that followed raised a permission prompt: the pane is where that
+/// is answered, so `a` shows it, from the run and from the question's own row in Now and Inbox.
+#[test]
+fn a_shows_the_pane_while_a_held_run_is_blocked_on_a_permission_prompt() {
+    let mut s = snapshot();
+    s.runs.retain(|r| r.issue_id == id("asf-2"));
+    s.runs[0].state = RunState::Blocked;
+    s.issues.retain(|i| i.id == id("asf-2"));
+    s.blockers.clear();
+    s.questions = vec![question(4, "asf-2", "Which drink?", "2026-11-06T11:50:00Z")];
+    s.open_dialogs.insert(id("asf-2"), vec![4]);
+    s.held.insert(id("asf-2"), vec![drink()]);
+    s.needs_you = crate::tui::snapshot::compute_needs(&s);
+    let mut prompted = s.clone();
+    prompted.runs[0].exit_reason = Some(crate::worker::PERMISSION_PROMPT.into());
+
+    for view in ['1', '3', '4'] {
+        let mut a = App::new(prompted.clone());
+        a.handle_key(key(view));
+        a.handle_key(key('a'));
+        assert!(
+            matches!(a.mode(), Mode::Answer { .. }),
+            "view {view}: {:?}",
+            a.mode()
+        );
+    }
+    // a window that was open when the prompt came says so
+    let mut a = App::new(s);
+    a.handle_key(key('a'));
+    assert!(matches!(a.mode(), Mode::Questions(_)), "{:?}", a.mode());
+    assert!(!render_to_text(&a, 100, 30).contains("permission prompt"));
+    a.replace(prompted);
+    let t = render_to_text(&a, 100, 30);
+    assert!(t.contains("permission prompt"), "{t}");
+}

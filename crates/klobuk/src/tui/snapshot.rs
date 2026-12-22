@@ -28,7 +28,7 @@ use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{closed_dialog_ids, held_questions};
+use crate::worker::{closed_dialog_ids, held_questions, PERMISSION_PROMPT};
 use crate::worker::{
     is_marked_silent, is_unfinished, open_dialog_questions, read_gate_live, restored_session, GateLive,
     FIX_SENT_BACK,
@@ -287,6 +287,13 @@ impl Snapshot {
     }
 
     /// The row of a stopped worker of `id` that waits for a reply.
+    /// Whether the run of `id` waits on a permission prompt raised while klobuk holds its questions.
+    pub fn blocked_on_prompt(&self, id: &IssueId) -> bool {
+        self.run_for(id).is_some_and(|r| {
+            r.state == RunState::Blocked && r.exit_reason.as_deref() == Some(PERMISSION_PROMPT)
+        })
+    }
+
     pub fn reply_need(&self, id: &IssueId) -> Option<&Need> {
         self.needs_you
             .iter()
@@ -1015,7 +1022,16 @@ pub fn answer_question(snap: &Snapshot, id: IssueId, question: i64) -> Action {
         return stopped_reply_input(snap, id);
     }
     // the recorded dialog says it, not the run state, which lags a tick behind
-    if snap.open_dialogs.get(&id).is_some_and(|q| q.contains(&question)) {
+    // the pane first: a worker stopped on a permission prompt goes nowhere until it is answered
+    if snap.blocked_on_prompt(&id) {
+        return Action::OpenAnswer(id);
+    }
+    // a held question shows no dialog, also when the store still lists it as open
+    let held = snap
+        .held
+        .get(&id)
+        .is_some_and(|asks| asks.iter().any(|a| a.id == question));
+    if !held && snap.open_dialogs.get(&id).is_some_and(|q| q.contains(&question)) {
         return Action::OpenAnswer(id);
     }
     let note = if snap.is_scope_request(question) {

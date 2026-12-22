@@ -1035,7 +1035,16 @@ fn questions_overlay(frame: &mut Frame, area: Rect, asking: &Asking, snap: &Snap
             .map(|l| format!("{:indent$}{}", "", plain(&l)))
             .collect()
     };
-    let mut lines = vec![Line::styled(plain(&ask.header), theme.bold())];
+    let mut lines = Vec::new();
+    if snap.blocked_on_prompt(&asking.id) {
+        let note = "A permission prompt also waits in the pane: Esc, then `a`.";
+        lines.extend(
+            wrapped(note, 0)
+                .into_iter()
+                .map(|l| Line::styled(l, theme.warn())),
+        );
+    }
+    lines.push(Line::styled(plain(&ask.header), theme.bold()));
     lines.extend(wrapped(&ask.question, 0).into_iter().map(Line::from));
     lines.push(Line::default());
     // the lines of the highlighted option, to keep them on screen

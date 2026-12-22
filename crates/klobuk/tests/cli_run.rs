@@ -3217,7 +3217,7 @@ fn a_held_question_goes_to_its_answer_without_the_pane_or_the_agent_state() {
         watch_once(&f);
     }
     assert_eq!(active_run(&f).state, RunState::Blocked);
-    let (code, _, message) = f.repo.err(&["run", "reply", &f.issue, "go on"]);
+    let (code, _, message) = f.repo.err(&["run", "keys", &f.issue, "y"]);
     assert_eq!(code, 3, "{message}");
     assert!(message.contains("--type ANSWER"), "{message}");
     answer_colour(&f);
@@ -3298,7 +3298,7 @@ fn a_question_asked_again_after_esc_is_held_again() {
     });
     watch_once(&f);
     assert_eq!(active_run(&f).state, RunState::Blocked);
-    let (code, _, message) = f.repo.err(&["run", "reply", &f.issue, "go on"]);
+    let (code, _, message) = f.repo.err(&["run", "keys", &f.issue, "y"]);
     assert_eq!(code, 3, "{message}");
     // a second Esc counts too
     interrupt(&f);
@@ -3403,4 +3403,32 @@ fn run_reply_does_not_swallow_an_answer_that_was_not_typed() {
     assert!(typed.contains("Grant docs/a.md"), "{typed}");
     let shown = f.repo.ok(&["issue", "show", &f.issue]);
     assert!(shown.to_string().contains("docs/a.md\""), "{shown}");
+}
+
+/// What `run list` advises for a held run has to work: the text is the answer, through the store.
+#[test]
+fn the_advised_run_reply_answers_every_held_question_and_types_nothing() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    agent_reports(&f, "working");
+    let before = pane_ops(&f);
+    let mut call = colour_question();
+    let mut second = call["tool_input"]["questions"][0].clone();
+    second["question"] = "Which size?".into();
+    call["tool_input"]["questions"]
+        .as_array_mut()
+        .unwrap()
+        .push(second);
+    let child = spawn_hook_ask(&f, "2000", &call);
+    until_true("the run to wait", || active_run(&f).state == RunState::Blocked);
+    let out = f.repo.klobuk().args(["run", "list"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let advice = format!("klobuk run reply {} ", f.issue);
+    assert!(listed.contains(&advice), "{listed}");
+    f.repo.ok(&["run", "reply", &f.issue, "the usual one"]);
+    let v = hook_decision(child);
+    let answers = &v["hookSpecificOutput"]["updatedInput"]["answers"];
+    assert_eq!(answers["Which colour?"], "the usual one");
+    assert_eq!(answers["Which size?"], "the usual one");
+    assert_eq!(pane_ops(&f), before);
 }

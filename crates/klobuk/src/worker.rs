@@ -353,7 +353,7 @@ fn shows_question_dialog(screen: &str) -> bool {
 pub(crate) const HELD: &str = "klobuk";
 
 /// The reason of a run blocked on a prompt while it also has held questions.
-const PERMISSION_PROMPT: &str = "waiting on a permission prompt";
+pub(crate) const PERMISSION_PROMPT: &str = "waiting on a permission prompt";
 
 /// A waiting hook writes its mark every few seconds; an older one is of a hook that is gone.
 const HELD_FRESH_S: i64 = 60;
@@ -3453,10 +3453,13 @@ impl<'a> Worker<'a> {
 
     fn reply_with(&self, id: &IssueId, text: &str, wait: Duration) -> Result<Run, AppError> {
         let mut run = self.run_for(id)?;
+        // before anything that asks the pane or the agent
+        if self.answer_held(&run, text)? {
+            return Ok(run);
+        }
         if !run.state.is_terminal() {
             run = self.guarded(run)?.0;
         }
-        self.refuse_while_held(&run)?;
         // both read before the text goes out: a send takes a while, and the loop looks meanwhile
         let asked = self.newest_open_question(&run.issue_id)?;
         let waiting = self.stopped_with(&run)?;
@@ -3525,6 +3528,21 @@ impl<'a> Worker<'a> {
             DialogRecord::Cancelled if shown => AgentState::Idle,
             _ => seen,
         })
+    }
+
+    /// A reply to a worker whose hook waits is the ANSWER to every question still open: the hook takes
+    /// it from the store, nothing is typed. `false` when no hook of `run` waits for an answer.
+    fn answer_held(&self, run: &Run, text: &str) -> Result<bool, AppError> {
+        if !is_held(&self.ctx.root, run) {
+            return Ok(false);
+        }
+        let held = held_questions(&self.ctx.store, run)?;
+        let open: Vec<i64> = held.iter().filter(|q| q.answer.is_none()).map(|q| q.id).collect();
+        for id in &open {
+            // not noted as sent: the hook does that, or the loop types it when the hook is gone
+            self.add_answer(run, *id, text)?;
+        }
+        Ok(!open.is_empty())
     }
 
     /// Nothing is typed into a session whose hook waits for answers: they go through the store.
@@ -4730,15 +4748,19 @@ impl<'a> Worker<'a> {
 
     /// Records the ANSWER of a reply that has gone to the session.
     fn answer_comment(&self, run: &Run, id: i64, body: &str) -> Result<(), AppError> {
-        let answer = self.ctx.store.add_comment(&NewComment {
+        let answer = self.add_answer(run, id, body)?;
+        self.note_sent(run, answer.id)
+    }
+
+    fn add_answer(&self, run: &Run, id: i64, body: &str) -> Result<Comment, AppError> {
+        Ok(self.ctx.store.add_comment(&NewComment {
             issue_id: run.issue_id.clone(),
             author: LANE_HUMAN.to_string(),
             kind: CommentType::Answer,
             to_lane: run.issue_id.to_string(),
             body: body.to_string(),
             reply_to: Some(id),
-        })?;
-        self.note_sent(run, answer.id)
+        })?)
     }
 
     /// An agent that is idle although its run is `working`: when its last turn ended on a transient

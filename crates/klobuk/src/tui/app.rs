@@ -476,6 +476,10 @@ impl App {
             _ => return None,
         };
         let asks = self.snap.held.get(id)?;
+        // a permission prompt is answered in the pane: only a question row leads to the window then
+        if question.is_none() && self.snap.blocked_on_prompt(id) {
+            return None;
+        }
         if question.is_some_and(|q| asks.iter().all(|a| a.id != q)) {
             return None;
         }
@@ -485,8 +489,8 @@ impl App {
     /// Carries out what a view or a window asked for inside the app and returns what is left for the
     /// event loop.
     fn dispatch(&mut self, action: Action) -> Action {
-        // every way to answer such a worker leads to the window of its questions: nothing may be typed
-        // into its pane
+        // every way to answer such a worker leads to the window of its questions, except to its pane
+        // while a permission prompt waits there
         if let Some(window) = self.question_window(&action) {
             self.overlays.push(window);
             return Action::None;
