@@ -3197,7 +3197,7 @@ impl<'a> Worker<'a> {
         let answering = submit || answers_dialog(plain);
         // Where the dialog stands before the keys go out: a digit on a tab, or Enter on the review page.
         let before = if answering {
-            self.rt.read(&h, SCOPE_LIVE_LINES).unwrap_or_default()
+            self.pane_in_any_state(&h).unwrap_or_default()
         } else {
             String::new()
         };
@@ -3314,7 +3314,7 @@ impl<'a> Worker<'a> {
         let Ok(h) = Self::handle(run) else {
             return Ok(None);
         };
-        let before = self.rt.read(&h, SCOPE_LIVE_LINES).unwrap_or_default();
+        let before = self.pane_in_any_state(&h).unwrap_or_default();
         let DialogStep::Question {
             tabs,
             index,
@@ -3360,7 +3360,7 @@ impl<'a> Worker<'a> {
     fn submit_review(&self, h: &AgentHandle, wait: Duration) -> Result<String, AppError> {
         let deadline = Instant::now() + wait;
         loop {
-            let screen = self.rt.read(h, SCOPE_LIVE_LINES).unwrap_or_default();
+            let screen = self.pane_in_any_state(h).unwrap_or_default();
             if matches!(dialog_step(&screen), DialogStep::Review { .. }) {
                 if !first_option_has_cursor(&screen) {
                     return Err(AppError::conflict(
@@ -3415,7 +3415,7 @@ impl<'a> Worker<'a> {
         };
         if enter {
             let live = tail(
-                &self.rt.read(h, SCOPE_LIVE_LINES).unwrap_or_default(),
+                &self.pane_in_any_state(h).unwrap_or_default(),
                 BLOCKER_SCREEN_LINES,
             );
             if scope_dialog_grant(&live).as_ref() != Some(&globs) || !first_option_has_cursor(&live) {
@@ -3552,7 +3552,7 @@ impl<'a> Worker<'a> {
             // still runs nor a dialog it sits on may move the run out of it
             match info.state {
                 AgentState::Blocked if !matches!(run.state, RunState::Blocked | RunState::OverBudget) => {
-                    let screen = self.rt.read(&handle, 40).unwrap_or_default();
+                    let screen = self.pane_in_any_state(&handle).unwrap_or_default();
                     self.set_state(run, RunState::Blocked, None)?;
                     self.blocker(
                         run,
@@ -7338,6 +7338,32 @@ mod tests {
         FakeRuntime::new(fake_path(fx))
             .script(json!({ "info": [{ "state": state }], "screen": screen, "rows": 20 }))
             .unwrap();
+    }
+
+    #[test]
+    fn a_key_on_a_tab_row_in_a_short_pane_answers_no_question_by_itself() {
+        let fx = fixture();
+        let q = asking(&fx, "idle", NEW_TABS);
+        shows_in_a_short_pane(&fx, "working", NEW_TABS);
+        tick_watch(&fx);
+        shows_in_a_short_pane(&fx, "working", NEW_TABS);
+        let run = worker(&fx).keys(&fx.issue.id, &["1".to_string()]).unwrap();
+        assert_eq!(run.state, RunState::Blocked);
+        assert_eq!(answers_to(&fx, q.id), 0);
+    }
+
+    #[test]
+    fn the_blocker_of_a_short_pane_shows_the_dialog() {
+        let fx = fixture();
+        asking(&fx, "idle", NEW_ONE);
+        shows_in_a_short_pane(&fx, "working", NEW_ONE);
+        tick_watch(&fx);
+        let comments = fx.ctx.store.comments(&fx.issue.id).unwrap();
+        let blocker = comments.iter().find(|c| c.kind == CommentType::Blocker);
+        assert!(
+            blocker.is_some_and(|c| c.body.contains("Which colour")),
+            "{blocker:?}"
+        );
     }
 
     #[test]
