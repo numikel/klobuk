@@ -3935,7 +3935,14 @@ impl<'a> Worker<'a> {
         let h = Self::handle(&run)?;
         let asked = self.newest_open_question(&run.issue_id)?;
         // only a wait the loop has marked: a stray key on an idle pane answers nothing
-        let waiting = owner_wait_of(&self.ctx.store, &run)?;
+        let mut waiting = owner_wait_of(&self.ctx.store, &run)?;
+        // a key for a prompt of the pane is no answer to a question klobuk holds, seen by the loop or not
+        if waiting
+            .is_some_and(|w| held_questions(&self.ctx.store, &run).is_ok_and(|h| h.iter().any(|q| q.id == w)))
+            && self.rt.info(&h).is_ok_and(|a| a.state == AgentState::Blocked)
+        {
+            waiting = None;
+        }
         if let Some(globs) = self.granted_scope(&run, &h, keys)? {
             crate::commands::issue::scope(
                 self.ctx,

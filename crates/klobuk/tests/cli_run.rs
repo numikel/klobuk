@@ -3329,6 +3329,13 @@ fn a_permission_prompt_after_the_wait_reaches_the_owner() {
             .unwrap();
         watch_once(f);
     };
+    // a key for a prompt the loop has not seen yet is no answer either
+    shows(&f, "working");
+    fake(&f)
+        .script(serde_json::json!({ "info": [{ "state": "blocked" }], "screen": screen }))
+        .unwrap();
+    f.repo.ok(&["run", "keys", &f.issue, "y"]);
+    assert!(comments_of(&f, CommentType::Answer).is_empty());
     // before the answer
     shows(&f, "blocked");
     shows(&f, "blocked");
