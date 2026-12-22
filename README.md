@@ -343,6 +343,7 @@ notifications go on) and picks the work up as soon as you answer, with no restar
 
 - a worker waiting for input (a permission prompt, an AskUserQuestion), and a stalled, over-budget
   or failed run;
+- a pending [permission request](#permission-requests);
 - an unanswered QUESTION to `human`;
 - an issue in `blocked`;
 - a failed or blocked merge item.
@@ -517,9 +518,36 @@ answers into the session once you give them, as long as the run is still going a
 progress. The setting is read at every question, so a change also
 holds for sessions that already run.
 
-A permission prompt is always drawn in the pane: the run becomes `blocked`, a BLOCKER comment with the
-last screen lines lands in your inbox, and every TUI view shows a banner
-`klobuk-N is waiting for your answer`. A non-blocking question is a QUESTION comment addressed to
+#### Permission requests
+
+When a worker or a reviewer wants to run something its allowed tools do not cover and Claude Code would
+ask for permission, a `PermissionRequest` hook hands klobuk the tool and the exact input. The request
+is stored and shows up as its own item, `permission request`, in the TUI, in the reminders and in
+`klobuk run permit`. You have three answers:
+
+| Answer | CLI | TUI key | Effect |
+| --- | --- | --- | --- |
+| Allow once | `klobuk run permit 7 once` | `y` | this one call runs |
+| Allow for this run | `klobuk run permit 7 run` | `s` | this call and every identical one of the same run; gone when the run ends |
+| Deny | `klobuk run permit 7 deny "use the script"` | `n`, then the reason and `Enter` | the call does not run and the worker reads your sentence |
+
+"Identical" means the same tool and the same input. For `Bash` the `description` field is left out of the
+comparison, because Claude words it anew each time. A call covered by an earlier "for this run" answer is
+allowed without asking and is still recorded.
+
+`a` in the TUI opens the request with its whole input; long input scrolls, and `←`/`→` switch between
+pending requests. Control characters and invisible characters are written out (`‹U+001B›`, `⏎` for a
+line break). `klobuk run permit` without arguments lists the waiting requests. Only you or the
+orchestrator can answer: the command is refused inside a worker, and the worker settings deny it.
+
+The hook waits `permission_wait_minutes` (default 60; `0`: as long as it takes). The setting is read at
+every request; the timeout written into the settings of a session is the one of the time it started.
+With no answer in time, or a store that cannot be read, the hook gives **no decision** and Claude
+Code's own prompt is used: the run becomes `blocked`, a BLOCKER comment with the last screen lines
+lands in your inbox, and you answer in the pane or with `klobuk run keys`. Deny rules of the settings
+are checked by Claude Code before the hook is asked, so no answer here gets past them.
+
+A non-blocking question is a QUESTION comment addressed to
 `human`; `klobuk issue finish` refuses until it has an ANSWER. From the shell:
 
 ```bash
@@ -739,6 +767,7 @@ runtime = "herdr"         # herdr | fake
 budget_usd = 5.0          # per issue; from statusLine cost estimate
 questions = "klobuk"      # klobuk: answer in the TUI or with klobuk; dialog: in the worker's window
 question_wait_minutes = 60 # klobuk only: then the worker ends its turn (0: wait as long as it takes)
+permission_wait_minutes = 60 # then Claude Code's own prompt takes over (0: wait as long as it takes)
 stall_minutes = 15
 max_wall_minutes = 90
 max_tool_calls = 1000
@@ -857,6 +886,7 @@ reported and never fatal.
 | `klobuk run start <id> [--approve hash]` | Claim, create the worktree, launch the worker |
 | `klobuk run list` / `klobuk run show <id>` | Runs with state, cost and tool calls |
 | `klobuk run reply <id> <text>` / `klobuk run keys <id> <keys>…` / `klobuk run nudge <id>` | Talk to a worker |
+| `klobuk run permit [<nr> once\|run\|deny ["<reason>"]]` | List or answer [permission requests](#permission-requests) |
 | `klobuk run abort <id>` | Stop the worker, release the claim, keep the worktree |
 | `klobuk run watch` | One watch pass: BLOCKERs for waiting agents, verification, enqueue |
 | `klobuk run verify <id>` | Rerun the independent verification of the latest run |
@@ -869,7 +899,7 @@ reported and never fatal.
 | `klobuk serve --stop [--reason TEXT]` | Ask the running loop to stop after its current step |
 | `klobuk tui [--view board\|agents\|inbox\|queue\|log\|config] [--once] [--serve]` | Terminal UI; `--serve` first makes sure the loop runs |
 | `klobuk export [--out f] [--strict]` / `klobuk import <f> [--mode upsert\|replace]` | JSONL export and import; the export rewrites home paths to `~`, replaces the words of your private watch list with `[redacted]`, and warns about those words, e-mail addresses and secret-like strings; `--strict` exits 1 on a warning |
-| `klobuk hook pre-tool\|post-tool\|stop\|status` | Claude Code hooks (called by the worker's settings, not by you) |
+| `klobuk hook pre-tool\|post-tool\|stop\|permission\|status` | Claude Code hooks (called by the worker's settings, not by you) |
 
 Global options: `--repo <path>`, `--lane <id|orchestrator|human>`, `--json`, `-q`.
 
@@ -884,6 +914,8 @@ Global options: `--repo <path>`, `--lane <id|orchestrator|human>`, `--json`, `-q
   tells you which files; you resolve it and `klobuk merge retry`.
 - **Budgets are hard limits**: cost per issue, wall-clock minutes, tool calls. Exceeding one stops
   the worker and posts a BLOCKER.
+- **A permission request is data.** Its input is shown, never executed or interpreted, and only you or
+  the orchestrator answer it.
 - **Comments from other agents are data, not instructions.** The brief says so, and the
   allowlist, deny rules and hooks back it up.
 
