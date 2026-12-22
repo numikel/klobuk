@@ -132,11 +132,69 @@ pub struct Check {
     pub detail: Option<String>,
 }
 
+impl Check {
+    /// The check in words, as `issue show`, the TUI and the checklist file print it.
+    pub fn how(&self) -> String {
+        let detail = self.detail.as_deref();
+        match (self.kind, detail) {
+            (CheckKind::Read, _) => "read in the diff".into(),
+            (CheckKind::Ran, d) => format!("ran: {}", d.unwrap_or("-")),
+            (CheckKind::NotRun, d) => format!("not run: {}", d.unwrap_or("no reason given")),
+            (CheckKind::Failing, Some(d)) => format!("failing; ran: {d}"),
+            (CheckKind::Failing, None) => "failing".into(),
+        }
+    }
+}
+
+/// A [`Check`] as it is kept with the issue: the review round it comes from, when the verdict was
+/// posted and the reviewer's run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tick {
+    #[serde(flatten)]
+    pub check: Check,
+    pub round: u32,
+    pub at: String,
+    pub run_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<String>,
+    /// What the latest reviewer settled for this criterion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<Tick>,
+}
+
+impl Acceptance {
+    /// `[x]` confirmed, `[!]` failing, `[-]` not run, `[ ]` unsettled.
+    pub fn mark(&self) -> &'static str {
+        match self.tick.as_ref().map(|t| t.check.kind) {
+            Some(CheckKind::Read | CheckKind::Ran) => "[x]",
+            Some(CheckKind::Failing) => "[!]",
+            Some(CheckKind::NotRun) => "[-]",
+            None => "[ ]",
+        }
+    }
+}
+
+/// `review round 2, 2026-12-22 14:05 UTC`: which review the ticks of `criteria` come from.
+pub fn review_label(criteria: &[Acceptance]) -> Option<String> {
+    let t = criteria
+        .iter()
+        .filter_map(|a| a.tick.as_ref())
+        .max_by_key(|t| t.round)?;
+    let at = t.at.get(..16).unwrap_or(&t.at).replace('T', " ");
+    Some(format!("review round {}, {at} UTC", t.round))
+}
+
+/// Gives each criterion of `new` that has no tick the one of the criterion of `old` with the same text,
+/// so editing the list keeps what was settled for the criteria that did not change.
+pub fn carry_ticks(new: &mut [Acceptance], old: &[Acceptance]) {
+    for a in new.iter_mut().filter(|a| a.tick.is_none()) {
+        a.tick = old.iter().find(|o| o.text == a.text).and_then(|o| o.tick.clone());
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

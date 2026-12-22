@@ -219,6 +219,7 @@ fn create(ctx: &Ctx, a: &CreateArgs) -> Result<Rendered, AppError> {
             .map(|t| Acceptance {
                 text: t.clone(),
                 verify: None,
+                tick: None,
             })
             .collect(),
         estimate: a.estimate.clone(),
@@ -243,6 +244,7 @@ fn edit(ctx: &Ctx, a: &EditArgs) -> Result<Rendered, AppError> {
                 .map(|t| Acceptance {
                     text: t.clone(),
                     verify: None,
+                    tick: None,
                 })
                 .collect()
         }),

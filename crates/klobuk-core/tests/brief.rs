@@ -21,10 +21,12 @@ fn issue() -> Issue {
             Acceptance {
                 text: "prints hello".into(),
                 verify: Some("cargo run".into()),
+                tick: None,
             },
             Acceptance {
                 text: "tests pass".into(),
                 verify: None,
+                tick: None,
             },
         ],
         estimate: Some("S".into()),

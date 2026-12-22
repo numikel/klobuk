@@ -196,6 +196,7 @@ fn create_from_plan(
                 .map(|a| Acceptance {
                     text: a.clone(),
                     verify: None,
+                    tick: None,
                 })
                 .collect(),
             estimate: t.estimate.clone(),

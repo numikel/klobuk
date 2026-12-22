@@ -123,6 +123,7 @@ fn issue(i: &str, title: &str, status: Status) -> Issue {
         acceptance: vec![Acceptance {
             text: "works".into(),
             verify: None,
+            tick: None,
         }],
         estimate: None,
         labels: vec![],

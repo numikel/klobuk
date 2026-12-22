@@ -917,6 +917,7 @@ fn detailed() -> App {
         .map(|text| Acceptance {
             text: text.into(),
             verify: None,
+            tick: None,
         })
         .to_vec();
     s.runs[0].cost_usd = 1.12;

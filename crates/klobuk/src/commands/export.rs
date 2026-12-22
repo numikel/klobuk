@@ -140,6 +140,15 @@ fn redact_export(raw: &[u8], rules: &Rules, scan: bool) -> Result<(Vec<u8>, Vec<
                         (&id, None, &format!("acceptance[{k}].text")),
                         scan.then_some(&mut found),
                     );
+                    // the commands a reviewer ran come from its verdict
+                    if let Some(d) = a.tick.as_mut().and_then(|t| t.check.detail.as_mut()) {
+                        scrub(
+                            d,
+                            rules,
+                            (&id, None, &format!("acceptance[{k}].tick.detail")),
+                            scan.then_some(&mut found),
+                        );
+                    }
                     if let Some(v) = a.verify.as_mut() {
                         scrub(
                             v,

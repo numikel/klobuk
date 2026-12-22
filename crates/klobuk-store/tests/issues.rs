@@ -83,6 +83,7 @@ fn create_with_deps_and_list() {
     n.acceptance = vec![Acceptance {
         text: "works".into(),
         verify: Some("cargo test".into()),
+        tick: None,
     }];
     n.labels = vec!["risky".into()];
     let b = s.create_issue(&n).unwrap();

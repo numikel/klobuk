@@ -145,6 +145,30 @@ impl SqliteStore {
         })
     }
 
+    /// Replaces what reviewers settled for `id`'s criteria, `ticks` in their order. Writes nothing and
+    /// returns `false` when that is what the issue holds already.
+    pub fn record_ticks(&self, id: &IssueId, ticks: &[Option<Tick>]) -> Result<bool, StoreError> {
+        self.with_tx(|tx| {
+            let mut acceptance = require_issue(tx, id)?.acceptance;
+            let mut changed = false;
+            for (a, tick) in acceptance.iter_mut().zip(ticks) {
+                changed |= a.tick != *tick;
+                a.tick = tick.clone();
+            }
+            if changed {
+                let json =
+                    serde_json::to_string(&acceptance).map_err(|e| StoreError::Backend(e.to_string()))?;
+                tx.execute(
+                    "UPDATE issues SET acceptance=?2, updated_at=?3 WHERE id=?1",
+                    params![id.as_str(), json, now_rfc3339()],
+                )
+                .map_err(backend)?;
+                append_event_tx(tx, &event("issue.updated", id, None, serde_json::json!({})))?;
+            }
+            Ok(changed)
+        })
+    }
+
     /// Runs `f` inside an IMMEDIATE transaction, committing on `Ok`.
     pub(crate) fn with_tx<T, E>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T, E>) -> Result<T, E>
     where
@@ -415,7 +439,12 @@ impl IssueStore for SqliteStore {
             let body = p.body.as_deref().unwrap_or(&cur.body);
             let priority = p.priority.unwrap_or(cur.priority);
             let file_scope = p.file_scope.as_ref().unwrap_or(&cur.file_scope);
-            let acceptance = p.acceptance.as_ref().unwrap_or(&cur.acceptance);
+            let acceptance = p.acceptance.as_ref().map(|new| {
+                let mut new = new.clone();
+                carry_ticks(&mut new, &cur.acceptance);
+                new
+            });
+            let acceptance = acceptance.as_ref().unwrap_or(&cur.acceptance);
             let estimate = p.estimate.clone().unwrap_or(cur.estimate.clone());
             let labels = p.labels.as_ref().unwrap_or(&cur.labels);
             let parent_id = p.parent_id.clone().unwrap_or(cur.parent_id.clone());

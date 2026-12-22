@@ -6235,6 +6235,7 @@ mod tests {
                 acceptance: vec![Acceptance {
                     text: "prints hello".into(),
                     verify: None,
+                    tick: None,
                 }],
                 ..NewIssue::default()
             })
