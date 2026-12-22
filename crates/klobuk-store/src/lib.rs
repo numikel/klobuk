@@ -85,6 +85,11 @@ impl SqliteStore {
         Ok(store)
     }
 
+    /// Marks every open BLOCKER to the human on `issue` resolved: the owner has answered it.
+    pub fn resolve_blockers(&self, issue: &IssueId) -> Result<(), StoreError> {
+        self.with_tx(|tx| resolve_blockers_tx(tx, issue, false))
+    }
+
     fn migrate(&self) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let has_meta: bool = conn
@@ -491,6 +496,9 @@ impl IssueStore for SqliteStore {
                 params![id.as_str(), s.as_str(), closed_at, now],
             )
             .map_err(backend)?;
+            if s.is_terminal() {
+                resolve_blockers_tx(tx, id, false)?;
+            }
             append_event_tx(
                 tx,
                 &event(
@@ -629,6 +637,7 @@ impl IssueStore for SqliteStore {
                     params![id.as_str(), now],
                 )
                 .map_err(backend)?;
+                resolve_blockers_tx(tx, id, false)?;
                 append_event_tx(
                     tx,
                     &event(
@@ -782,17 +791,18 @@ impl IssueStore for SqliteStore {
             )
             .map_err(backend)?;
             let cid = tx.last_insert_rowid();
-            // An ANSWER that replies to a QUESTION of the same issue resolves it. `resolved_at IS
+            // An ANSWER that replies to a QUESTION or BLOCKER of the same issue resolves it. `resolved_at IS
             // NULL` keeps the first resolution time when a second answer comes in.
             if let (CommentType::Answer, Some(r)) = (c.kind, c.reply_to) {
                 tx.execute(
                     "UPDATE comments SET resolved_at = ?1
-                     WHERE id = ?2 AND issue_id = ?3 AND type = ?4 AND resolved_at IS NULL",
+                     WHERE id = ?2 AND issue_id = ?3 AND type IN (?4, ?5) AND resolved_at IS NULL",
                     params![
                         now_rfc3339(),
                         r,
                         c.issue_id.as_str(),
-                        CommentType::Question.as_str()
+                        CommentType::Question.as_str(),
+                        CommentType::Blocker.as_str()
                     ],
                 )
                 .map_err(backend)?;
@@ -939,6 +949,29 @@ impl IssueStore for SqliteStore {
     fn validations(&self, issue: Option<&IssueId>) -> Result<Vec<Validation>, StoreError> {
         runs::validations(self, issue)
     }
+}
+
+/// Marks the open BLOCKER comments to the human on `issue` resolved. With `spare_worker` the ones the
+/// issue's own worker wrote stay open: a session that goes on by itself has not been answered.
+pub(crate) fn resolve_blockers_tx(
+    tx: &Transaction<'_>,
+    issue: &IssueId,
+    spare_worker: bool,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE comments SET resolved_at = ?1
+         WHERE issue_id = ?2 AND type = ?3 AND to_lane = ?4 AND resolved_at IS NULL AND author <> ?5",
+        params![
+            now_rfc3339(),
+            issue.as_str(),
+            CommentType::Blocker.as_str(),
+            LANE_HUMAN,
+            // no author is empty, so that spares nobody
+            if spare_worker { format!("agent:{issue}") } else { String::new() }
+        ],
+    )
+    .map_err(backend)?;
+    Ok(())
 }
 
 /// A QUESTION that an ANSWER has resolved (`resolved_at` set by `add_comment`) needs nobody any more,

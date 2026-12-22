@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::{append_event_tx, backend, row, SqliteStore};
+use crate::{append_event_tx, backend, resolve_blockers_tx, row, SqliteStore};
 
 const RUN_COLS: &str = "id, issue_id, attempt, runtime, agent_name, workspace_id, pane_id, claude_session_id, transcript_path, \
      worktree, branch, base_sha, state, budget_usd, cost_usd, input_tokens, output_tokens, turns, tool_calls, exit_reason, \
@@ -128,6 +128,21 @@ pub(crate) fn update_run(store: &SqliteStore, id: &str, p: &RunPatch) -> Result<
             end_permissions(tx, id)?;
         }
         if state != cur.state {
+            // the run goes on: what stopped it is history. One that only left its prompt may have done
+            // so by itself, so what its own worker asked stays open
+            match state {
+                RunState::Finishing | RunState::Verifying | RunState::Succeeded => {
+                    resolve_blockers_tx(tx, &cur.issue_id, false)?;
+                }
+                RunState::Working => {
+                    let same_session = matches!(
+                        cur.state,
+                        RunState::Blocked | RunState::Stalled | RunState::OverBudget
+                    );
+                    resolve_blockers_tx(tx, &cur.issue_id, same_session)?;
+                }
+                _ => {}
+            }
             append_event_tx(
                 tx,
                 &NewEvent {
@@ -190,6 +205,7 @@ impl SqliteStore {
                 ),
             )?;
             if back {
+                resolve_blockers_tx(tx, &before.issue_id, true)?;
                 append_event_tx(
                     tx,
                     &event(
@@ -303,6 +319,7 @@ pub(crate) fn enqueue_merge(
         )
         .map_err(backend)?;
         let id = tx.last_insert_rowid();
+        resolve_blockers_tx(tx, issue, false)?;
         append_event_tx(
             tx,
             &NewEvent {
@@ -350,6 +367,9 @@ pub(crate) fn update_merge(store: &SqliteStore, id: i64, p: &MergePatch) -> Resu
         )
         .map_err(backend)?;
         if state != cur.state {
+            if matches!(state, MergeState::Queued | MergeState::Merged) {
+                resolve_blockers_tx(tx, &cur.issue_id, false)?;
+            }
             append_event_tx(
                 tx,
                 &NewEvent {

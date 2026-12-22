@@ -239,3 +239,129 @@ fn mark_read_advances_only_the_cursor_of_that_issue_and_lane() {
     assert_eq!(s.inbox(LANE_ORCHESTRATOR, true, false).unwrap().len(), 4);
     assert!(s.mark_read("  ", &a.id).is_err(), "empty lane is refused");
 }
+
+fn blocker(s: &SqliteStore, issue: &IssueId, author: &str) -> i64 {
+    comment(s, issue, author, CommentType::Blocker, "human", "stuck").id
+}
+
+fn resolved(s: &SqliteStore, issue: &IssueId, id: i64) -> bool {
+    let all = s.comments(issue).unwrap();
+    all.iter().find(|c| c.id == id).unwrap().resolved_at.is_some()
+}
+
+fn run_of(s: &SqliteStore, issue: &IssueId) -> Run {
+    s.create_run(&NewRun {
+        issue_id: issue.clone(),
+        runtime: "fake".into(),
+        worktree: ".worktrees/a".into(),
+        branch: "feat/a".into(),
+        base_sha: "base".into(),
+        budget_usd: None,
+    })
+    .unwrap()
+}
+
+fn to(s: &SqliteStore, run: &Run, state: RunState) {
+    let patch = RunPatch {
+        state: Some(state),
+        ..RunPatch::default()
+    };
+    s.update_run(&run.id, &patch).unwrap();
+}
+
+/// A worker's own BLOCKER and one of the orchestrator on a fresh issue with a run.
+fn blocked_pair(s: &SqliteStore) -> (IssueId, Run, i64, i64) {
+    let a = ready_issue(s, "a");
+    let run = run_of(s, &a.id);
+    let own = blocker(s, &a.id, &format!("agent:{}", a.id));
+    let theirs = blocker(s, &a.id, "orchestrator");
+    (a.id, run, own, theirs)
+}
+
+#[test]
+fn a_session_that_goes_on_by_itself_leaves_its_own_blocker_open() {
+    for stopped in [RunState::Blocked, RunState::Stalled] {
+        let (_d, s) = open();
+        let (a, run, own, theirs) = blocked_pair(&s);
+        to(&s, &run, stopped);
+        assert!(!resolved(&s, &a, theirs), "{stopped}: nothing went on yet");
+        to(&s, &run, RunState::Working);
+        assert!(resolved(&s, &a, theirs), "{stopped}: the run goes on");
+        assert!(!resolved(&s, &a, own), "{stopped}: nobody answered the worker");
+    }
+}
+
+#[test]
+fn a_run_that_goes_on_past_the_worker_resolves_every_blocker() {
+    for (from, on) in [
+        (RunState::Starting, RunState::Working),
+        (RunState::Failed, RunState::Working),
+        (RunState::Working, RunState::Finishing),
+        (RunState::Finishing, RunState::Verifying),
+        (RunState::Verifying, RunState::Succeeded),
+    ] {
+        let (_d, s) = open();
+        let a = ready_issue(&s, "a");
+        let run = run_of(&s, &a.id);
+        to(&s, &run, from);
+        let id = blocker(&s, &a.id, &format!("agent:{}", a.id));
+        to(&s, &run, on);
+        assert!(resolved(&s, &a.id, id), "{from} -> {on}");
+    }
+}
+
+#[test]
+fn a_queued_or_merged_item_resolves_the_blockers_of_its_issue() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    let first = blocker(&s, &a.id, "orchestrator");
+    let item = s.enqueue_merge(&a.id, None, "feat/a").unwrap();
+    assert!(resolved(&s, &a.id, first), "enqueued");
+    for state in [MergeState::Queued, MergeState::Merged] {
+        let patch = |state| MergePatch {
+            state: Some(state),
+            ..MergePatch::default()
+        };
+        s.update_merge(item.id, &patch(MergeState::Failed)).unwrap();
+        let id = blocker(&s, &a.id, "orchestrator");
+        assert!(!resolved(&s, &a.id, id), "failed");
+        s.update_merge(item.id, &patch(state)).unwrap();
+        assert!(resolved(&s, &a.id, id), "{state}");
+    }
+}
+
+#[test]
+fn a_finished_issue_resolves_its_blockers_old_ones_too() {
+    for end in [Status::Done, Status::Cancelled] {
+        let (dir, s) = open();
+        let a = ready_issue(&s, "a");
+        let id = blocker(&s, &a.id, "orchestrator");
+        s.set_status(&a.id, end, "human").unwrap();
+        assert!(resolved(&s, &a.id, id), "{end}");
+        // as a repository from before this rule has it: no time on the comment
+        rusqlite::Connection::open(dir.path().join("f.db"))
+            .unwrap()
+            .execute("UPDATE comments SET resolved_at = NULL", [])
+            .unwrap();
+        assert!(resolved(&s, &a.id, id), "{end}: counted without a manual step");
+        let inbox = s.inbox("human", true, false).unwrap();
+        assert!(inbox[0].resolved_at.is_some(), "{end}: the inbox says so too");
+    }
+}
+
+#[test]
+fn an_answer_resolves_the_blocker_it_replies_to() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    let id = blocker(&s, &a.id, "orchestrator");
+    s.add_comment(&NewComment {
+        issue_id: a.id.clone(),
+        author: "human".into(),
+        kind: CommentType::Answer,
+        to_lane: a.id.to_string(),
+        body: "go".into(),
+        reply_to: Some(id),
+    })
+    .unwrap();
+    assert!(resolved(&s, &a.id, id));
+}

@@ -211,8 +211,12 @@ pub(crate) fn active_claims(c: &Connection) -> Result<Vec<Claim>, StoreError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(backend)
 }
 
-pub(crate) const COMMENT_COLS: &str =
-    "id, issue_id, author, type, to_lane, body, reply_to, resolved_at, created_at";
+/// Read from `comments c`. A BLOCKER to the human on a finished issue counts as resolved from the
+/// moment the issue closed, also one written before klobuk marked it.
+pub(crate) const COMMENT_COLS: &str = "c.id, c.issue_id, c.author, c.type, c.to_lane, c.body, c.reply_to, \
+     COALESCE(c.resolved_at, CASE WHEN c.type = 'BLOCKER' AND c.to_lane = 'human' THEN \
+         (SELECT i.closed_at FROM issues i WHERE i.id = c.issue_id AND i.status IN ('done','cancelled')) END), \
+     c.created_at";
 
 pub(crate) fn comment(row: &Row<'_>) -> rusqlite::Result<Comment> {
     Ok(Comment {
@@ -230,7 +234,7 @@ pub(crate) fn comment(row: &Row<'_>) -> rusqlite::Result<Comment> {
 
 pub(crate) fn comment_by_id(c: &Connection, id: i64) -> Result<Option<Comment>, StoreError> {
     c.query_row(
-        &format!("SELECT {COMMENT_COLS} FROM comments WHERE id = ?1"),
+        &format!("SELECT {COMMENT_COLS} FROM comments c WHERE c.id = ?1"),
         params![id],
         comment,
     )
@@ -241,7 +245,7 @@ pub(crate) fn comment_by_id(c: &Connection, id: i64) -> Result<Option<Comment>, 
 pub(crate) fn comments(c: &Connection, id: &IssueId) -> Result<Vec<Comment>, StoreError> {
     let mut stmt = c
         .prepare(&format!(
-            "SELECT {COMMENT_COLS} FROM comments WHERE issue_id = ?1 ORDER BY id"
+            "SELECT {COMMENT_COLS} FROM comments c WHERE c.issue_id = ?1 ORDER BY c.id"
         ))
         .map_err(backend)?;
     let rows = stmt.query_map(params![id.as_str()], comment).map_err(backend)?;
@@ -266,10 +270,6 @@ pub(crate) fn inbox(
                  OR EXISTS (SELECT 1 FROM claims cl WHERE cl.issue_id = c.issue_id AND cl.worker = ?1) )
          ORDER BY c.id",
         COMMENT_COLS
-            .split(", ")
-            .map(|col| format!("c.{col}"))
-            .collect::<Vec<_>>()
-            .join(", ")
     );
     let mut stmt = c.prepare(&sql).map_err(backend)?;
     let rows = stmt
