@@ -3445,6 +3445,19 @@ impl<'a> Worker<'a> {
         Ok(run.clone())
     }
 
+    /// Text of klobuk itself typed to the worker (the findings of a review). It is nobody's answer:
+    /// it settles no question, goes on no tab of a dialog and is refused while a hook waits.
+    pub fn tell(&self, id: &IssueId, text: &str) -> Result<Run, AppError> {
+        let mut run = self.run_for(id)?;
+        self.refuse_while_held(&run)?;
+        if !run.state.is_terminal() {
+            run = self.guarded(run)?.0;
+        }
+        self.send_text(&run, text)?;
+        self.told(&run)?;
+        self.unblock(&run)
+    }
+
     /// A human reply typed to the worker. Besides sending the text it settles the wait the reply ends
     /// (see [`Worker::settle_answer`]); [`Worker::nudge`] sends text without that.
     pub fn reply(&self, id: &IssueId, text: &str) -> Result<Run, AppError> {

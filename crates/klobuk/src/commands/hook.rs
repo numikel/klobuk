@@ -454,8 +454,13 @@ fn ask_in_klobuk(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError
     })?;
     let Some(answers) = answers else {
         hold_release(&ctx.root, run);
+        let next = if answers_are_typed(ctx, run)? {
+            "klobuk sends you the answers when they are there. Commit what you have (explicit paths), do not ask again and end your turn now."
+        } else {
+            "this run is over or its issue is not in progress, so klobuk will not type a later answer into this session: do not ask again and end your turn now."
+        };
         return Ok(deny(&format!(
-            "klobuk: the owner has not answered within {minutes} min. The questions stay open, and klobuk sends you the answers when they are there. Commit what you have (explicit paths), do not ask again and end your turn now."
+            "klobuk: the owner has not answered within {minutes} min. The questions stay open, and {next}"
         )));
     };
     let mut tool_input = input["tool_input"].clone();
@@ -489,6 +494,14 @@ fn ask_in_klobuk(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError
         }
     })
     .to_string())
+}
+
+/// Whether the loop types a late answer into the session of `run`: it does so only for the active
+/// run of an issue in progress.
+fn answers_are_typed(ctx: &Ctx, run: &Run) -> Result<bool, AppError> {
+    let over = ctx.store.get_run(&run.id)?.is_none_or(|r| r.state.is_terminal());
+    let issue = ctx.store.get_issue(&run.issue_id)?;
+    Ok(!over && issue.is_some_and(|i| i.status == Status::InProgress))
 }
 
 /// The answer of every question of `asked`, in its order; `None` while one is missing.

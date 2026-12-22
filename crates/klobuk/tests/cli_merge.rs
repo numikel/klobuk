@@ -3991,3 +3991,59 @@ fn the_merge_error_keeps_the_line_that_says_why_a_long_output_stopped() {
     );
     assert!(error.contains("failed_ 19"), "{error}");
 }
+
+// ---- klobuk's own text is no answer of the owner (asf-319) ---------------------------------------
+
+#[test]
+fn the_findings_of_a_review_answer_no_held_question_of_a_running_worker() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let f = setup();
+    require_review(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    let wt = f.repo.path().join(".worktrees").join(&f.issue);
+    commit_in(&wt, "src/greet.rs", "pub fn hello() {}\n");
+    f.repo.ok(&["merge", "enqueue", &f.issue, "--force"]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["hook", "pre-tool"])
+        .current_dir(&wt)
+        .env_remove("KLOBUK_ISSUE")
+        .env("KLOBUK_RUN", worker_run(&f).id)
+        // two minutes at most, should the test fail before it ends the hook
+        .env("KLOBUK_TEST_MINUTE_MS", "2000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let call = serde_json::json!({ "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion",
+        "tool_use_id": "t1", "tool_input": { "questions": [{ "question": "Which colour?", "header": "Colour",
+            "multiSelect": false, "options": [{ "label": "Blue", "description": "a" }] }] } });
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(call.to_string().as_bytes())
+        .unwrap();
+    let started = std::time::Instant::now();
+    while worker_run(&f).state != RunState::Blocked {
+        assert!(started.elapsed().as_secs() < 120, "the hook never waited");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let rid = review_id(&f);
+    decide_as(&f, &rid, "changes:\n- src/greet.rs: hello() has no test");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let answers = comments_of(&f, CommentType::Answer);
+    assert!(answers.is_empty(), "{answers:?}");
+    assert!(hook.try_wait().unwrap().is_none(), "the hook still waits");
+    let blockers = comments_of(&f, CommentType::Blocker);
+    assert!(
+        blockers.iter().any(|c| c.body.contains("not sent the findings")),
+        "{blockers:?}"
+    );
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+}

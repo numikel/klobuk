@@ -501,7 +501,8 @@ question is answered:
 
 With `"klobuk"`, a worker waits `question_wait_minutes` (default 60; `0`: as long as it takes). After
 that it is told to commit its work and end its turn; the questions stay open and klobuk types the
-answers into the session once you give them. The setting is read at every question, so a change also
+answers into the session once you give them, as long as the run is still going and its issue is in
+progress. The setting is read at every question, so a change also
 holds for sessions that already run.
 
 A permission prompt is always drawn in the pane: the run becomes `blocked`, a BLOCKER comment with the

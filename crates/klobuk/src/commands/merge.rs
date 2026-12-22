@@ -2079,7 +2079,7 @@ fn send_back_failure(
 
 /// `changes`: a worker that can be reached is sent the findings in `review-<round>.md` (see
 /// `send_back`). Otherwise the item fails with the findings, the issue is blocked, the human gets a
-/// BLOCKER, and a worker still running is told through a run reply.
+/// BLOCKER, and a worker still running is told (`Worker::tell`), or the BLOCKER says why it was not.
 fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<MergeItem, AppError> {
     let list = bullets(findings);
     let msg = format!("review asks for changes on {}:\n{list}", item.branch);
@@ -2101,15 +2101,19 @@ fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<M
     let _ = ctx
         .store
         .set_status(&item.issue_id, Status::Blocked, LANE_ORCHESTRATOR);
-    let replied = alive
-        && Worker::new(ctx)
-            .and_then(|w| {
-                w.reply(
-                    &item.issue_id,
-                    &format!("The reviewer asks for changes, fix them, commit and finish again:\n{list}"),
-                )
-            })
-            .is_ok();
+    // `tell`, not `reply`: the findings must answer no question of the worker in the owner's name
+    let told = alive.then(|| {
+        Worker::new(ctx).and_then(|w| {
+            w.tell(
+                &item.issue_id,
+                &format!("The reviewer asks for changes, fix them, commit and finish again:\n{list}"),
+            )
+        })
+    });
+    let replied = matches!(told, Some(Ok(_)));
+    if let Some(Err(e)) = told {
+        unreachable = Some(e.message);
+    }
     comment(
         ctx,
         &item.issue_id,
@@ -2120,7 +2124,7 @@ fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<M
             match (replied, &unreachable) {
                 (true, _) => "The running worker was sent the findings. ".to_string(),
                 (false, Some(why)) => {
-                    format!("The worker could not be reached ({why}), so it was not sent the findings. ")
+                    format!("The worker could not be reached, so it was not sent the findings ({why}). ")
                 }
                 (false, None) => String::new(),
             },

@@ -476,8 +476,8 @@ impl App {
             _ => return None,
         };
         let asks = self.snap.held.get(id)?;
-        // a permission prompt is answered in the pane: only a question row leads to the window then
-        if question.is_none() && self.snap.blocked_on_prompt(id) {
+        // a permission prompt is answered in the pane, from a question row too (see `answer_question`)
+        if self.snap.blocked_on_prompt(id) {
             return None;
         }
         if question.is_some_and(|q| asks.iter().all(|a| a.id != q)) {

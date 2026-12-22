@@ -1574,3 +1574,22 @@ fn a_switch_to_dialog_holds_for_a_session_that_already_runs() {
         "no decision: Claude Code draws its window"
     );
 }
+
+#[test]
+fn a_run_that_is_over_is_not_promised_a_later_answer() {
+    let f = fixture(None);
+    let patch = RunPatch {
+        state: Some(RunState::Succeeded),
+        ..RunPatch::default()
+    };
+    store(&f).update_run(&f.run_id, &patch).unwrap();
+    let v = decision(spawn_ask(&f, &[drink()], "10"));
+    let out = &v["hookSpecificOutput"];
+    assert_eq!(out["permissionDecision"], "deny");
+    let reason = out["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("will not type"), "{reason}");
+    assert!(!reason.contains("sends you the answers"), "{reason}");
+    for part in ["stay open", "do not ask again", "end your turn"] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
+}
