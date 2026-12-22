@@ -1425,26 +1425,45 @@ fn runs_the_session(ctx: &Ctx, run: &Run, lines: &[Vec<String>]) -> bool {
         .any(|a| Some(a.as_str()) == session || a.replace('\\', "/") == settings)
 }
 
-/// Closes the workspace recorded on `run`, if it still holds that run's session. The id alone proves
+/// Closes the workspaces recorded on `runs` (oldest first, as the store lists them) that still hold
+/// their run's session, and returns the runs whose workspace this call closed. The id alone proves
 /// nothing: after a restart Herdr gives the ids of closed workspaces out again, so it may be the owner's
-/// own or another repository's by now. `true` when this call closed it.
-pub(crate) fn close_run_workspace(ctx: &Ctx, rt: &dyn AgentRuntime, run: &Run) -> bool {
-    let (Some(workspace), Some(pane)) = (&run.workspace_id, &run.pane_id) else {
-        return false;
-    };
-    let handle = AgentHandle {
-        name: run.issue_id.to_string(),
-        pane_id: pane.clone(),
-        workspace_id: workspace.clone(),
-    };
-    match rt.command_lines(&handle) {
-        Ok(lines) if runs_the_session(ctx, run, &lines) => close_recorded(ctx, rt, run, workspace),
-        Ok(_) | Err(RuntimeError::NotFound(_)) => false,
-        Err(e) => {
-            record_close_failure(ctx, run, workspace, &e);
-            false
+/// own or another repository's by now.
+///
+/// The newest run is looked at first. A look that fails for another reason than a pane that is gone ends
+/// the pass with one record: without a server Herdr fails every look (while `health` is still fine), and
+/// each further one would only repeat it. `beat` runs before every look.
+pub(crate) fn close_run_workspaces<'a>(
+    ctx: &Ctx,
+    rt: &dyn AgentRuntime,
+    runs: &'a [Run],
+    beat: &mut dyn FnMut(),
+) -> Vec<&'a Run> {
+    let mut closed = Vec::new();
+    for run in runs.iter().rev() {
+        let (Some(workspace), Some(pane)) = (&run.workspace_id, &run.pane_id) else {
+            continue;
+        };
+        let handle = AgentHandle {
+            name: run.issue_id.to_string(),
+            pane_id: pane.clone(),
+            workspace_id: workspace.clone(),
+        };
+        beat();
+        match rt.command_lines(&handle) {
+            Ok(lines) if runs_the_session(ctx, run, &lines) => {
+                if close_recorded(ctx, rt, run, workspace) {
+                    closed.push(run);
+                }
+            }
+            Ok(_) | Err(RuntimeError::NotFound(_)) => {}
+            Err(e) => {
+                record_close_failure(ctx, run, workspace, &e);
+                break;
+            }
         }
     }
+    closed
 }
 
 /// When the loop starts: closes what finished runs of done or cancelled issues left open (a pane Herdr
@@ -1463,22 +1482,16 @@ pub(crate) fn close_leftover_workspaces(ctx: &Ctx, beat: &mut dyn FnMut()) -> Re
     if leftovers.is_empty() {
         return Ok(());
     }
-    // without a runtime there is nothing to look at, and one failure per old run would flood the log
+    // without a runtime there is nothing to look at
     let Ok(rt) = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root) else {
         return Ok(());
     };
-    if rt.health().is_err() {
-        return Ok(());
-    }
     // shortcut: one runtime call per finished run, when a start takes noticeably long (thousands of
     // runs), list the workspaces once instead (needs a method on `AgentRuntime`)
-    for run in leftovers {
-        beat();
-        if close_run_workspace(ctx, &*rt, &run) {
-            let workspace = run.workspace_id.clone().unwrap_or_default();
-            eprintln!("klobuk serve: Herdr workspace {workspace} closed (run had finished)");
-            record_workspace(ctx, WORKSPACE_CLOSED, &run, json!({ "workspace_id": workspace }));
-        }
+    for run in close_run_workspaces(ctx, &*rt, &leftovers, beat) {
+        let workspace = run.workspace_id.clone().unwrap_or_default();
+        eprintln!("klobuk serve: Herdr workspace {workspace} closed (run had finished)");
+        record_workspace(ctx, WORKSPACE_CLOSED, run, json!({ "workspace_id": workspace }));
     }
     Ok(())
 }

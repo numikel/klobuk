@@ -18,7 +18,7 @@ use crate::cli::{Cli, MergeCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 use crate::worker::{
-    close_run_workspace, cut_output, gate_note, is_environmental, klobuk_cmd, recheck, record_validation,
+    close_run_workspaces, cut_output, gate_note, is_environmental, klobuk_cmd, recheck, record_validation,
     Failure, Finished, Fix, GateMode, GateSlot, Job, MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED,
     SENT_BACK,
 };
@@ -2218,10 +2218,11 @@ fn close_reviews_as(ctx: &Ctx, id: &IssueId, reason: &str, run_state: RunState, 
         {
             continue;
         }
-        for r in ctx.store.runs(Some(&rid), true).unwrap_or_default() {
-            if let Some(rt) = &rt {
-                close_run_workspace(ctx, &**rt, &r);
-            }
+        let active = ctx.store.runs(Some(&rid), true).unwrap_or_default();
+        if let Some(rt) = &rt {
+            close_run_workspaces(ctx, &**rt, &active, &mut || {});
+        }
+        for r in active {
             let _ = ctx.store.update_run(
                 &r.id,
                 &RunPatch {
@@ -2264,11 +2265,9 @@ fn finalize_merged(
         // every run, not only the item's: an aborted one may have left its pane, as may a reviewer
         let mut issues = vec![item.issue_id.clone()];
         issues.extend(review_children(ctx, &item.issue_id).unwrap_or_default());
-        for id in &issues {
-            for r in ctx.store.runs(Some(id), false).unwrap_or_default() {
-                close_run_workspace(ctx, &*rt, &r);
-            }
-        }
+        let mut runs = ctx.store.runs(None, false).unwrap_or_default();
+        runs.retain(|r| issues.contains(&r.issue_id));
+        close_run_workspaces(ctx, &*rt, &runs, &mut || {});
         if run.as_ref().is_some_and(|r| r.workspace_id.is_some()) {
             let _ = rt.notify(
                 &format!("klobuk {} merged", item.issue_id),

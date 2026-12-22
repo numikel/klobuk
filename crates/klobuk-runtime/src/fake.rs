@@ -105,6 +105,10 @@ struct Script {
     /// One entry per `close_workspace`; `{"error": …}` makes that call fail and leaves the workspace.
     #[serde(default)]
     close_workspace: VecDeque<Value>,
+    /// One entry per `command_lines`; `{"error": …}` makes that call fail, as Herdr's does without a
+    /// server although `health` is fine.
+    #[serde(default)]
+    command_lines: VecDeque<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -213,6 +217,9 @@ impl FakeRuntime {
         }
         if !s.close_workspace.is_empty() {
             st.script.close_workspace = s.close_workspace;
+        }
+        if !s.command_lines.is_empty() {
+            st.script.command_lines = s.command_lines;
         }
         self.save(&st)
     }
@@ -520,6 +527,10 @@ impl AgentRuntime for FakeRuntime {
 
     fn command_lines(&self, h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
         self.with("command_lines", json!({ "pane_id": h.pane_id }), |st| {
+            let scripted = st.script.command_lines.pop_front();
+            if let Some(why) = scripted.as_ref().and_then(|v| v["error"].as_str()) {
+                return Err(RuntimeError::Protocol(format!("{why} (fake)")));
+            }
             // by pane, as Herdr's `pane process-info` does: the agent's name may be gone
             let Some(a) = st.agents.values().find(|a| a.pane_id == h.pane_id) else {
                 // a pane without an agent holds its shell; a closed one is not there at all

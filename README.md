@@ -667,7 +667,9 @@ restart. A workspace id alone proves nothing, because Herdr gives the ids of clo
 again after a restart. klobuk therefore closes one only when a `claude` in it still runs that run's
 session or settings file. Anything else stays open, so your own workspaces and other repositories'
 factories are not touched, and neither is a pane of klobuk's where only the shell is left: close that
-one in Herdr. A close that fails shows in the Log view with the workspace and the error.
+one in Herdr. A close that fails shows in the Log view with the workspace and the error. When klobuk cannot look
+into a pane at all, for example because Herdr's server is not running, it records that once and leaves
+the other workspaces for the next `klobuk serve` start.
 
 An approved branch can also meet a main checkout with uncommitted changes to tracked files (see
 [Configuration](#configuration) for which files count). The item is then parked: it stays `reviewing`
@@ -916,7 +918,7 @@ reported and never fatal.
 | Command | Purpose |
 | --- | --- |
 | `klobuk repo init [--prefix p]` | Create `.factory/` (config + database); idempotent, adopts a committed config |
-| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, private); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it |
+| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, worktrees, private); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it |
 | `klobuk config show` / `klobuk config set <key> <value>` | Read and change the editable settings in `.factory/config.toml` (validated, comments kept) |
 | `klobuk issue list [--status s] [--type t] [--label l] [--ready]` | List issues |
 | `klobuk issue show <id> [--dossier]` | One issue with dependencies; `--dossier` adds comments and hand-offs |

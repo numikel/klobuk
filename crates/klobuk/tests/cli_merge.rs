@@ -4264,3 +4264,20 @@ fn a_workspace_that_is_already_gone_records_nothing() {
     assert_eq!(res["items"][0]["state"], "merged", "{res}");
     assert!(events_of_kind(&f, "workspace.close_failed").is_empty());
 }
+
+#[test]
+fn a_merge_without_a_reachable_runtime_records_it_once() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    f.repo.ok(&["run", "abort", &f.issue]);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let down = serde_json::json!({ "error": "no herdr server is running" });
+    fake(&f)
+        .script(serde_json::json!({ "command_lines": [down, down] }))
+        .unwrap();
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    let failed = events_of_kind(&f, "workspace.close_failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].payload["workspace_id"], "f:w2");
+}

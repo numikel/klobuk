@@ -3427,3 +3427,33 @@ fn serve_closes_a_finished_runs_leftover_workspace_and_no_other() {
     assert_eq!(closed.len(), 1, "{closed:?}");
     assert_eq!(closed[0].payload["workspace_id"], "f:w1");
 }
+
+/// Herdr without a server: `health` answers, every look into a pane fails.
+#[test]
+fn serve_records_an_unreachable_runtime_once_for_all_leftovers() {
+    use klobuk_core::IssueStore;
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let rt = klobuk_runtime::FakeRuntime::new(repo.path().join(".factory/fake-runtime.json"));
+    for file in ["asf-1.txt", "asf-2.txt", "asf-3.txt"] {
+        let issue = repo.create_issue(file, &["--ready", "--scope", file]);
+        merged_with_its_pane_left(&repo, &issue, &rt);
+    }
+    let store = klobuk_store::SqliteStore::open(&repo.path().join(".factory/factory.db")).unwrap();
+    let failures = || {
+        let events = store.events_since(0, 10_000).unwrap();
+        let kind = "workspace.close_failed";
+        events.into_iter().filter(|e| e.kind == kind).collect::<Vec<_>>()
+    };
+    let before = failures().len();
+    let down = serde_json::json!({ "error": "no herdr server is running" });
+    rt.script(serde_json::json!({ "command_lines": [down, down, down] }))
+        .unwrap();
+
+    repo.ok(&["serve", "--once"]);
+    let new = failures().split_off(before);
+    assert_eq!(new.len(), 1, "{new:?}");
+    // the newest run's pane is the likeliest to be there still
+    assert_eq!(new[0].payload["workspace_id"], "f:w3");
+    assert_eq!(rt.open_workspaces(), ["f:w1", "f:w2", "f:w3"]);
+}
