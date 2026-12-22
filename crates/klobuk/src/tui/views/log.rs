@@ -14,7 +14,9 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 
 use klobuk_core::config_edit::CHANGE_EVENT;
-use klobuk_core::run::{ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
+use klobuk_core::run::{
+    ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, PERMISSION_ANSWERED, PERMISSION_ASKED, RUN_LOST,
+};
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 
 use crate::commands::config::display;
@@ -547,6 +549,27 @@ fn compact(payload: &serde_json::Value) -> String {
     }
 }
 
+fn permission_asked(e: &Event) -> Option<Said> {
+    let (n, tool) = (count(e, "id")?, text(e, "tool")?);
+    // a request an earlier answer covers is recorded as allowed from the start
+    if text(e, "state") == Some("pending") {
+        said(Sym::Needs, format!("permission asked for {tool} (#{n})"), &[])
+    } else {
+        let head = format!("permission request #{n} allowed by an earlier answer ({tool})");
+        said(Sym::Done, head, &[])
+    }
+}
+
+fn permission_answered(e: &Event) -> Option<Said> {
+    let n = count(e, "id")?;
+    let (sym, what) = match text(e, "state")? {
+        "denied" => (Sym::Needs, "denied"),
+        "allowed_run" => (Sym::Done, "allowed for the rest of the run"),
+        _ => (Sym::Done, "allowed once"),
+    };
+    said(sym, format!("permission request #{n} {what}"), &[])
+}
+
 /// The sentence of `snap.events[idx]`, or `None` when the event only repeats another line.
 fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
     let e = &snap.events[idx];
@@ -589,6 +612,8 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
         ),
         "run.state" => run_state(snap, idx, e),
         "run.stop" | "claim.taken" | "claim.released" => None,
+        PERMISSION_ASKED => permission_asked(e),
+        PERMISSION_ANSWERED => permission_answered(e),
         REOPENING => said(
             Sym::Waiting,
             "worker session is being reopened",

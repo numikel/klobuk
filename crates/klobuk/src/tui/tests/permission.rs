@@ -302,3 +302,48 @@ fn control_characters_of_the_input_are_written_out_on_screen() {
     }
     assert!(!t.contains('\u{1b}') && !t.contains('\u{202e}'), "{t:?}");
 }
+
+#[test]
+fn the_answer_is_written_to_the_store_as_the_owners() {
+    let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+    store.init_repo("D:/repo", "asf", "main").unwrap();
+    let new = NewIssue {
+        title: "Orchard".into(),
+        kind: IssueType::Task,
+        ..NewIssue::default()
+    };
+    let issue = store.create_issue(&new).unwrap().id;
+    let run = store
+        .create_run(&NewRun {
+            issue_id: issue.clone(),
+            runtime: "fake".into(),
+            worktree: ".worktrees/asf-1".into(),
+            branch: "feat/asf-1".into(),
+            base_sha: "base".into(),
+            budget_usd: None,
+        })
+        .unwrap();
+    let ask = |c: &str| {
+        let input = serde_json::json!({ "command": c }).to_string();
+        store.request_permission(&run.id, "Bash", &input).unwrap().id
+    };
+    for (answer, words, state) in [
+        (PermissionAnswer::Once, "allowed once", PermissionState::Allowed),
+        (
+            PermissionAnswer::ForRun,
+            "allowed for the rest of the run",
+            PermissionState::AllowedRun,
+        ),
+        (
+            PermissionAnswer::Deny("use the script".into()),
+            "denied",
+            PermissionState::Denied,
+        ),
+    ] {
+        let n = ask(words);
+        let said = crate::tui::permit(&store, n, &answer).unwrap();
+        assert_eq!(said, format!("{issue}: request #{n} {words}"));
+        assert_eq!(store.permission(n).unwrap().unwrap().state, state);
+        assert!(crate::tui::permit(&store, n, &answer).is_err(), "answered once");
+    }
+}

@@ -1263,3 +1263,44 @@ fn a_config_change_reads_as_key_old_new_and_who_and_is_filtered() {
     }
     assert!(render_to_text(&a, 120, 30).contains("1 of 2 events"));
 }
+
+#[test]
+fn a_permission_request_and_its_answer_are_plain_sentences() {
+    let asked = |seq, n: i64, state: &str| {
+        let payload = serde_json::json!({ "id": n, "tool": "Bash", "state": state });
+        ev(
+            seq,
+            "2026-11-06T11:50:00Z",
+            "permission.asked",
+            Some("asf-24"),
+            payload,
+        )
+    };
+    let answered = |seq, state: &str| {
+        let payload = serde_json::json!({ "id": 7, "state": state });
+        ev(
+            seq,
+            "2026-11-06T11:51:00Z",
+            "permission.answered",
+            Some("asf-24"),
+            payload,
+        )
+    };
+    let s = log_desk(vec![
+        asked(5, 8, "allowed"),
+        answered(4, "denied"),
+        answered(3, "allowed_run"),
+        answered(2, "allowed"),
+        asked(1, 7, "pending"),
+    ]);
+    assert_eq!(
+        lines(&s),
+        [
+            "✓ permission request #8 allowed by an earlier answer (Bash)",
+            "■ permission request #7 denied",
+            "✓ permission request #7 allowed for the rest of the run",
+            "✓ permission request #7 allowed once",
+            "■ permission asked for Bash (#7)",
+        ]
+    );
+}
