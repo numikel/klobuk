@@ -1,4 +1,4 @@
-use klobuk_core::config::{CleanKind, GateWhen, SelfTest};
+use klobuk_core::config::{CleanKind, GateWhen, Questions, SelfTest};
 use klobuk_core::config_edit::{
     applies, apply_note, editable_keys, fields, lookup, set_key, unset_key, unsettable_keys, Applies,
     ConfigGroup, FieldKind,
@@ -220,6 +220,8 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
         ("merge.clean_after", "Clean up after merge", ConfigGroup::Flow),
         ("worker.remote_control", "Remote control", ConfigGroup::Flow),
         ("worker.self_test", "Worker self-test", ConfigGroup::Flow),
+        ("worker.questions", "Worker questions", ConfigGroup::Flow),
+        ("worker.question_wait_minutes", "Question wait (min)", ConfigGroup::Flow),
         ("serve.interval_s", "Loop interval (s)", ConfigGroup::Flow),
         ("serve.max_ticks", "Loop tick limit", ConfigGroup::Flow),
         ("gate.slow_tests", "Slow tests to stop", ConfigGroup::Flow),
@@ -258,6 +260,10 @@ fn field_kinds_are_choice_bool_number_or_text() {
         FieldKind::Choice(&["targeted", "full"])
     );
     assert_eq!(
+        get("worker.questions").kind,
+        FieldKind::Choice(&["klobuk", "dialog"])
+    );
+    assert_eq!(
         get("merge.clean_after").kind,
         FieldKind::Text,
         "a list is typed with Enter"
@@ -283,6 +289,7 @@ fn field_kinds_are_choice_bool_number_or_text() {
         "gate.slow_after_s",
         "notify.after_minutes",
         "notify.every_minutes",
+        "worker.question_wait_minutes",
     ] {
         assert_eq!(get(key).kind, FieldKind::Number, "{key}");
     }
@@ -320,6 +327,14 @@ fn field_defaults_are_read_from_config_default() {
     assert_eq!(
         get("worker.self_test").default_value().as_deref(),
         Some("targeted")
+    );
+    assert_eq!(
+        get("worker.questions").default_value().as_deref(),
+        Some("klobuk")
+    );
+    assert_eq!(
+        get("worker.question_wait_minutes").default_value().as_deref(),
+        Some("60")
     );
     assert_eq!(get("serve.interval_s").default_value().as_deref(), Some("10"));
     assert_eq!(get("gate.max_rounds").default_value().as_deref(), Some("2"));
@@ -362,6 +377,8 @@ fn every_editable_key_accepts_its_default_value() {
         ("merge.clean_after", "[\"worktree\", \"review_worktrees\"]"),
         ("worker.remote_control", "false"),
         ("worker.self_test", "targeted"),
+        ("worker.questions", "dialog"),
+        ("worker.question_wait_minutes", "0"),
         ("notify.on_new", "true"),
         ("notify.after_minutes", "15"),
         ("notify.every_minutes", "30"),
@@ -530,6 +547,27 @@ fn a_key_the_serve_loop_reloads_says_it_applies_on_the_next_tick() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn the_question_keys_apply_from_the_next_question() {
+    for key in ["worker.questions", "worker.question_wait_minutes"] {
+        assert_eq!(applies(key), Applies::NextQuestion, "{key}");
+        assert_eq!(
+            apply_note(key),
+            "applies from the next question a worker asks, in running sessions too",
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn questions_default_to_klobuk_and_an_hour_and_refuse_other_words() {
+    let c = Config::from_toml("").unwrap().worker;
+    assert_eq!((c.questions, c.question_wait_minutes), (Questions::Klobuk, 60));
+    let c = Config::from_toml("[worker]\nquestions = \"dialog\"\nquestion_wait_minutes = 0\n").unwrap();
+    assert_eq!((c.worker.questions, c.worker.question_wait_minutes), (Questions::Dialog, 0));
+    assert!(Config::from_toml("[worker]\nquestions = \"phone\"\n").is_err());
 }
 
 #[test]

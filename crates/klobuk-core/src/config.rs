@@ -92,6 +92,18 @@ pub enum SelfTest {
     Full,
 }
 
+/// Where a worker's questions are asked and answered (`[worker] questions`). The hook reads it at every
+/// question, so a change holds for sessions that already run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Questions {
+    /// klobuk records them, waits for the answers in its store and hands them to the worker.
+    #[default]
+    Klobuk,
+    /// The question window of Claude Code in the worker's pane.
+    Dialog,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerCfg {
@@ -117,6 +129,11 @@ pub struct WorkerCfg {
     pub remote_control: bool,
     /// What the brief tells the worker to run before `finish`: see [`SelfTest`].
     pub self_test: SelfTest,
+    /// See [`Questions`].
+    pub questions: Questions,
+    /// With [`Questions::Klobuk`]: how long the hook waits for the answers before it tells the worker
+    /// to end its turn. `0` waits as long as it takes.
+    pub question_wait_minutes: u64,
     pub start_timeout_ms: u64,
     pub prompt_timeout_ms: u64,
     pub heartbeat_s: u64,
@@ -149,6 +166,8 @@ impl Default for WorkerCfg {
             pre_trust: false,
             remote_control: false,
             self_test: SelfTest::default(),
+            questions: Questions::default(),
+            question_wait_minutes: 60,
             start_timeout_ms: 90_000,
             prompt_timeout_ms: 15_000,
             heartbeat_s: 30,
@@ -500,6 +519,8 @@ auto_trust = true         # answer Claude's trust dialog for worktrees of this r
 pre_trust = false         # write hasTrustDialogAccepted into ~/.claude.json before launch
 # remote_control = false  # true: worker and reviewer sessions join Remote Control (claude.ai/code, mobile app)
 self_test = "targeted"    # targeted | full: what the worker runs before `finish`. targeted: the fast gates (format, lint) and only the tests of what it changed; full: every gate. Verification runs the full gates right after `finish` either way
+questions = "klobuk"      # klobuk | dialog: klobuk records a worker's questions and waits for your answers (TUI or CLI); dialog: the question window of Claude Code in the worker's pane (answerable over Remote Control)
+question_wait_minutes = 60 # questions = "klobuk": after this wait the worker is told to commit and end its turn; the questions stay open and your answer makes it go on. 0: wait as long as it takes
 
 # Gates run in the worktree before merge, in order; first failure stops.
 # [[gate]]

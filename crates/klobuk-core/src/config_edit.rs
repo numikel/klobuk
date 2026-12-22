@@ -111,6 +111,14 @@ const EDITABLE: &[(&str, &str)] = &[
         "what a worker runs before `finish`: targeted (the fast gates and only the tests of what it changed) or full (every gate); verification runs the full gates right after `finish` either way",
     ),
     (
+        "worker.questions",
+        "where a worker's questions are answered: klobuk (TUI or CLI) or dialog (the window of Claude Code in the pane)",
+    ),
+    (
+        "worker.question_wait_minutes",
+        "with questions = klobuk: minutes the worker waits for an answer before it ends its turn (0: wait as long as it takes)",
+    ),
+    (
         "serve.interval_s",
         "seconds between ticks of `klobuk serve` (the --interval flag overrides it)",
     ),
@@ -181,6 +189,8 @@ pub enum Applies {
     NextPlan,
     /// Read once at startup (or not shown to be reloaded): a running `klobuk serve` must be restarted.
     Restart,
+    /// The hook of a worker session reads it for every question, sessions that run included.
+    NextQuestion,
 }
 
 /// How each key of [`editable_keys`] reaches its user, in the same order. `planner.*` is read only by
@@ -213,6 +223,9 @@ const APPLIES: &[(&str, Applies)] = &[
     // `write_brief_files` reads it from the refreshed `ctx.config` when a worker is dispatched; a brief
     // already written keeps the wording it was given
     ("worker.self_test", Applies::NextTick),
+    // the hook is a process of its own that reads the config for every question
+    ("worker.questions", Applies::NextQuestion),
+    ("worker.question_wait_minutes", Applies::NextQuestion),
     // `serve::serve_loop` takes both from the refreshed config every tick, unless a flag sets them
     ("serve.interval_s", Applies::NextTick),
     ("serve.max_ticks", Applies::NextTick),
@@ -240,6 +253,7 @@ pub fn apply_note(key: &str) -> &'static str {
         Applies::NextTick => "a running `klobuk serve` picks this up on its next tick",
         Applies::NextPlan => "the next `klobuk plan` uses this; `klobuk serve` never does",
         Applies::Restart => "restart `klobuk serve` to apply",
+        Applies::NextQuestion => "applies from the next question a worker asks, in running sessions too",
     }
 }
 
@@ -481,6 +495,20 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Flow,
         kind: FieldKind::Choice(&["targeted", "full"]),
         help: "fast gates + own tests, or every gate",
+    },
+    ConfigField {
+        key: "worker.questions",
+        label: "Worker questions",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Choice(&["klobuk", "dialog"]),
+        help: "answer in klobuk, or in the worker's window",
+    },
+    ConfigField {
+        key: "worker.question_wait_minutes",
+        label: "Question wait (min)",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Number,
+        help: "then the worker ends its turn (0: wait)",
     },
     ConfigField {
         key: "serve.interval_s",
