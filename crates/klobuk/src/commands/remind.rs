@@ -23,7 +23,9 @@ use time::OffsetDateTime;
 use crate::ctx::Ctx;
 use crate::output::AppError;
 use crate::tui::app::unanswered_questions;
-use crate::worker::{open_dialog_questions, owner_wait_of, PERMISSION_PROMPT};
+use crate::worker::{
+    answer_on_its_way, asked_in_dialog, open_dialog_questions, owner_wait_of, PERMISSION_PROMPT,
+};
 
 /// How long `[notify] command` may run before it is killed.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -360,15 +362,15 @@ pub(crate) fn one_wait_per_ask(waits: Vec<Wait>, asks: &BTreeMap<IssueId, Ask>) 
 }
 
 /// Everything that waits for the human right now, with the time it began to wait and a key that
-/// names this episode: [`remind::waits`] (the rule shared with the TUI) plus the open BLOCKER
-/// comments to the human (announced, never reminded), which the store cannot tell are still open.
+/// names this episode: [`remind::waits`], the rule shared with the TUI, here also given the BLOCKER
+/// comments that are still news (announced, never reminded).
 pub(crate) fn collect(ctx: &Ctx, index: &EventIndex, now: OffsetDateTime) -> Result<Vec<Waiting>, AppError> {
     let store = &ctx.store;
     let issues = store.list_issues(&IssueFilter::default())?;
 
     let mut questions: Vec<Comment> = Vec::new();
     let mut blockers: Vec<Comment> = Vec::new();
-    let mut news: Vec<Waiting> = Vec::new();
+    let mut news: Vec<Comment> = Vec::new();
     for issue in issues.iter().filter(|i| !i.status.is_terminal()) {
         let list = store.comments(&issue.id)?;
         let open: BTreeSet<i64> = unanswered_questions(&list).into_iter().collect();
@@ -379,17 +381,19 @@ pub(crate) fn collect(ctx: &Ctx, index: &EventIndex, now: OffsetDateTime) -> Res
                 .max_by_key(|c| c.id)
                 .cloned(),
         );
-        news.extend(news_blockers(&list, now).into_iter().map(|b| Waiting {
-            issue: issue.id.clone(),
-            kind: WaitKind::Blocker,
-            since: b.created_at.clone(),
-            reason: remind::first_line(&b.body),
-            key: format!("blocker:{}", b.id),
-        }));
+        news.extend(news_blockers(&list, now).into_iter().cloned());
     }
 
     let runs = store.runs(None, false)?;
     let queue = store.merge_queue()?;
+    let mut asking = BTreeSet::new();
+    let mut answered = BTreeSet::new();
+    for run in runs.iter().filter(|r| !r.state.is_terminal()) {
+        asking.extend(asked_in_dialog(store, run)?);
+        if answer_on_its_way(store, run)? {
+            answered.insert(run.id.clone());
+        }
+    }
     let waits = remind::waits(&WaitInput {
         issues: &issues,
         runs: &runs,
@@ -397,10 +401,13 @@ pub(crate) fn collect(ctx: &Ctx, index: &EventIndex, now: OffsetDateTime) -> Res
         questions: &questions,
         blockers: &blockers,
         permissions: &store.pending_permissions()?,
+        news: &news,
+        asking: &asking,
+        answered: &answered,
         index,
     });
     let waits = one_wait_per_ask(waits, &owner_asks(store, &runs)?);
-    Ok(waits.into_iter().map(|w| w.waiting).chain(news).collect())
+    Ok(waits.into_iter().map(|w| w.waiting).collect())
 }
 
 /// The BLOCKER comments to the human that are still news: not resolved, not followed by a comment
@@ -1266,6 +1273,8 @@ mod flow_tests {
     fn a_failed_run_with_its_merge_item_and_blocker_is_one_notification() {
         let fx = alerting();
         let id = issue(&fx, "bad", Status::Blocked);
+        run_in(&fx, &id, RunState::Failed, Some("verification failed"));
+        merge_in(&fx, &id, MergeState::Blocked, "main is dirty");
         comment(
             &fx,
             &id,
@@ -1274,8 +1283,6 @@ mod flow_tests {
             "verification failed",
             None,
         );
-        run_in(&fx, &id, RunState::Failed, Some("verification failed"));
-        merge_in(&fx, &id, MergeState::Blocked, "main is dirty");
 
         let mut state = RemindState::new();
         let got = tick(&fx, &mut state, later(0));
@@ -1516,7 +1523,7 @@ mod flow_tests {
             .unwrap();
         let mut state = RemindState::new();
         let now = OffsetDateTime::now_utc();
-        assert_eq!(tick(&fx, &mut state, now).alerts.len(), 1);
+        assert!(tick(&fx, &mut state, now).alerts.is_empty(), "still in its turn");
         fx.ctx
             .store
             .update_run(
@@ -1538,6 +1545,7 @@ mod flow_tests {
                 payload: serde_json::json!({ "comment_id": asked.id }),
             })
             .unwrap();
+        assert_eq!(tick(&fx, &mut state, now).alerts.len(), 1);
         let waits = collect(&fx.ctx, &EventIndex::default(), now).unwrap();
         assert_eq!(waits.len(), 1, "{waits:?}");
         assert_eq!(waits[0].kind, WaitKind::RunBlocked);

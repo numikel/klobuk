@@ -334,6 +334,15 @@ pub(crate) fn open_dialog_questions(store: &impl IssueStore, run: &Run) -> Resul
     Ok(ids.into_iter().collect())
 }
 
+/// The questions the session of `run` sits on although its run may still look busy: those of an open
+/// dialog, and those of a dialog that closed without a choice.
+pub(crate) fn asked_in_dialog(store: &impl IssueStore, run: &Run) -> Result<Vec<i64>, AppError> {
+    let mut ids = open_dialog_questions(store, run)?;
+    let events = events_in(store, &run.issue_id, &[DIALOG_ASKED, DIALOG_CLOSED])?;
+    ids.extend(closed_dialog_ids(&events, false));
+    Ok(ids)
+}
+
 /// What the hook's signals say about the newest dialog of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DialogRecord {
@@ -617,6 +626,34 @@ fn reply_to_ask(comments: &[Comment], id: i64) -> Option<&Comment> {
                 || blocker && c.id > id && c.author == LANE_HUMAN
         })
         .max_by_key(|c| c.id)
+}
+
+/// Whether the owner has answered what the blocked `run` waits on and the loop sends the answer by
+/// itself, so the next step is not the owner's: after a pause for the usage limits, say. An answer
+/// that could not be sent is left to the owner.
+pub(crate) fn answer_on_its_way(store: &impl IssueStore, run: &Run) -> Result<bool, AppError> {
+    if run.state != RunState::Blocked || run.exit_reason.as_deref() == Some(PERMISSION_PROMPT) {
+        return Ok(false);
+    }
+    let comments = store.comments(&run.issue_id)?;
+    let answers: Vec<i64> = match owner_wait_of(store, run)?.and_then(|id| reply_to_ask(&comments, id)) {
+        Some(reply) => vec![reply.id],
+        None => {
+            let held = held_questions(store, run)?;
+            if held.is_empty() || held.iter().any(|q| q.answer.is_none()) {
+                return Ok(false);
+            }
+            held.iter().filter_map(|q| Some(q.answer.as_ref()?.id)).collect()
+        }
+    };
+    let unsent = events_in(store, &run.issue_id, &[ANSWER_UNSENT])?
+        .iter()
+        .any(|e| {
+            e.payload["comment_id"]
+                .as_i64()
+                .is_some_and(|c| answers.contains(&c))
+        });
+    Ok(!unsent)
 }
 
 /// A session whose hooks and status line have said nothing for this long is checked again.

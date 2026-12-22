@@ -463,7 +463,7 @@ fn live(ids: &[&str]) -> Vec<Issue> {
 /// Every NEEDS YOU source at once, with ages from under a minute to 2 h.
 fn busy_desk() -> Snapshot {
     let mut s = desk(live(&[
-        "asf-1", "asf-2", "asf-3", "asf-4", "asf-5", "asf-6", "asf-7", "asf-8",
+        "asf-1", "asf-2", "asf-3", "asf-4", "asf-5", "asf-6", "asf-7", "asf-8", "asf-9",
     ]));
     // blocked since 11:50 on a prompt that the BLOCKER quotes
     s.runs
@@ -518,7 +518,7 @@ fn busy_desk() -> Snapshot {
     ));
     // a healthy queue item waits for nobody
     s.queue
-        .push(merge_item(3, "asf-2", MergeState::Queued, None, NOW));
+        .push(merge_item(3, "asf-9", MergeState::Queued, None, NOW));
     s
 }
 

@@ -65,7 +65,6 @@ use serde_json::json;
 use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
-use crate::tui::app::unanswered_questions;
 use crate::usage_probe::Probe;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
 
@@ -130,36 +129,18 @@ fn uncommitted_news(
     Ok((found, blocked))
 }
 
-fn blocked_runs(states: impl IntoIterator<Item = RunState>) -> usize {
-    states.into_iter().filter(|s| *s == RunState::Blocked).count()
-}
-
-/// What waits for the operator: QUESTIONs to `human` nobody has answered (on issues that are not
-/// finished), pending permission requests and runs in `blocked` (an agent sitting on a prompt).
+/// What waits for the operator: the unanswered questions, permission requests and waiting workers
+/// that `owner_waits` lists.
 fn questions_waiting(ctx: &Ctx) -> Result<usize, AppError> {
-    let mut n = 0;
-    for issue in ctx
-        .store
-        .list_issues(&IssueFilter::default())?
+    Ok(owner_waits(ctx)?
         .iter()
-        .filter(|i| !i.status.is_terminal())
-    {
-        n += unanswered_questions(&ctx.store.comments(&issue.id)?).len();
-    }
-    let runs = ctx.store.runs(None, true)?;
-    let requests = ctx.store.pending_permissions()?;
-    n += requests.len();
-    // a blocked run with a request is that request, not one more thing
-    let runs: Vec<_> = runs
-        .into_iter()
-        .filter(|r| r.state != RunState::Blocked || requests.iter().all(|p| p.run_id != r.id))
-        .collect();
-    // a stopped worker that asked is counted with its question already
-    let counted = remind::owner_asks(&ctx.store, &runs)?
-        .values()
-        .filter(|a| a.question)
-        .count();
-    Ok(n + blocked_runs(runs.iter().map(|r| r.state)) - counted)
+        .filter(|w| {
+            matches!(
+                w.kind,
+                WaitKind::Question | WaitKind::Permission | WaitKind::RunBlocked
+            )
+        })
+        .count())
 }
 
 /// One thing the idle loop waits for the owner on.
@@ -1490,16 +1471,6 @@ mod tests {
             ["beat", "start asf-1", "beat", "beat", "start asf-2", "beat"],
             "a beat before and after each start, a failed one included"
         );
-    }
-
-    #[test]
-    fn only_blocked_runs_wait_for_the_operator() {
-        assert_eq!(blocked_runs(RunState::ALL.iter().copied()), 1);
-        assert_eq!(
-            blocked_runs([RunState::Blocked, RunState::Working, RunState::Blocked]),
-            2
-        );
-        assert_eq!(blocked_runs(Vec::new()), 0);
     }
 
     #[test]

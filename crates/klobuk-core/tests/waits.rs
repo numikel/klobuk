@@ -99,6 +99,9 @@ struct World {
     questions: Vec<Comment>,
     blockers: Vec<Comment>,
     permissions: Vec<Permission>,
+    news: Vec<Comment>,
+    asking: std::collections::BTreeSet<i64>,
+    answered: std::collections::BTreeSet<String>,
     index: EventIndex,
 }
 
@@ -111,6 +114,9 @@ impl World {
             questions: &self.questions,
             blockers: &self.blockers,
             permissions: &self.permissions,
+            news: &self.news,
+            asking: &self.asking,
+            answered: &self.answered,
             index: &self.index,
         })
     }
@@ -607,4 +613,121 @@ fn a_pending_request_is_its_own_wait_and_stands_for_the_prompt_of_its_run() {
         ..World::default()
     };
     assert!(finished.waits().is_empty());
+}
+
+const AT: &str = "2026-11-06T09:00:00Z";
+
+/// One wait of `kind` on asf-1 that nobody works on.
+fn unattended(kind: WaitKind) -> World {
+    let mut w = World {
+        issues: vec![issue(1, Status::InProgress)],
+        ..World::default()
+    };
+    match kind {
+        WaitKind::Permission => w.permissions = vec![permission(1, 1, "ls")],
+        WaitKind::RunBlocked => w.runs = vec![run(1, 1, RunState::Blocked, "")],
+        WaitKind::RunStalled => w.runs = vec![run(1, 1, RunState::Stalled, "")],
+        WaitKind::RunOverBudget => w.runs = vec![run(1, 1, RunState::OverBudget, "")],
+        WaitKind::RunFailed => w.runs = vec![run(1, 1, RunState::Failed, AT)],
+        WaitKind::Question => w.questions = vec![comment(1, 1, CommentType::Question, "q", AT)],
+        WaitKind::Blocker => w.news = vec![comment(2, 1, CommentType::Blocker, "stuck", AT)],
+        WaitKind::MergeFailed => w.queue = vec![merge(1, 1, MergeState::Failed, Some("x"), AT)],
+        WaitKind::MergeBlocked => w.queue = vec![merge(1, 1, MergeState::Blocked, Some("x"), AT)],
+        WaitKind::IssueBlocked => w.issues = vec![issue(1, Status::Blocked)],
+    }
+    w
+}
+
+fn has(w: &World, kind: WaitKind) -> bool {
+    w.waits().iter().any(|x| x.waiting.kind == kind)
+}
+
+/// Every way somebody can be on asf-1.
+fn somebody_works(w: &mut World, how: &str) {
+    let state = match how {
+        "worker starting" => RunState::Starting,
+        "worker working" => RunState::Working,
+        "worker waits for the gate slot" => RunState::Finishing,
+        "worker under verification" => RunState::Verifying,
+        _ => RunState::Working,
+    };
+    let merge_state = match how {
+        "merge queued" => Some(MergeState::Queued),
+        "merge rebasing" => Some(MergeState::Rebasing),
+        "merge gating" => Some(MergeState::Gating),
+        "merge merging" => Some(MergeState::Merging),
+        "merge pr open" => Some(MergeState::PrOpen),
+        "merge waits for a reviewer" => Some(MergeState::Reviewing),
+        _ => None,
+    };
+    if let Some(s) = merge_state {
+        w.queue = vec![merge(1, 1, s, None, AT)];
+    } else if how == "reviewer in a turn" {
+        let mut review = issue(2, Status::InProgress);
+        review.kind = IssueType::Review;
+        review.parent_id = Some(id(1));
+        w.issues.push(review);
+        w.runs.push(run(2, 1, state, ""));
+    } else {
+        // the same session goes on, or a new attempt of the issue
+        w.runs = vec![run(1, 2, state, "")];
+    }
+}
+
+const WORK: [&str; 11] = [
+    "worker starting",
+    "worker working",
+    "worker waits for the gate slot",
+    "worker under verification",
+    "reviewer in a turn",
+    "merge queued",
+    "merge rebasing",
+    "merge gating",
+    "merge merging",
+    "merge pr open",
+    "merge waits for a reviewer",
+];
+
+#[test]
+fn every_kind_of_wait_is_listed_only_while_nobody_is_on_it() {
+    for kind in WaitKind::ALL.iter().copied() {
+        assert!(has(&unattended(kind), kind), "{kind}: nobody works on it");
+        for how in WORK {
+            let merge_kind = matches!(kind, WaitKind::MergeFailed | WaitKind::MergeBlocked);
+            // the item is the thing that is in flight: it is no longer failed
+            if merge_kind && how.starts_with("merge ") {
+                continue;
+            }
+            let mut w = unattended(kind);
+            somebody_works(&mut w, how);
+            // the session itself sits on the permission request, whatever else happens
+            let listed = kind == WaitKind::Permission;
+            assert_eq!(has(&w, kind), listed, "{kind} while {how}");
+            // the work stops without solving it: the next tick lists it again
+            assert!(has(&unattended(kind), kind), "{kind} after {how}");
+        }
+    }
+}
+
+#[test]
+fn a_question_the_session_waits_on_is_listed_although_its_run_looks_busy() {
+    let mut w = unattended(WaitKind::Question);
+    somebody_works(&mut w, "worker working");
+    assert!(!has(&w, WaitKind::Question));
+    w.asking.insert(1);
+    assert!(has(&w, WaitKind::Question), "a dialog holds the session");
+}
+
+#[test]
+fn an_answered_worker_that_the_loop_resumes_by_itself_is_not_listed() {
+    let mut w = unattended(WaitKind::RunBlocked);
+    w.answered.insert("run-1-1".into());
+    assert!(!has(&w, WaitKind::RunBlocked));
+}
+
+#[test]
+fn a_parked_merge_item_is_nobodys_work() {
+    let mut w = unattended(WaitKind::Question);
+    w.queue = vec![merge(1, 1, MergeState::Reviewing, Some("main is dirty"), AT)];
+    assert!(has(&w, WaitKind::Question));
 }

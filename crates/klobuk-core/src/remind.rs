@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 
 use crate::config::NotifyCfg;
 use crate::ids::IssueId;
-use crate::model::{str_enum, Comment, CommentType, Event, Issue, ParseEnumError, Status};
+use crate::model::{str_enum, Comment, CommentType, Event, Issue, IssueType, ParseEnumError, Status};
 use crate::run::{permission_summary, MergeItem, MergeState, Permission, Run, RunState};
 
 /// Kind of the event that records a sent reminder (`issue_id`, payload `{kind, age_minutes}`).
@@ -40,8 +40,8 @@ pub enum WaitKind {
     Question,
     /// A tool call of a session that waits for the owner to allow or deny it.
     Permission,
-    /// A BLOCKER comment addressed to the human. Only ever announced ([`alerts`]): whether it still
-    /// blocks is not something the store can say, so it never ages into a reminder.
+    /// A BLOCKER comment addressed to the human that is still news. Only ever announced ([`alerts`]):
+    /// it never ages into a reminder.
     Blocker,
 }
 str_enum!(WaitKind, "wait kind", {
@@ -190,7 +190,7 @@ pub struct WaitInput<'a> {
     /// The runs to judge: the newest of an issue (highest `attempt`) says what it waits on, and any
     /// run of it that has not ended means its worker is busy. Passing every run of every issue is fine.
     pub runs: &'a [Run],
-    /// Merge items; those that are neither `failed` nor `blocked` are ignored.
+    /// Merge items: a `failed` or `blocked` one waits, one in flight means the loop is on its issue.
     pub queue: &'a [MergeItem],
     /// Unanswered QUESTION comments to the human (the adapter decides what "unanswered" means).
     pub questions: &'a [Comment],
@@ -198,6 +198,13 @@ pub struct WaitInput<'a> {
     pub blockers: &'a [Comment],
     /// The permission requests that wait for an answer ([`crate::IssueStore::pending_permissions`]).
     pub permissions: &'a [Permission],
+    /// BLOCKER comments to the human that are still news (the adapter decides); empty for a view that
+    /// shows no row for them.
+    pub news: &'a [Comment],
+    /// QUESTION comments a session sits on in an open dialog: listed although its run looks busy.
+    pub asking: &'a BTreeSet<i64>,
+    /// Ids of the runs whose owner has answered: the loop sends the answer by itself.
+    pub answered: &'a BTreeSet<String>,
     /// Supplies the moment a thing entered its state.
     pub index: &'a EventIndex,
 }
@@ -211,22 +218,23 @@ pub struct WaitInput<'a> {
 /// 0. a pending permission request: the tool call of a session waits for allow or deny;
 /// 1. a blocked run: a human must press a key before the agent continues;
 /// 2. an unanswered QUESTION: the agent is parked but not failing;
-/// 3. a BLOCKER comment (added by the adapter, see [`WaitKind::Blocker`]);
+/// 3. a BLOCKER comment that is still news ([`WaitInput::news`]);
 /// 4. a failed run, the cause of what follows;
 /// 5. a failed or blocked merge item, the consequence;
 /// 6. a stalled run, then an over-budget one;
 /// 7. a blocked issue as a whole, which no key acts on.
 ///
-/// **What does not wait.** A finished issue waits for nobody. A failed or blocked merge item of an
-/// issue whose worker is busy (a run that has not ended) does not wait either: a reviewer or a gate
-/// sent the worker back to fix it, and `klobuk merge retry` refuses the issue until that run ends. Only
-/// the newest run of an issue counts; an older failed attempt is history once a retry exists.
+/// **What does not wait.** A finished issue waits for nobody. Nothing of an issue is listed while
+/// somebody is on it: its worker or a reviewer of it is in a turn, its gates or its merge run or wait
+/// for their slot, or a reviewer is still to come. It is listed again as soon as that stops. Two waits
+/// are the session itself and stay: a permission request and a question of an open dialog. A failed
+/// or blocked merge item does not wait either while any run of the issue has not ended, since
+/// `klobuk merge retry` refuses the issue until then. Only the newest run of an issue counts; an older
+/// failed attempt is history once a retry exists.
 ///
 /// **Reason.** One short line ([`first_line`]); empty when there is none. A question: its text. A
 /// merge item: its error. A blocked run: the line of the screen its BLOCKER quotes, else its exit
 /// reason. Any other run: its exit reason, else the first line of the newest BLOCKER of its issue.
-///
-/// A [`WaitKind::Blocker`] is not listed: whether it still blocks is not something the store says.
 pub fn waits(input: &WaitInput) -> Vec<Wait> {
     let live: BTreeSet<&IssueId> = input
         .issues
@@ -239,6 +247,8 @@ pub fn waits(input: &WaitInput) -> Vec<Wait> {
             .blockers
             .iter()
             .filter(|c| &c.issue_id == issue && c.kind == CommentType::Blocker)
+            // a resolved one is about something that is over
+            .filter(|c| c.resolved_at.is_none())
             .max_by_key(|c| c.id)
     };
     let mut out: Vec<Wait> = Vec::new();
@@ -351,6 +361,20 @@ pub fn waits(input: &WaitInput) -> Vec<Wait> {
         });
     }
 
+    for b in input.news.iter().filter(|b| live.contains(&b.issue_id)) {
+        out.push(Wait {
+            waiting: Waiting {
+                issue: b.issue_id.clone(),
+                kind: WaitKind::Blocker,
+                since: b.created_at.clone(),
+                reason: first_line(&b.body),
+                key: format!("blocker:{}", b.id),
+            },
+            act: None,
+            comment: None,
+        });
+    }
+
     for m in input.queue {
         let kind = match m.state {
             MergeState::Failed => WaitKind::MergeFailed,
@@ -377,11 +401,64 @@ pub fn waits(input: &WaitInput) -> Vec<Wait> {
         });
     }
 
+    let attended = attended(input);
+    out.retain(|w| match w.waiting.kind {
+        WaitKind::Permission => true,
+        WaitKind::Question if w.comment.is_some_and(|c| input.asking.contains(&c)) => true,
+        WaitKind::RunBlocked
+            if newest_run(input, &w.waiting.issue).is_some_and(|r| input.answered.contains(&r.id)) =>
+        {
+            false
+        }
+        _ => !attended.contains(&w.waiting.issue),
+    });
+
     out.sort_by(|a, b| {
         let (a, b) = (&a.waiting, &b.waiting);
         (a.kind.urgency(), &a.since, &a.issue, &a.key).cmp(&(b.kind.urgency(), &b.since, &b.issue, &b.key))
     });
     out
+}
+
+/// The issues somebody is on right now.
+fn attended<'a>(input: &WaitInput<'a>) -> BTreeSet<&'a IssueId> {
+    let mut out = BTreeSet::new();
+    let in_turn = |s: RunState| {
+        matches!(
+            s,
+            RunState::Starting | RunState::Working | RunState::Finishing | RunState::Verifying
+        )
+    };
+    for r in input.runs.iter().filter(|r| in_turn(r.state)) {
+        out.insert(&r.issue_id);
+        // a reviewer works for the issue it reviews
+        let reviewed = input
+            .issues
+            .iter()
+            .find(|i| i.id == r.issue_id && i.kind == IssueType::Review)
+            .and_then(|i| i.parent_id.as_ref());
+        out.extend(reviewed);
+    }
+    let in_flight = |m: &MergeItem| match m.state {
+        MergeState::Queued
+        | MergeState::Rebasing
+        | MergeState::Gating
+        | MergeState::Merging
+        | MergeState::PrOpen => true,
+        // with an error it is parked: that one waits for the owner
+        MergeState::Reviewing => m.last_error.is_none(),
+        MergeState::Merged | MergeState::Failed | MergeState::Blocked | MergeState::Skipped => false,
+    };
+    out.extend(input.queue.iter().filter(|m| in_flight(m)).map(|m| &m.issue_id));
+    out
+}
+
+fn newest_run<'a>(input: &WaitInput<'a>, issue: &IssueId) -> Option<&'a Run> {
+    input
+        .runs
+        .iter()
+        .filter(|r| &r.issue_id == issue)
+        .max_by_key(|r| r.attempt)
 }
 
 /// What a run in `state` waits on and the key that acts on it; `None` for a run that needs nobody.

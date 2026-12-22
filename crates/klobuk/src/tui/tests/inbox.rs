@@ -1179,13 +1179,13 @@ mod settled {
     fn a_typed_answer_to_a_question_row_marks_the_old_blocker_read_too() {
         let (ctx, dir) = waiting_desk();
         let w = worker(&ctx, &dir);
-        // the worker moved on (the dialog is gone): only the QUESTION row is left on the desk
+        // the worker's run is over: only the QUESTION row is left on the desk
         let run = ctx.store.runs(None, true).unwrap().pop().unwrap();
         ctx.store
             .update_run(
                 &run.id,
                 &RunPatch {
-                    state: Some(RunState::Working),
+                    state: Some(RunState::Succeeded),
                     ..RunPatch::default()
                 },
             )
@@ -1386,4 +1386,51 @@ fn enter_on_an_open_dialog_with_two_questions_shows_both() {
     for part in ["Which drink?", "Tea", "Which size?", "Large"] {
         assert!(comment.body.contains(part), "{part}: {}", comment.body);
     }
+}
+
+#[test]
+fn an_open_and_a_resolved_blocker_side_by_side() {
+    let mut s = desk(vec![
+        issue("asf-3", "Open one", Status::InProgress),
+        issue("asf-24", "Merged one", Status::Done),
+    ]);
+    let open = at(
+        comment("asf-3", CommentType::Blocker, "need a key for the sample service"),
+        7,
+        "2026-11-06T11:50:00Z",
+    );
+    let mut old = at(
+        comment(
+            "asf-24",
+            CommentType::Blocker,
+            "the disk is full\nsecond line of the story",
+        ),
+        8,
+        "2026-11-06T11:55:00Z",
+    );
+    old.resolved_at = Some("2026-11-06T11:58:00Z".into());
+    s.inbox = vec![open.clone(), old];
+    s.derive();
+    let mut a = view_of(s);
+    let t = render_to_text(&a, 100, 20);
+    let l = lines_of(&t);
+    let open_row = l[line_no(&t, "need a key")];
+    assert!(
+        open_row.contains("■ asf-3") && open_row.contains("BLOCKER"),
+        "{open_row:?}"
+    );
+    let old_row = l[line_no(&t, "the disk is full")];
+    assert!(
+        old_row.contains("✓ asf-24") && old_row.contains("resolved"),
+        "{old_row:?}"
+    );
+    assert!(!old_row.contains("BLOCKER"), "{old_row:?}");
+    // neither unread nor counted: the tab, the toggle and the section say one
+    assert!(t.contains("Inbox(1)"), "{t}");
+    assert!(t.contains("show everything (1)"), "{t}");
+    assert!(t.contains("FOR YOUR INFORMATION (1 unread)"), "{t}");
+
+    // the full text stays reachable
+    a.handle_key(code(KeyCode::Enter));
+    assert_eq!(opened_comment_id(&a), 8);
 }

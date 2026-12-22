@@ -183,7 +183,7 @@ fn tab_bar(app: &App) -> Tabs<'static> {
         .enumerate()
         .map(|(i, v)| {
             let extra = match v {
-                View::Inbox if !app.snap.inbox.is_empty() => format!("({})", app.snap.inbox.len()),
+                View::Inbox if app.snap.unread() > 0 => format!("({})", app.snap.unread()),
                 _ => String::new(),
             };
             Line::from(format!("[{}] {}{}", i + 1, v.title(), extra))

@@ -18,8 +18,8 @@ use ratatui::Frame;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::snapshot::{
-    age, answer_blocked, answer_question, first_line, fit, move_selection, parse_time, reply_input,
-    stopped_reply_input, text_width, trunc, Need, NeedSource, Snapshot, PARKED_ADVICE,
+    age, answer_blocked, answer_question, first_line, fit, is_resolved_blocker, move_selection, parse_time,
+    reply_input, stopped_reply_input, text_width, trunc, Need, NeedSource, Snapshot, PARKED_ADVICE,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -168,7 +168,10 @@ fn need_comment<'a>(snap: &'a Snapshot, need: &Need) -> Option<&'a Comment> {
             .iter()
             .chain(&snap.inbox)
             .filter(|c| {
-                c.kind == CommentType::Blocker && c.issue_id == need.issue && posted_for(c, &need.since)
+                c.kind == CommentType::Blocker
+                    && c.resolved_at.is_none()
+                    && c.issue_id == need.issue
+                    && posted_for(c, &need.since)
             })
             .max_by_key(|c| c.id),
     }
@@ -193,7 +196,7 @@ pub fn info(snap: &Snapshot) -> Vec<&Comment> {
 /// oldest first.
 pub fn rows_in(snap: &Snapshot, state: &State) -> Vec<Row> {
     if state.everything {
-        let mut all: Vec<&Comment> = snap.inbox.iter().collect();
+        let mut all: Vec<&Comment> = snap.inbox.iter().filter(|c| !is_resolved_blocker(c)).collect();
         all.sort_by(|a, b| (&a.created_at, a.id).cmp(&(&b.created_at, b.id)));
         all.into_iter().cloned().map(Row::Comment).collect()
     } else {
@@ -214,7 +217,7 @@ pub fn rows(snap: &Snapshot) -> usize {
 /// Number of selectable rows in the layout `state` asks for.
 fn row_count(snap: &Snapshot, state: &State) -> usize {
     if state.everything {
-        snap.inbox.len()
+        snap.unread()
     } else {
         rows(snap)
     }
@@ -476,6 +479,7 @@ fn merged_text(body: &str) -> Option<String> {
 /// The symbol of an information row, by kind: `✓` merged, `◆` DECISION, `●` STATUS.
 fn info_mark(c: &Comment) -> Mark {
     match c.kind {
+        CommentType::Blocker if is_resolved_blocker(c) => Mark::Done,
         CommentType::Fyi if merged_text(&c.body).is_some() => Mark::Done,
         CommentType::Decision | CommentType::Handoff => Mark::Review,
         CommentType::Status | CommentType::Answer => Mark::Working,
@@ -487,6 +491,8 @@ fn info_mark(c: &Comment) -> Mark {
 fn info_kind(c: &Comment) -> String {
     if c.kind == CommentType::Fyi && merged_text(&c.body).is_some() {
         "merged".into()
+    } else if is_resolved_blocker(c) {
+        "resolved".into()
     } else {
         c.kind.to_string()
     }
@@ -729,7 +735,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
     } else {
         lines.push(title_line(
             &format!("NEEDS YOU ({})", snap.needs_you.len()),
-            Some(("A", format!("show everything ({})", snap.inbox.len()))),
+            Some(("A", format!("show everything ({})", snap.unread()))),
             width,
             theme,
         ));
@@ -747,13 +753,20 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
                 Row::Comment(_) => break,
             }
         }
-        let unread: Vec<&Row> = rows.iter().filter(|r| matches!(r, Row::Comment(_))).collect();
+        let listed: Vec<&Comment> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Comment(c) => Some(c),
+                Row::Need(_) => None,
+            })
+            .collect();
+        let unread = listed.iter().filter(|c| !is_resolved_blocker(c)).count();
         lines.push(Line::from(Span::styled(
-            format!(" FOR YOUR INFORMATION ({} unread)", unread.len()),
+            format!(" FOR YOUR INFORMATION ({unread} unread)"),
             theme.bold(),
         )));
         lines.push(blank());
-        if unread.is_empty() {
+        if listed.is_empty() {
             lines.push(dim_line("   Nothing new to read.", theme));
         }
         for (i, row) in rows.iter().enumerate().skip(snap.needs_you.len()) {

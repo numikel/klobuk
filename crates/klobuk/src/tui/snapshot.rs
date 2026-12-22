@@ -28,7 +28,7 @@ use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{closed_dialog_ids, held_questions, PERMISSION_PROMPT};
+use crate::worker::{answer_on_its_way, closed_dialog_ids, held_questions, PERMISSION_PROMPT};
 use crate::worker::{
     is_marked_silent, is_unfinished, open_dialog_questions, read_gate_live, restored_session, GateLive,
     FIX_SENT_BACK,
@@ -180,6 +180,8 @@ pub struct Snapshot {
     /// Everything that needs the human, oldest first: the one list behind the header count, the banner,
     /// the Now view and the Inbox. Derived from the fields above by [`Snapshot::derive`].
     pub needs_you: Vec<Need>,
+    /// Ids of the blocked runs whose owner has answered: the loop sends the answer by itself.
+    pub answered: BTreeSet<String>,
     /// Comments and dependency status of the issue selected on the Board; loaded on demand
     /// (`Action::LoadDetail`), `None` until then.
     pub detail: Option<IssueDetail>,
@@ -416,6 +418,11 @@ impl Snapshot {
                 .issues
                 .iter()
                 .any(|i| i.kind == IssueType::Task && i.status == Status::Ready)
+    }
+
+    /// How many of the inbox comments are unread: a resolved BLOCKER is history, not counted.
+    pub fn unread(&self) -> usize {
+        self.inbox.iter().filter(|c| !is_resolved_blocker(c)).count()
     }
 
     /// Recomputes the fields that are a pure function of the others (today: `needs_you`).
@@ -673,6 +680,11 @@ impl Need {
     }
 }
 
+/// A BLOCKER whose cause is gone.
+pub fn is_resolved_blocker(c: &Comment) -> bool {
+    c.kind == CommentType::Blocker && c.resolved_at.is_some()
+}
+
 /// The first non-empty line of `s`, trimmed.
 pub fn first_line(s: &str) -> Option<&str> {
     s.lines().map(str::trim).find(|l| !l.is_empty())
@@ -803,7 +815,20 @@ pub fn compute_needs(snap: &Snapshot) -> Vec<Need> {
     let mut index = EventIndex::default();
     snap.events.iter().rev().for_each(|e| index.absorb(e));
     let runs: Vec<Run> = snap.runs.iter().chain(&snap.failed_runs).cloned().collect();
+    // no row stands for a BLOCKER that is only news
+    // the sessions sit on these: the questions of an open, a held or a dismissed dialog
+    let asking: BTreeSet<i64> = snap
+        .open_dialogs
+        .values()
+        .flatten()
+        .copied()
+        .chain(snap.held.values().flatten().map(|a| a.id))
+        .chain(snap.closed_dialogs.iter().copied())
+        .collect();
     let waits = remind::waits(&WaitInput {
+        news: &[],
+        asking: &asking,
+        answered: &snap.answered,
         issues: &snap.issues,
         runs: &runs,
         queue: &snap.queue,
@@ -1352,6 +1377,12 @@ pub fn load_snapshot(
             blockers.extend(store.comments(issue)?.into_iter().find(|c| c.id == ask.comment));
         }
     }
+    let mut answered = BTreeSet::new();
+    for run in &runs {
+        if answer_on_its_way(store, run)? {
+            answered.insert(run.id.clone());
+        }
+    }
     let silent: Vec<IssueId> = runs
         .iter()
         .filter(|r| is_marked_silent(&ctx.root, r))
@@ -1381,6 +1412,7 @@ pub fn load_snapshot(
         restarted,
         restored_panes,
         open_dialogs,
+        answered,
         owner_asks,
         waiting_runs,
         repo_name: ctx
