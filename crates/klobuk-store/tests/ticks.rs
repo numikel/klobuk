@@ -38,6 +38,16 @@ fn issue_with(s: &SqliteStore, texts: &[&str]) -> Issue {
     .unwrap()
 }
 
+fn reviewed(results: &[(&str, Option<Tick>)]) -> Vec<Acceptance> {
+    results
+        .iter()
+        .map(|(text, tick)| Acceptance {
+            tick: tick.clone(),
+            ..criterion(text)
+        })
+        .collect()
+}
+
 fn ticks(s: &SqliteStore, id: &IssueId) -> Vec<Option<Tick>> {
     let i = s.get_issue(id).unwrap().unwrap();
     i.acceptance.into_iter().map(|a| a.tick).collect()
@@ -47,10 +57,12 @@ fn ticks(s: &SqliteStore, id: &IssueId) -> Vec<Option<Tick>> {
 fn recording_ticks_writes_once_and_the_next_round_replaces_them() {
     let s = store();
     let i = issue_with(&s, &["a", "b"]);
-    assert!(s.record_ticks(&i.id, &[Some(tick(1)), None]).unwrap());
-    assert!(!s.record_ticks(&i.id, &[Some(tick(1)), None]).unwrap());
+    // matched by text, not by position
+    let first = reviewed(&[("b", None), ("a", Some(tick(1)))]);
+    assert!(s.record_ticks(&i.id, &first).unwrap());
+    assert!(!s.record_ticks(&i.id, &first).unwrap());
     assert_eq!(ticks(&s, &i.id), [Some(tick(1)), None]);
-    assert!(s.record_ticks(&i.id, &[None, Some(tick(2))]).unwrap());
+    assert!(s.record_ticks(&i.id, &reviewed(&[("b", Some(tick(2)))])).unwrap());
     assert_eq!(ticks(&s, &i.id), [None, Some(tick(2))]);
 }
 
@@ -58,7 +70,8 @@ fn recording_ticks_writes_once_and_the_next_round_replaces_them() {
 fn editing_the_criteria_keeps_the_ticks_of_unchanged_texts_only() {
     let s = store();
     let i = issue_with(&s, &["a", "b"]);
-    s.record_ticks(&i.id, &[Some(tick(1)), Some(tick(1))]).unwrap();
+    s.record_ticks(&i.id, &reviewed(&[("a", Some(tick(1))), ("b", Some(tick(1)))]))
+        .unwrap();
     let patch = IssuePatch {
         acceptance: Some(vec![criterion("new"), criterion("b changed"), criterion("a")]),
         ..IssuePatch::default()
@@ -91,7 +104,7 @@ fn an_export_written_before_ticks_loads_and_is_written_back_without_the_field() 
 fn ticks_survive_an_export_and_an_import() {
     let s = store();
     let i = issue_with(&s, &["a"]);
-    s.record_ticks(&i.id, &[Some(tick(2))]).unwrap();
+    s.record_ticks(&i.id, &reviewed(&[("a", Some(tick(2)))])).unwrap();
     let mut out = Vec::new();
     s.export_jsonl(&mut out, &ExportOpts::default()).unwrap();
     let other = store();

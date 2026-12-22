@@ -145,15 +145,20 @@ impl SqliteStore {
         })
     }
 
-    /// Replaces what reviewers settled for `id`'s criteria, `ticks` in their order. Writes nothing and
-    /// returns `false` when that is what the issue holds already.
-    pub fn record_ticks(&self, id: &IssueId, ticks: &[Option<Tick>]) -> Result<bool, StoreError> {
+    /// Replaces what reviewers settled for `id`'s criteria: each takes the tick of the criterion of
+    /// `reviewed` with the same text, or none. Writes nothing and returns `false` when that is what the
+    /// issue holds already.
+    pub fn record_ticks(&self, id: &IssueId, reviewed: &[Acceptance]) -> Result<bool, StoreError> {
         self.with_tx(|tx| {
             let mut acceptance = require_issue(tx, id)?.acceptance;
             let mut changed = false;
-            for (a, tick) in acceptance.iter_mut().zip(ticks) {
-                changed |= a.tick != *tick;
-                a.tick = tick.clone();
+            for a in &mut acceptance {
+                let tick = reviewed
+                    .iter()
+                    .find(|r| r.text == a.text)
+                    .and_then(|r| r.tick.clone());
+                changed |= a.tick != tick;
+                a.tick = tick;
             }
             if changed {
                 let json =

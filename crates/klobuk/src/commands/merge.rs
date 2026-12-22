@@ -1566,7 +1566,7 @@ fn record_ticks(ctx: &Ctx, id: &IssueId, comment: &Comment) -> Result<(), AppErr
     let Ok(rid) = lane.parse::<IssueId>() else {
         return Ok(());
     };
-    let (Some(review), Some(issue)) = (ctx.store.get_issue(&rid)?, ctx.store.get_issue(id)?) else {
+    let Some(review) = ctx.store.get_issue(&rid)? else {
         return Ok(());
     };
     let Some(run) = ctx.store.runs(Some(&rid), false)?.into_iter().last() else {
@@ -1587,17 +1587,7 @@ fn record_ticks(ctx: &Ctx, id: &IssueId, comment: &Comment) -> Result<(), AppErr
             run_id: run.id.clone(),
         });
     }
-    let ticks: Vec<Option<Tick>> = issue
-        .acceptance
-        .iter()
-        .map(|a| {
-            reviewed
-                .iter()
-                .find(|r| r.text == a.text)
-                .and_then(|r| r.tick.clone())
-        })
-        .collect();
-    ctx.store.record_ticks(id, &ticks)?;
+    ctx.store.record_ticks(id, &reviewed)?;
 
     let mut list = format!("# {id}: review round {round}, {}\n\n", comment.created_at);
     for (n, a) in (1..).zip(&reviewed) {
