@@ -189,9 +189,10 @@ impl Reading {
 
 /// The truth about one window after `new` was reported next to the stored `old`. A later reset is a new
 /// window and an earlier one a past window. Within one window use rises, unless the owner resets the
-/// limits by hand. So the higher value wins, whichever came first (an idle session repeats old, lower
-/// numbers), and an equal one confirms it. The exception is a reset by hand (see [`reset_between`]):
-/// then the later response wins, against a repeat of the higher number too.
+/// limits by hand (see [`reset_between`]: then the lower, later value wins). Otherwise the higher value
+/// wins and an equal one confirms it, but a response from before the stored one never raises it (see
+/// [`outdated`]): so what was answered before a reset stays ignored, however far the use climbs after
+/// it.
 fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
     let (Some(old), Some(new)) = (old, new) else {
         return new.or(old);
@@ -204,7 +205,7 @@ fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
         }
     } else if reset_between(&old, &new) {
         new
-    } else if reset_between(&new, &old) {
+    } else if outdated(&new, &old) {
         old
     } else if new.used_percentage > old.used_percentage {
         new
@@ -226,6 +227,14 @@ fn newest(old: Option<Window>, new: Option<Window>) -> Option<Window> {
 fn reset_between(before: &Window, after: &Window) -> bool {
     after.observed_at - before.observed_at >= CLEARLY_NEWER_S
         && before.used_percentage - after.used_percentage >= RESET_DROP_PCT
+}
+
+/// Whether `new` says nothing next to `stored`, a response of the same window that came after it:
+/// either clearly after, or at all after with a use so much lower that the limits were reset between.
+fn outdated(new: &Window, stored: &Window) -> bool {
+    stored.observed_at - new.observed_at >= CLEARLY_NEWER_S
+        || (stored.observed_at > new.observed_at
+            && new.used_percentage - stored.used_percentage >= RESET_DROP_PCT)
 }
 
 /// What the file remembers of one session, to tell a new API response from a timer run.
@@ -325,7 +334,8 @@ pub enum Brake {
     Open,
     /// No window with a reset still ahead is known: one session at a time until one reports.
     NoReading,
-    /// A window has reached its level: nothing starts and nothing is sent until it resets.
+    /// A window has reached its level: nothing starts and nothing is sent until it resets, or
+    /// a newer reading shows that the limits were reset by hand.
     Paused(Pause),
 }
 
@@ -640,6 +650,29 @@ mod tests {
         // and use rises again from there
         s.report(&run("a", 300, 7.0), NOW + 800);
         assert_eq!(seen(&s.reading), (7.0, NOW + 800));
+    }
+
+    #[test]
+    fn what_was_answered_before_a_reset_stays_ignored_however_far_the_use_climbs() {
+        let mut s = Stored::default();
+        s.report(&run("idle", 100, 92.0), NOW);
+        s.report(&run("a", 100, 5.0), NOW + 600);
+        for (tick, used) in [(700, 60.0), (800, 83.0), (900, 91.5)] {
+            s.report(&run("a", tick, used), NOW + tick as i64);
+            s.report(&run("idle", 100, 92.0), NOW + tick as i64 + 30);
+            assert_eq!(seen(&s.reading), (used, NOW + tick as i64), "{used}");
+        }
+    }
+
+    #[test]
+    fn a_response_just_before_the_reset_does_not_bring_the_old_use_back() {
+        let mut s = Stored::default();
+        s.report(&run("a", 100, 92.0), NOW);
+        // within the noise, so not stored, and answered less than a minute before the next one
+        s.report(&run("idle", 100, 91.0), NOW + 50);
+        s.report(&run("a", 200, 5.0), NOW + 100);
+        s.report(&run("idle", 100, 91.0), NOW + 110);
+        assert_eq!(seen(&s.reading), (5.0, NOW + 100));
     }
 
     #[test]

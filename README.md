@@ -373,7 +373,9 @@ The merge queue goes on, because rebases, gates and merges use no account usage:
 merges, and a gate failure or a conflict found meanwhile is held and sent to its worker when the
 pause ends. A new verification waits for the limits. Running sessions finish their turn. A session that stops on
 `You've hit your session limit` or `You've hit your weekly limit` stays `working` and gets one short
-continue message after the pause. `serve` says which kind of pause it is,
+continue message after the pause. After a reset by hand that one session is still waiting for the reset
+time its message named: send it on with `klobuk run reply <id> "continue"`. `serve` says which kind
+of pause it is,
 `paused for usage limits: 5-hour window 93% used, resumes at 19:10` or
 `paused for usage limits until you resume (5-hour window 93% used)`, with the age of the reading;
 the TUI shows the same on its second header line, `klobuk repo status` shows the latest reading, the
@@ -414,8 +416,9 @@ younger. Several sessions report into the same file, some of them with old numbe
 (the same `resets_at`) use normally only rises, so the highest value seen is kept until a later
 `resets_at` starts the next window. The exception is a reset of the limits by hand, which lowers the
 use and keeps `resets_at`: a value at least 10 points lower, from a response at least 60 seconds
-newer, replaces the stored one, and the older, higher numbers that idle sessions repeat are then
-ignored.
+newer, replaces the stored one. A response that is at least 60 seconds older than the stored one never
+raises it, so the higher numbers that idle sessions keep repeating stay ignored, also when the use
+climbs back towards them.
 
 The TUI's second header line shows the latest percentages, the time left until each window resets and
 the age of the newest response behind them and where it came from, a factory session or the probe,
