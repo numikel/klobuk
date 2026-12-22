@@ -2622,9 +2622,12 @@ fn a_run_that_failed_mid_turn_gets_a_short_continue_message() {
             .contains("continue"),
         "{res}"
     );
-    assert_eq!(
-        prompts(&f).pop().unwrap(),
-        "Your last turn ended with an API error; continue where you left off."
+    let sent = prompts(&f).pop().unwrap();
+    assert!(
+        sent.starts_with(
+            "Your last turn ended with an API error; continue where you left off. The error may"
+        ),
+        "{sent}"
     );
     assert_eq!(api_events(&f).pop().unwrap().payload["what"], "continue");
 }
@@ -2849,7 +2852,8 @@ fn a_second_infrastructure_stop_blocks_the_issue_and_says_so() {
 
 /// The screen text klobuk matches, as https://code.claude.com/docs/en/errors words it.
 const SESSION_LIMIT_LINE: &str = "You've hit your session limit · resets 3:45pm";
-const LIMIT_CONTINUE: &str = "The usage limit has reset; continue where you left off.";
+/// How the message after a reset starts; the whole text is pinned next to it in `worker.rs`.
+const LIMIT_CONTINUE: &str = "The usage limit has reset; continue where you left off. Hours may have passed";
 
 fn limit_events(f: &F) -> Vec<Event> {
     store(f)
@@ -2913,7 +2917,8 @@ fn a_session_stopped_by_the_usage_limit_waits_for_the_reset_and_gets_one_continu
 
     limit_has_reset(&f);
     watch_once(&f);
-    assert_eq!(prompts(&f).pop().unwrap(), LIMIT_CONTINUE);
+    let sent = prompts(&f).pop().unwrap();
+    assert!(sent.starts_with(LIMIT_CONTINUE), "{sent}");
     assert_eq!(limit_events(&f).pop().unwrap().kind, "run.limit_continued");
     // the old message may still be on the screen: no second send
     watch_once(&f);

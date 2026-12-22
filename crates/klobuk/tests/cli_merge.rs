@@ -1262,6 +1262,18 @@ fn a_changes_verdict_sends_the_findings_to_a_reachable_worker_instead_of_a_block
     assert!(text.contains("data"), "says the findings are data:\n{text}");
     assert!(text.contains("test-first"), "{text}");
     assert!(
+        text.contains("<findings>\n- src/greet.rs: hello() has no \"test\"\n</findings>\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("This is review round 1 of 2: if round 2 still asks for changes"),
+        "names the configured number of rounds:\n{text}"
+    );
+    assert!(
+        text.contains("**Rejected by you in an earlier round and back again**"),
+        "{text}"
+    );
+    assert!(
         text.contains("issue finish") && text.contains(&f.issue),
         "tells the worker to finish again:\n{text}"
     );
@@ -3569,10 +3581,6 @@ fn the_send_back_after_a_review_follows_a_targeted_self_test() {
         "{text}"
     );
     assert!(text.contains("verification runs the full gates again"), "{text}");
-    assert!(
-        !text.contains("Run the gates from the project CLAUDE.md"),
-        "{text}"
-    );
 }
 
 #[test]
@@ -3582,11 +3590,11 @@ fn the_send_back_after_a_review_follows_a_full_self_test() {
     assert!(prompt.contains("run the gates"), "{prompt}");
     assert!(!prompt.contains("self-check bullet"), "{prompt}");
     let text = std::fs::read_to_string(review_file(&f, 1)).unwrap();
+    // the file points at the brief's self-check bullet, which says in `full` to run every gate
     assert!(
-        text.contains("Run the gates from the project CLAUDE.md"),
+        text.contains("Run the checks from the self-check bullet of your brief"),
         "{text}"
     );
-    assert!(!text.contains("self-check bullet"), "{text}");
 }
 
 /// The program that `command` (the text before ` issue <sub>` in `text`) names.
