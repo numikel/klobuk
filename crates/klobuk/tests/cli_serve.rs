@@ -1164,13 +1164,14 @@ fn serve_prints_the_notification_in_the_human_report() {
 // ---- gate runs leave the tick (asf-66) ----
 
 /// A gate that records its working directory, then waits until the `release` file exists (it gives
-/// up after 90 s). While it waits, the gate run is "in flight" for as long as the test wants.
+/// up after 300 s: on a loaded machine the commands a test runs before it releases take minutes).
+/// While it waits, the gate run is "in flight" for as long as the test wants.
 const HOLD_GATE: &str = concat!(
     "import os, sys, time\n",
     "open(sys.argv[1], 'a').write(os.getcwd() + '\\n')\n",
     "t = time.time()\n",
     "while not os.path.exists(sys.argv[2]):\n",
-    "    if time.time() - t > 90:\n",
+    "    if time.time() - t > 300:\n",
     "        sys.exit(9)\n",
     "    time.sleep(0.1)\n",
 );
