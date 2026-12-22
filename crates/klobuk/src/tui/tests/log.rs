@@ -1109,6 +1109,20 @@ fn mark(seq: u64, kind: &str) -> Event {
 }
 
 #[test]
+fn a_dialog_that_returned_adds_no_line() {
+    let payload = serde_json::json!({ "tool_use_id": "toolu_01" });
+    let returned = ev(
+        1,
+        "2026-11-06T11:50:00Z",
+        "dialog.returned",
+        Some("asf-24"),
+        payload,
+    );
+    let shown = lines(&log_desk(vec![returned]));
+    assert!(shown.iter().all(|l| !l.contains("dialog")), "{shown:?}");
+}
+
+#[test]
 fn a_stopped_worker_reads_as_waiting_not_as_a_failed_start() {
     // newest first; the bookkeeping events of the hooks and the wait have no line of their own
     let s = log_desk(vec![

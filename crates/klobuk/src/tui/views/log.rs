@@ -26,7 +26,7 @@ use crate::tui::snapshot::{move_selection, offset_of, parse_time, text_width, tr
 use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
-use crate::worker::{PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
+use crate::worker::{DIALOG_RETURNED, PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -717,7 +717,8 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
         // the gating line says it, and `run verified` is the verification's own line
         GATES_REUSED | RUN_VERIFIED => None,
         // bookkeeping: the state line, the comment or the BLOCKER of the same moment says it
-        OWNER_WAIT | RUN_LOST | ANSWER_SENT | DIALOG_ASKED | DIALOG_CLOSED | "run.answer_unsent" => None,
+        OWNER_WAIT | RUN_LOST | ANSWER_SENT | DIALOG_ASKED | DIALOG_RETURNED | DIALOG_CLOSED
+        | "run.answer_unsent" => None,
         "merge.review_held" if e.payload["lost_reviewer"].is_string() => {
             said(Sym::Waiting, "reviewer was lost; a new one will be started", &[])
         }
