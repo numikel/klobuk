@@ -80,3 +80,10 @@ max_turns = 25 # the planning prompts read the repository first (2026-12-18)
 [limits]
 weekly_reserve_pct = 20
 five_hour_reserve_pct = 10
+
+# Every commit a worker's branch adds is checked at verification (asf-240).
+[commits]
+max_subject_chars = 72
+conventional_subject = true
+# the CLAUDE.md rule "no AI trailers"; globs over the whole `Token: value` line, case ignored
+forbidden_trailers = ["Co-Authored-By:*Claude*", "Co-Authored-By:*@anthropic.com*", "Co-Authored-By:*Copilot*", "Co-Authored-By:*Codex*", "Co-Authored-By:*ChatGPT*", "Claude-Session:*", "Generated-by:*", "Made-with:*"]

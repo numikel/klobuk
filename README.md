@@ -582,6 +582,26 @@ then is the run `succeeded`, the issue becomes `validating` and the branch `feat
 A failed verification sets the issue to `blocked` with a BLOCKER; after a fix in the worktree,
 `klobuk run verify <id>` reruns it.
 
+#### Commit rules
+
+Verification can also check the message of every commit the branch adds on top of the default
+branch. Merge commits, and the commits a merge brings in, are not checked. Each setting is off until
+you set it:
+
+```toml
+[commits]
+max_subject_chars = 72       # longest subject, in characters
+conventional_subject = true  # `type(scope): text` or `type: text`: build, chore, ci, docs, feat,
+                             # fix, perf, refactor, revert, style or test; `!` before the colon is fine
+forbidden_trailers = ["Co-Authored-By:*Claude*"] # globs over a `Token: value` line, case ignored
+```
+
+A trailer here is a `Token: value` line in the last paragraph of the message. A breach fails the
+verification like a failed gate: the worker is sent back to reword the commit, within
+`gate.max_rounds`, with its short hash, subject, the rule and the limit. The worker's brief states
+the rules that are on, and the reviewer is told not to check them. `klobuk run verify` applies them
+too; the merge queue does not check them again.
+
 The merge queue processes items in order: rebase onto the default branch (a conflict is never
 resolved automatically: the item and the issue go `blocked` with a BLOCKER naming the files),
 scope re-check, gates again after the rebase, then `git merge --ff-only`. The issue becomes
@@ -814,6 +834,9 @@ five_hour_reserve_pct = 10 # percent of the 5-hour window left unused (0 to 50; 
 weekly_reserve_pct = 10    # the same for the weekly window
 max_reading_age_minutes = 5 # an older reading counts as unknown; a window at its level still holds
 probe_interval_minutes = 5  # without a current reading, ask `claude -p /usage` at most this often; 0: never
+
+# [commits]                 # all off by default, see "Commit rules"
+# max_subject_chars = 72
 
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)
