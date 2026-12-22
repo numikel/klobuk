@@ -2575,7 +2575,6 @@ impl<'a> Worker<'a> {
         review: &Run,
         wt_abs: &Path,
     ) -> Result<PathBuf, AppError> {
-        let klobuk_bin = crate::ctx::klobuk_bin();
         // the newest merge item says what the queue did: what it rebased the branch onto (the run's
         // start is stale after that) and which gates have a result on that commit
         let item = self
