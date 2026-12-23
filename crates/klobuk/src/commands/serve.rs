@@ -1595,6 +1595,29 @@ fn serve_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_gauges_count_the_workers_at_work_and_the_queue_on_its_way() {
+        use MergeState as M;
+        use RunState as R;
+        let runs = [
+            R::Starting,
+            R::Working,
+            R::Finishing,
+            R::Verifying,
+            R::Blocked,
+            R::Succeeded,
+        ];
+        let queue = [
+            M::Queued,
+            M::Gating,
+            M::Reviewing,
+            M::PrOpen,
+            M::Failed,
+            M::Merged,
+        ];
+        assert_eq!(work_counts(runs.into_iter(), queue.into_iter()), (4, 4));
+    }
+
     fn id(n: u32) -> IssueId {
         format!("asf-{n}").parse().unwrap()
     }
