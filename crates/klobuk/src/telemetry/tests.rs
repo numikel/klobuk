@@ -1,13 +1,14 @@
 //! The kinds of events are read from the sources of the workspace, so that a new one cannot be
 //! written without its list of fields.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use klobuk_core::Event;
+use klobuk_core::{Event, StoreError};
 use serde_json::json;
 
-use super::events::{line, ALLOWED};
+use super::events::{line, EventLog, Source, ALLOWED};
 use super::*;
 
 /// Where the kind of a `NewEvent` is a variable: the file, how many such places it has, the helpers
@@ -232,4 +233,103 @@ fn a_state_that_is_bad_news_raises_the_level() {
 #[test]
 fn every_line_of_a_text_starts_with_the_time() {
     assert_eq!(stamped("T", "one\ntwo"), "T one\nT two");
+}
+
+/// Events numbered from 1; the read numbered `fails` (from 1) does not succeed.
+struct Flaky {
+    events: u64,
+    reads: Cell<u32>,
+    fails: Cell<u32>,
+}
+
+impl Flaky {
+    fn new(events: u64) -> Flaky {
+        Flaky {
+            events,
+            reads: Cell::new(0),
+            fails: Cell::new(0),
+        }
+    }
+
+    fn fail_read(&self, ahead: u32) {
+        self.fails.set(self.reads.get() + ahead);
+    }
+}
+
+impl Source for Flaky {
+    fn since(&self, seq: u64, limit: usize) -> Result<Vec<Event>, StoreError> {
+        self.reads.set(self.reads.get() + 1);
+        if self.reads.get() == self.fails.get() {
+            return Err(StoreError::Backend("busy".into()));
+        }
+        Ok((seq + 1..=self.events)
+            .take(limit)
+            .map(|seq| Event {
+                seq,
+                ts: "2026-01-15T14:03:07Z".into(),
+                kind: "made.up".into(),
+                issue_id: None,
+                run_id: None,
+                actor: None,
+                payload: json!({}),
+            })
+            .collect())
+    }
+}
+
+/// The numbers of the events one drain writes.
+fn drained(log: &mut EventLog, store: &Flaky) -> Vec<u64> {
+    let mut seen = Vec::new();
+    log.drain_to(store, &mut |line| {
+        seen.push(line["seq"].as_u64().unwrap());
+        true
+    });
+    seen
+}
+
+/// A root whose last output stopped after `events` events.
+fn stopped_after(events: u64) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    EventLog::open_on(&Flaky::new(events), root.path(), true);
+    root
+}
+
+#[test]
+fn a_read_that_fails_at_the_start_keeps_the_saved_position() {
+    let root = stopped_after(2);
+    let store = Flaky::new(4);
+    store.fail_read(1);
+    let mut log = EventLog::open_on(&store, root.path(), true);
+    assert_eq!(drained(&mut log, &store), [3, 4]);
+}
+
+#[test]
+fn a_read_that_fails_after_a_page_repeats_nothing() {
+    let root = stopped_after(2);
+    let store = Flaky::new(4);
+    let mut log = EventLog::open_on(&store, root.path(), true);
+    store.fail_read(2);
+    assert_eq!(drained(&mut log, &store), [3, 4]);
+    assert_eq!(drained(&mut log, &store), Vec::<u64>::new());
+}
+
+#[test]
+fn a_cursor_that_cannot_be_read_for_a_while_is_no_first_start() {
+    let root = stopped_after(2);
+    let cursor = root.path().join(".factory/runs/log.cursor");
+    let saved = std::fs::read(&cursor).unwrap();
+    // a directory in its place: neither read nor opened, and not "not found"
+    std::fs::remove_file(&cursor).unwrap();
+    std::fs::create_dir(&cursor).unwrap();
+    let store = Flaky::new(4);
+    let mut log = EventLog::open_on(&store, root.path(), true);
+    assert_eq!(drained(&mut log, &store), Vec::<u64>::new());
+
+    std::fs::remove_dir(&cursor).unwrap();
+    std::fs::write(&cursor, saved).unwrap();
+    assert_eq!(drained(&mut log, &store), [3, 4]);
+
+    // and the position is kept again
+    let mut next = EventLog::open_on(&store, root.path(), true);
+    assert_eq!(drained(&mut next, &store), Vec::<u64>::new());
 }

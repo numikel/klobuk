@@ -463,7 +463,8 @@ it can name a task's question or a file of yours.
 The events start with those written after the first such start. `.factory/runs/log.cursor` holds the
 last one that went out, so the next start goes on from there, with what was written while no loop ran.
 Delete the file to start at the newest event again. A loop that is killed while it writes can repeat
-one line. `--log-format json` cannot be combined with `--json`, and other commands print as before.
+one line. `klobuk serve --once` beside a running loop leaves the file alone, so its lines come again
+from the loop, or from another such call. `--log-format json` cannot be combined with `--json`, and other commands print as before.
 
 #### Keeping the computer awake
 

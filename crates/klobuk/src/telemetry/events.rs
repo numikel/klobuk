@@ -1,8 +1,8 @@
 //! The events of the store as log lines: what of an event may leave, and where the loop has got to.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use klobuk_core::{Event, IssueStore, StoreError};
 use serde_json::{Map, Value};
@@ -135,6 +135,17 @@ pub(super) fn line(e: &Event) -> Value {
     Value::Object(line)
 }
 
+/// What the follower reads of the store.
+pub(super) trait Source {
+    fn since(&self, seq: u64, limit: usize) -> Result<Vec<Event>, StoreError>;
+}
+
+impl<T: IssueStore> Source for T {
+    fn since(&self, seq: u64, limit: usize) -> Result<Vec<Event>, StoreError> {
+        self.events_since(seq, limit)
+    }
+}
+
 /// Where the JSON output has got to, under the root of the repository.
 const CURSOR_FILE: &str = ".factory/runs/log.cursor";
 const PAGE: usize = 500;
@@ -149,9 +160,14 @@ struct Position {
 
 /// Follows the `events` table for the JSON output.
 pub struct EventLog {
-    /// Where the position is kept for the next start; `None` when this process must not keep it.
+    path: PathBuf,
+    /// Whether the position is kept for the next start.
+    keep: bool,
+    /// The position file, once it could be opened.
     file: Option<File>,
-    /// `None` while the store could not say where to begin.
+    /// What the position file held; `None` until it could be read.
+    saved: Option<Option<Position>>,
+    /// The last event that went out; `None` until the file and the store could be read.
     at: Option<Position>,
     warned: bool,
 }
@@ -160,69 +176,89 @@ impl EventLog {
     /// Goes on where the last start with the same root stopped, else at the newest event. With
     /// `keep` false the position is read and never written: another loop owns it.
     pub fn open(store: &impl IssueStore, root: &Path, keep: bool) -> EventLog {
-        let path = root.join(CURSOR_FILE);
-        let saved = std::fs::read_to_string(&path).ok().and_then(|s| parse(&s));
-        let file = keep
-            .then(|| {
-                std::fs::create_dir_all(root.join(".factory/runs"))?;
-                // not truncated: the position is overwritten in place, never missing
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-            })
-            .transpose();
+        EventLog::open_on(store, root, keep)
+    }
+
+    /// Writes the events that are new since the last call to stdout.
+    pub fn drain(&mut self, store: &impl IssueStore) {
+        self.drain_to(store, &mut super::write_line);
+    }
+
+    pub(super) fn open_on(store: &impl Source, root: &Path, keep: bool) -> EventLog {
         let mut log = EventLog {
+            path: root.join(CURSOR_FILE),
+            keep,
             file: None,
+            saved: None,
             at: None,
             warned: false,
         };
-        match file {
-            Ok(file) => log.file = file,
-            Err(e) => log.warn(&format!("cannot keep the position of the log: {e}")),
-        }
-        match resume(store, saved) {
-            Ok(at) => {
-                log.save(&at);
-                log.at = Some(at);
-            }
-            Err(e) => log.warn(&format!("cannot read the events: {e}")),
+        match log.position(store) {
+            Ok(at) => log.save(&at),
+            Err(e) => log.warn(&e),
         }
         log
     }
 
-    /// Writes the events that are new since the last call. One that cannot be written stays new.
-    pub fn drain(&mut self, store: &impl IssueStore) {
-        if let Err(e) = self.follow(store) {
-            self.warn(&format!("cannot read the events: {e}"));
+    /// Hands `out` the lines of the events that are new since the last call. One that `out` could not
+    /// write stays new.
+    pub(super) fn drain_to(&mut self, store: &impl Source, out: &mut dyn FnMut(&Value) -> bool) {
+        if let Err(e) = self.follow(store, out) {
+            self.warn(&e);
         }
     }
 
-    fn follow(&mut self, store: &impl IssueStore) -> Result<(), StoreError> {
-        let mut at = match &self.at {
-            Some(at) => at.clone(),
-            None => resume(store, None)?,
+    /// Where to go on. What cannot be read now is tried again at the next call: only a position file
+    /// that is not there, or holds no event of this store, starts at the newest event.
+    fn position(&mut self, store: &impl Source) -> Result<Position, String> {
+        if let Some(at) = &self.at {
+            return Ok(at.clone());
+        }
+        let saved = match &self.saved {
+            Some(saved) => saved.clone(),
+            None => {
+                let saved =
+                    read(&self.path).map_err(|e| format!("cannot read the position of the log: {e}"))?;
+                self.saved = Some(saved.clone());
+                saved
+            }
         };
+        let at = resume(store, saved).map_err(cannot_read_events)?;
+        self.at = Some(at.clone());
+        Ok(at)
+    }
+
+    fn follow(&mut self, store: &impl Source, out: &mut dyn FnMut(&Value) -> bool) -> Result<(), String> {
+        let mut at = self.position(store)?;
+        // kept before the first line: a position that could not be saved at the start
+        self.save(&at);
         loop {
-            let page = store.events_since(at.seq, PAGE)?;
+            let page = store.since(at.seq, PAGE).map_err(cannot_read_events)?;
             if page.is_empty() {
-                break;
+                return Ok(());
             }
             for e in page {
-                if !super::write_line(&line(&e)) {
-                    self.at = Some(at);
+                if !out(&line(&e)) {
                     return Ok(());
                 }
                 at = Position { seq: e.seq, ts: e.ts };
+                // at once: a later read that fails must not bring this line back
+                self.at = Some(at.clone());
                 self.save(&at);
             }
         }
-        self.at = Some(at);
-        Ok(())
     }
 
     fn save(&mut self, at: &Position) {
+        if !self.keep {
+            return;
+        }
+        if self.file.is_none() {
+            match create(&self.path) {
+                Ok(file) => self.file = Some(file),
+                Err(e) => return self.warn(&format!("cannot keep the position of the log: {e}")),
+            }
+        }
         let Some(file) = &mut self.file else {
             return;
         };
@@ -245,6 +281,31 @@ impl EventLog {
     }
 }
 
+fn cannot_read_events(e: StoreError) -> String {
+    format!("cannot read the events: {e}")
+}
+
+/// What the position file holds; `None` when there is none, or when it holds no position.
+fn read(path: &Path) -> std::io::Result<Option<Position>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(parse(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens the position file to write it; not truncated, since it is overwritten in place.
+fn create(path: &Path) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
 fn parse(record: &str) -> Option<Position> {
     let mut parts = record.split_whitespace();
     Some(Position {
@@ -254,12 +315,12 @@ fn parse(record: &str) -> Option<Position> {
 }
 
 /// `saved` when the store still holds that event, else the newest event of the store.
-fn resume(store: &impl IssueStore, saved: Option<Position>) -> Result<Position, StoreError> {
+fn resume(store: &impl Source, saved: Option<Position>) -> Result<Position, StoreError> {
     if let Some(saved) = saved {
         if saved.seq == 0 {
             return Ok(saved);
         }
-        let there = store.events_since(saved.seq - 1, 1)?;
+        let there = store.since(saved.seq - 1, 1)?;
         if there
             .first()
             .is_some_and(|e| e.seq == saved.seq && e.ts == saved.ts)
@@ -268,7 +329,7 @@ fn resume(store: &impl IssueStore, saved: Option<Position>) -> Result<Position, 
         }
     }
     let mut at = Position::default();
-    while let Some(e) = store.events_since(at.seq, PAGE)?.pop() {
+    while let Some(e) = store.since(at.seq, PAGE)?.pop() {
         at = Position { seq: e.seq, ts: e.ts };
     }
     Ok(at)
