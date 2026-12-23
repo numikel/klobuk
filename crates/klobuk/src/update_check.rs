@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -26,10 +27,11 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const STATE_FILE: &str = "update-check.json";
 /// Locked while the state is read and written, never during the request.
 const LOCK_FILE: &str = "update-check.lock";
-/// For the request of `repo doctor`, which waits for it.
+/// How long `repo doctor` waits for its request.
 pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(3);
 const INTERVAL_S: i64 = 86_400;
-/// For a whole request made in the background.
+/// The timeout of the client for a request nobody waits for: for the wait until the answer starts,
+/// and then for each read of it.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// More than the answer of GitHub with long release notes.
 const MAX_ANSWER: u64 = 1_000_000;
@@ -103,12 +105,47 @@ fn now() -> i64 {
 }
 
 impl Source {
-    /// Asks for the latest release when the last request is a day old, and keeps the answer. It
-    /// blocks for at most about `timeout`.
-    pub fn refresh(&self, timeout: Duration) {
+    /// Asks for the latest release when the last request is a day old, and keeps the answer. The
+    /// caller waits `wait` at most: the request runs on a thread of its own, which is left behind
+    /// when the time is up, because the timeout of the client limits neither a body that comes in
+    /// small pieces nor a name lookup.
+    pub fn refresh(&self, wait: Duration) {
         if !self.claim(now()) {
             return;
         }
+        let source = self.clone();
+        let (done, finished) = mpsc::channel();
+        let look = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                source.look(wait);
+                let _ = done.send(());
+            });
+        if look.is_ok() {
+            // an error is the time being up, or a thread that died: nothing more to wait for
+            let _ = finished.recv_timeout(wait);
+        }
+    }
+
+    /// The look of [`Source::refresh`] that nobody waits for, for the loop and the TUI; `None` when
+    /// no request is due, which costs one small read.
+    pub fn refresh_in_background(&self) -> Option<JoinHandle<()>> {
+        if !due(&read(&self.state), now()) {
+            return None;
+        }
+        let source = self.clone();
+        std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                if source.claim(now()) {
+                    source.look(TIMEOUT);
+                }
+            })
+            .ok()
+    }
+
+    /// The request and the keeping of its answer; `timeout` is the one of the client.
+    fn look(&self, timeout: Duration) {
         let Some(latest) = fetch(&self.url, timeout) else {
             return;
         };
@@ -118,19 +155,6 @@ impl Source {
         let mut state = read(&self.state);
         state.latest = Some(latest);
         let _ = write_json(&self.state, &state);
-    }
-
-    /// [`Source::refresh`] on a thread of its own, for the loop and the TUI; `None` when no request
-    /// is due, which costs one small read.
-    pub fn refresh_in_background(&self) -> Option<JoinHandle<()>> {
-        if !due(&read(&self.state), now()) {
-            return None;
-        }
-        let source = self.clone();
-        std::thread::Builder::new()
-            .name("update-check".into())
-            .spawn(move || source.refresh(TIMEOUT))
-            .ok()
     }
 
     /// Writes down that a request is made now. `false` when none is due, another process is at it or
@@ -384,6 +408,34 @@ mod tests {
         let look = source.refresh_in_background().expect("due");
         assert!(started.elapsed() < Duration::from_secs(5), "the caller goes on");
         drop(look);
+    }
+
+    /// The timeout of the client holds for each read of a body, not for the whole of it.
+    #[test]
+    fn an_answer_sent_in_small_pieces_does_not_hold_the_caller_past_its_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = source_in(&dir, &format!("http://{}/latest", listener.local_addr().unwrap()));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 600\r\n\r\n");
+            // a minute in all, each piece well within the timeout of a read
+            for _ in 0..600 {
+                std::thread::sleep(Duration::from_millis(100));
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        source.refresh(Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "held for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(newer(&source.state), None);
     }
 
     #[test]
