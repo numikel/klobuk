@@ -581,8 +581,8 @@ copied to `.factory/runs/<id>/report.md` in the repository root so it survives `
 then is the run `succeeded`, the issue becomes `validating` and the branch `feat/<id>` is enqueued.
 A failed verification sets the issue to `blocked` with a BLOCKER; after a fix in the worktree,
 `klobuk run verify <id>` reruns it. What happens to the run while its gates run wins: if its state
-changes meanwhile (an abort, for example), the result of the gates is not applied, nothing is queued or sent back, and
-`run verify` exits with a conflict that names the new state.
+changes meanwhile (an abort, for example), the result of the gates is not applied, nothing is queued
+or sent back, and `run verify` exits with a conflict that names the new state.
 
 #### Gate runs that are run again
 
