@@ -24,12 +24,13 @@ fn a_file_that_is_not_a_database_is_refused_and_left_alone() {
     let out = repo.klobuk().args(["issue", "list", "--json"]).output().unwrap();
 
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("panicked"), "{stderr}");
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    // no assertion message prints the output: it names paths under the temp directory
+    assert!(!stderr.contains("panicked"), "panicked");
+    assert_eq!(out.status.code(), Some(1));
     let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(envelope["ok"], Value::Bool(false), "{envelope}");
-    assert!(envelope["error"]["code"].is_string(), "{envelope}");
-    assert!(envelope["error"]["message"].is_string(), "{envelope}");
+    assert_eq!(envelope["ok"], Value::Bool(false));
+    assert!(envelope["error"]["code"].is_string());
+    assert!(envelope["error"]["message"].is_string());
     assert!(
         std::fs::read(&db).unwrap() == garbage.as_bytes(),
         "the file was changed"
@@ -104,7 +105,7 @@ fn deeply_nested_hook_input_is_an_error_not_a_crash() {
     assert!(stdout.trim().is_empty(), "no decision for input that is not read");
     assert!(
         stderr.contains("hook stdin is not JSON") && stderr.contains("recursion limit"),
-        "{stderr}"
+        "not the depth-limit error"
     );
-    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "panicked");
 }
