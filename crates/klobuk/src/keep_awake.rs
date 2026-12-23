@@ -85,14 +85,15 @@ mod system {
         fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
     }
 
-    pub(super) fn set_required(hold: bool) {
+    /// Returns the state this thread had asked for before.
+    pub(super) fn set_required(hold: bool) -> u32 {
         let flags = if hold {
             ES_CONTINUOUS | ES_SYSTEM_REQUIRED
         } else {
             ES_CONTINUOUS
         };
         // SAFETY: takes a plain value; no pointer and no precondition.
-        unsafe { SetThreadExecutionState(flags) };
+        unsafe { SetThreadExecutionState(flags) }
     }
 
     /// Only a reported "offline" counts: an unknown line status is a desktop more often than not.
@@ -107,7 +108,9 @@ mod system {
 /// Linux and macOS: the setting does nothing.
 #[cfg(not(windows))]
 mod system {
-    pub(super) fn set_required(_hold: bool) {}
+    pub(super) fn set_required(_hold: bool) -> u32 {
+        0
+    }
 
     pub fn on_battery() -> bool {
         false
@@ -170,5 +173,22 @@ mod tests {
             assert_eq!(agent_at_work(state, false), works, "{state}");
             assert!(!agent_at_work(state, true), "{state}");
         }
+    }
+
+    /// The system answers with what the thread had asked for, so this sees the real call, whatever
+    /// else holds the computer awake. Each probe asks again for what is expected to be in force.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_holds_what_was_asked_for_until_it_is_released_or_dropped() {
+        const ASKED: u32 = 0x8000_0001; // ES_CONTINUOUS | ES_SYSTEM_REQUIRED, no display
+        const RELEASED: u32 = 0x8000_0000;
+        let mut awake = KeepAwake::default();
+        awake.set(true);
+        assert_eq!(system::set_required(true), ASKED);
+        awake.set(false);
+        assert_eq!(system::set_required(false), RELEASED);
+        awake.set(true);
+        drop(awake);
+        assert_eq!(system::set_required(false), RELEASED);
     }
 }
