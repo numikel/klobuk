@@ -817,6 +817,7 @@ dependencies = [
  "klobuk-vcs",
  "predicates",
  "ratatui",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
