@@ -468,8 +468,8 @@ from the loop, or from another such call. `--log-format json` cannot be combined
 
 #### Telemetry over OTLP
 
-`klobuk serve` can send its logs and metrics to a receiver that speaks OTLP over HTTP: the
-OpenTelemetry Collector, Prometheus, Loki and others. It is off by default:
+`klobuk serve` can send its logs, metrics and traces to a receiver that speaks OTLP over HTTP: the
+OpenTelemetry Collector, Prometheus, Loki, Langfuse and others. It is off by default:
 
 ```toml
 [telemetry]
@@ -479,7 +479,7 @@ workers = false          # not used yet
 ```
 
 The receiver is named by the standard variables only, never in `config.toml`, which is committed:
-`OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._LOGS_ENDPOINT` and `..._METRICS_ENDPOINT`), `..._HEADERS`,
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._LOGS_ENDPOINT`, `..._METRICS_ENDPOINT` and `..._TRACES_ENDPOINT`), `..._HEADERS`,
 `..._PROTOCOL` (`http/protobuf`, the default, or `http/json`; gRPC is not spoken) and `..._TIMEOUT`.
 
 ```sh
@@ -487,7 +487,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 klobuk serve --dispatch
 ```
 
 A kind of data goes out only when a variable names its address: the default local address is never
-used. `OTEL_LOGS_EXPORTER=none`, `OTEL_METRICS_EXPORTER=none` and `OTEL_SDK_DISABLED=true` are
+used. `OTEL_LOGS_EXPORTER=none`, `OTEL_METRICS_EXPORTER=none`, `OTEL_TRACES_EXPORTER=none` and `OTEL_SDK_DISABLED=true` are
 respected. `klobuk repo doctor` says, for the variables of its own shell, which kinds are on, the host
 each goes to and when the receiver last took it.
 
@@ -504,13 +504,32 @@ each goes to and when the receiver last took it.
   `klobuk.waiting_for_owner`, and `klobuk.limit.used` (%) by `window`. No metric carries an issue
   number. A run that is sent back and ends again is counted once in `klobuk.run.duration`, with the
   time to its first end; its later cost is added to `klobuk.run.cost`.
+- **Traces**: one for each worker run, with the run as the root span and under it `work`,
+  `waiting for owner`, `gate <name>`, `review` and `merge`, with the times of the stored events. Work
+  and waits are sent when the run succeeds, fails or is aborted; a gate, a review and a turn in the
+  merge queue when it is over. The root is sent when the run is merged, skipped, failed, aborted or
+  replaced by a new attempt (`klobuk.run.outcome`), so a run that is still going has none. The ids come
+  from the run and its events: a restarted loop adds to the same trace. Every span has `session.id`,
+  the issue. `work` and `review` also have `gen_ai.request.model`, the model of the config at the time
+  of sending (none for `work` when `[worker] model` is unset), and `gen_ai.usage.cost` in USD; a
+  loop that reads two ends of a run at once puts its whole cost on the work before the first.
 - Every record has `service.name=klobuk`, `service.version`, `service.instance.id` (new at each start)
   and `vcs.repository.name`, the name of the repository's directory.
 
 Without `include_content` no text somebody wrote leaves: an event carries the fields listed for its
 kind, and a message only its level, issue and run. With it, texts are added after the home paths are
 rewritten and the watched words of the [private file](#what-the-export-keeps-out-of-git) are replaced.
-When that file cannot be read, the texts stay in.
+When that file cannot be read, the texts stay in. Of a trace, these are the title of the issue and the
+reason the run ended, on the root span.
+
+[Langfuse](https://langfuse.com/integrations/native/opentelemetry) takes traces only, so name the
+address of the traces and leave the general one unset:
+
+```sh
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://cloud.langfuse.com/api/public/otel/v1/traces
+export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer <secret key>,langfuse-project-id=<project id>,x-langfuse-ingestion-version=4"
+klobuk serve --dispatch
+```
 
 A receiver that is down or slow does not hold up the loop: it warns once and goes on. Stopping the loop
 waits at most 5 seconds for what is still to be sent.
