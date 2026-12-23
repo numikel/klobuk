@@ -5,8 +5,9 @@ issue store, with Herdr as the terminal engine. Design decisions D1–D12 and th
 (`~/.claude/plans/hej-podoba-mi-si-parsed-cerf.md`; project memory `asf-design-decisions`). Do not re-open them here.
 
 ## Repo policy
-- **No documentation or implementation artifacts are committed**: `docs/`, `context/`, `plans/`, `*.md` (except this file, `README.md` and `SECURITY.md`) are gitignored.
-  Design docs and plans stay local under `docs/superpowers/`.
+- **Private notes and implementation artifacts are never committed**: `.ai/`, `context/`, `plans/` and `*.md` are gitignored, except this file,
+  `README.md`, `SECURITY.md` and the public documentation, which is `docs/*.md`. Design docs and plans stay local under `.ai/superpowers/`,
+  also when a tool suggests `docs/superpowers/`.
 - `.factory/factory.db*`, `.factory/runs/`, `.worktrees/` are local runtime state.
 - Conventional Commits, English, no AI trailers unless asked. Subject ≤ 72 chars.
 

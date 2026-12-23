@@ -3,14 +3,19 @@
 **/*.rs.bk
 *.pdb
 
-# --- Documentation and implementation artifacts (never committed by policy) ---
-/docs/
+# --- Private notes and implementation artifacts (never committed by policy) ---
+/.ai/
+# where planning tools write by default; private notes belong in /.ai/
+/docs/superpowers/
+/docs/promo/
 /context/
 /plans/
 *.md
 !CLAUDE.md
 !README.md
 !SECURITY.md
+# public documentation: only files directly in /docs/
+!/docs/*.md
 !crates/klobuk/methodologies/**/*.md
 !crates/**/README.md.keep
 
