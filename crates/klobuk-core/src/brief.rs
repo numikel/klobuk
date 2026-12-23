@@ -472,106 +472,413 @@ fn tagged<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(tag).then(|| line[tag.len()..].trim())
 }
 
-/// `1, 3`: criterion numbers. `None` when anything else is among them.
-fn numbers(list: &str) -> Option<Vec<usize>> {
-    let found: Vec<usize> = list
-        .split([',', ' '])
-        .filter(|t| !t.is_empty())
-        .map(|t| t.parse().ok())
-        .collect::<Option<_>>()?;
-    (!found.is_empty()).then_some(found)
+/// One thing in a list of criterion numbers.
+enum Item<'a> {
+    /// A number (`3`, `#3`) or a range (`1-3`, `1–3`), as written: it may run backwards.
+    Numbers(usize, usize),
+    /// A remark in brackets, without them.
+    Remark(&'a str),
 }
 
-/// A `Read:` or `Failing:` line. Only a list of numbers counts, so a wrapped finding that starts
-/// with one of these words stays part of the finding.
-fn is_tick_line(line: &str) -> bool {
-    ["read:", "failing:"]
-        .iter()
-        .any(|tag| tagged(line, tag).and_then(numbers).is_some())
+/// The list of a tick line, or of one `Ran:` entry.
+struct List<'a> {
+    /// What could be read.
+    items: Vec<Item<'a>>,
+    /// Some part of it could not.
+    bad: bool,
+    /// The list begins with something readable that names a criterion: it is not just words.
+    starts_readable: bool,
 }
 
-/// The entries of a `Ran:` line, `N[, N]: command` separated by semicolons. A part without numbers
-/// continues the command before it (a semicolon inside quotes); before the first entry it is a command
-/// that settles no criterion.
-fn ran_entries(line: &str) -> Vec<(Vec<usize>, String)> {
-    let mut entries: Vec<(Vec<usize>, String)> = Vec::new();
-    for part in line.split(';') {
-        match part.split_once(':').and_then(|(n, cmd)| Some((numbers(n)?, cmd))) {
-            Some((n, cmd)) => entries.push((n, cmd.trim_start().to_string())),
-            None => {
-                if let Some((_, cmd)) = entries.last_mut() {
-                    cmd.push(';');
-                    cmd.push_str(part);
+impl List<'_> {
+    fn numbers(&self) -> Vec<(usize, usize)> {
+        self.items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Numbers(lo, hi) => Some((*lo, *hi)),
+                Item::Remark(_) => None,
+            })
+            .collect()
+    }
+
+    /// Numbers and nothing else: the only list that is taken out of a finding.
+    fn is_plain(&self) -> bool {
+        !self.bad && !self.items.is_empty() && self.items.iter().all(|i| matches!(i, Item::Numbers(..)))
+    }
+}
+
+/// How many bytes of `s` the bracketed remark it starts with takes, and whether it is closed.
+fn remark_len(s: &str) -> (usize, bool) {
+    let mut depth = 0usize;
+    for (at, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (at + 1, true);
                 }
+            }
+            _ => {}
+        }
+    }
+    (s.len(), false)
+}
+
+/// The number `s` starts with (`3`, `#3`) and what follows it.
+fn number(s: &str) -> Option<(usize, &str)> {
+    let s = s.strip_prefix('#').unwrap_or(s);
+    let digits = s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    Some((s[..digits].parse().ok()?, &s[digits..]))
+}
+
+/// The number or range `s` starts with and what follows it, which has to be a gap, a remark or a
+/// full stop: `3rd` is a word.
+fn range(s: &str) -> Option<(usize, usize, &str)> {
+    let (lo, mut rest) = number(s)?;
+    let mut hi = lo;
+    if let Some(end) = rest.trim_start().strip_prefix(['-', '–', '—']) {
+        (hi, rest) = number(end.trim_start())?;
+    }
+    rest.chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || c == '(' || c == '.')
+        .then_some((lo, hi, rest))
+}
+
+/// Reads one part of a list. `Err` holds what still counts of a part that could not be read: nothing,
+/// except before a remark that is never closed.
+fn read_part(part: &str) -> Result<Vec<Item<'_>>, Vec<Item<'_>>> {
+    let mut items = Vec::new();
+    let mut rest = part.trim();
+    while !rest.is_empty() {
+        if rest.starts_with('(') {
+            let (len, closed) = remark_len(rest);
+            items.push(Item::Remark(rest[1..len - usize::from(closed)].trim()));
+            if !closed {
+                return Err(items);
+            }
+            rest = &rest[len..];
+        } else if let Some(after) = rest.strip_prefix('.') {
+            // a final full stop: only a remark may follow it
+            rest = after.trim_start();
+            if !rest.is_empty() && !rest.starts_with('(') {
+                return Err(Vec::new());
+            }
+        } else if let Some((lo, hi, after)) = range(rest) {
+            items.push(Item::Numbers(lo, hi));
+            rest = after;
+        } else {
+            return Err(Vec::new());
+        }
+        rest = rest.trim_start();
+    }
+    Ok(items)
+}
+
+/// Cuts a list at `,`, `;` and `and` outside brackets.
+fn parts(list: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut from, mut at) = (0, 0);
+    while let Some(c) = list[at..].chars().next() {
+        let cut = if c == '(' {
+            at += remark_len(&list[at..]).0;
+            continue;
+        } else if c == ',' || c == ';' {
+            1
+        } else if list
+            .get(at..at + 3)
+            .is_some_and(|w| w.eq_ignore_ascii_case("and"))
+            && !list[..at].ends_with(char::is_alphanumeric)
+            && !list[at + 3..].starts_with(char::is_alphanumeric)
+        {
+            3
+        } else {
+            at += c.len_utf8();
+            continue;
+        };
+        out.push(&list[from..at]);
+        at += cut;
+        from = at;
+    }
+    out.push(&list[from..]);
+    out
+}
+
+fn read_list(list: &str) -> List<'_> {
+    let mut read = List {
+        items: Vec::new(),
+        bad: false,
+        starts_readable: false,
+    };
+    for (n, part) in parts(list).into_iter().enumerate() {
+        match read_part(part) {
+            Ok(items) => {
+                read.starts_readable |= n == 0 && matches!(items.first(), Some(Item::Numbers(..)));
+                read.items.extend(items);
+            }
+            Err(kept) => {
+                read.bad = true;
+                read.items.extend(kept);
             }
         }
     }
-    entries
+    read
+}
+
+/// `none`, or nothing at all, maybe with a remark: the line names no criterion.
+fn names_none(list: &str) -> bool {
+    let rest = match list.get(..4) {
+        Some(word) if word.eq_ignore_ascii_case("none") => list[4..].trim_start(),
+        _ => list,
+    };
+    rest.is_empty() || rest.starts_with(['.', '('])
+}
+
+/// A `Read:` or `Failing:` line that is nothing but numbers. Anything more stays part of a finding
+/// it follows, so that no finding loses text.
+fn is_tick_line(line: &str) -> bool {
+    ["read:", "failing:"]
+        .iter()
+        .any(|tag| tagged(line, tag).is_some_and(|l| read_list(l).is_plain()))
+}
+
+/// The `- ` or `* ` bullet of a line, as its text.
+fn bullet(line: &str) -> Option<&str> {
+    line.strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix('-'))
+        .or_else(|| line.strip_prefix('*'))
+        .map(str::trim)
+}
+
+/// The colon that ends the numbers of a `Ran:` entry: the first one outside brackets.
+fn split_entry(part: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (at, c) in part.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => return Some((&part[..at], &part[at + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Cuts a `Ran:` line at its semicolons, but not at one inside a remark among the numbers of an
+/// entry. Brackets in a command do not count: a command may leave one open inside quotes.
+fn entry_parts(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut from, mut depth) = (0, 0usize);
+    // still before the colon of an entry that starts with its numbers
+    let mut head = names_criteria(line);
+    for (at, c) in line.char_indices() {
+        match c {
+            '(' if head => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => head = false,
+            ';' if depth == 0 => {
+                out.push(&line[from..at]);
+                from = at + 1;
+                head = names_criteria(&line[from..]);
+            }
+            _ => {}
+        }
+    }
+    out.push(&line[from..]);
+    out
+}
+
+/// Whether what stands before the colon of a `Ran:` entry is meant as criterion numbers.
+fn names_criteria(head: &str) -> bool {
+    let head = head.trim_start();
+    head.starts_with(|c: char| c == '#' || c.is_ascii_digit())
+        || head
+            .get(..8)
+            .is_some_and(|w| w.eq_ignore_ascii_case("criterio") || w.eq_ignore_ascii_case("criteria"))
+}
+
+/// The entries of a `Ran:` line, `N[, N]: command` separated by semicolons, and whether some part
+/// that names criteria could not be read. A part without numbers continues the command before it (a
+/// semicolon inside quotes); before the first entry it is a command that settles no criterion.
+fn ran_entries(line: &str) -> (Vec<(Vec<(usize, usize)>, String)>, bool) {
+    let mut entries: Vec<(Vec<(usize, usize)>, String)> = Vec::new();
+    let mut unread = false;
+    for part in entry_parts(line) {
+        if let Some((head, cmd)) = split_entry(part).filter(|(head, _)| names_criteria(head)) {
+            let list = read_list(head);
+            unread |= list.bad;
+            let numbers = list.numbers();
+            if !numbers.is_empty() {
+                entries.push((numbers, cmd.trim_start().to_string()));
+                continue;
+            }
+        }
+        if let Some((_, cmd)) = entries.last_mut() {
+            cmd.push(';');
+            cmd.push_str(part);
+        } else if split_entry(part).is_none() {
+            // `2 cargo test`: the colon is missing
+            unread |= range(part.trim()).is_some_and(|(_, _, rest)| !rest.is_empty());
+        }
+    }
+    (entries, unread)
+}
+
+/// What [`parse_checks`] and [`unread_lines`] read from one verdict.
+#[derive(Default)]
+struct Ticks {
+    criteria: usize,
+    checks: BTreeMap<usize, Check>,
+    unread: Vec<String>,
+}
+
+impl Ticks {
+    fn report(&mut self, line: &str) {
+        if !self.unread.iter().any(|l| l == line) {
+            self.unread.push(line.to_string());
+        }
+    }
+
+    /// Settles the criteria among `numbers`; `false` when some of them name none.
+    fn put(&mut self, numbers: &[(usize, usize)], kind: CheckKind, detail: Option<&str>) -> bool {
+        let rank = |k: CheckKind| match k {
+            CheckKind::Read => 0,
+            CheckKind::Ran => 1,
+            CheckKind::NotRun => 2,
+            CheckKind::Failing => 3,
+        };
+        let mut all = true;
+        for &(lo, hi) in numbers {
+            all &= lo >= 1 && lo <= hi && hi <= self.criteria;
+            // bounded by the criteria, however far the range claims to go
+            for n in lo.max(1)..=hi.min(self.criteria) {
+                let detail = detail.map(str::to_string);
+                match self.checks.get_mut(&n) {
+                    None => {
+                        self.checks.insert(n, Check { kind, detail });
+                    }
+                    Some(c) if kind == CheckKind::Ran && c.kind == CheckKind::Ran => {
+                        c.detail = c.detail.take().zip(detail).map(|(a, b)| format!("{a}; {b}"));
+                    }
+                    Some(c) if rank(kind) > rank(c.kind) => {
+                        // a failing criterion keeps the command that showed it
+                        let ran = (c.kind == CheckKind::Ran).then(|| c.detail.take()).flatten();
+                        let detail = detail.or(ran.filter(|_| kind == CheckKind::Failing));
+                        *c = Check { kind, detail };
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        all
+    }
+
+    fn ran(&mut self, line: &str, rest: &str) {
+        let (entries, mut unread) = ran_entries(rest);
+        for (numbers, cmd) in entries {
+            let cmd = cmd.trim();
+            unread |= cmd.is_empty() || !self.put(&numbers, CheckKind::Ran, Some(cmd));
+        }
+        if unread {
+            self.report(line);
+        }
+    }
+
+    /// A remark is the reason of the numbers before it.
+    fn not_run(&mut self, line: &str, rest: &str) {
+        if names_none(rest) {
+            return;
+        }
+        let list = read_list(rest);
+        let mut unread = list.bad || list.numbers().is_empty();
+        let mut waiting = Vec::new();
+        for item in &list.items {
+            match *item {
+                Item::Numbers(lo, hi) => waiting.push((lo, hi)),
+                Item::Remark(why) => {
+                    unread |= !self.put(&waiting, CheckKind::NotRun, Some(why));
+                    waiting.clear();
+                }
+            }
+        }
+        unread |= !self.put(&waiting, CheckKind::NotRun, None);
+        if unread {
+            self.report(line);
+        }
+    }
+
+    /// A `Read:` or `Failing:` line. `in_finding` says it follows a finding, where it may be a
+    /// wrapped line of prose; `settles` is `false` for `Failing:` under `approve`.
+    fn tick(&mut self, line: &str, rest: &str, kind: CheckKind, in_finding: bool, settles: bool) {
+        let list = read_list(rest);
+        if in_finding && !list.is_plain() {
+            // the text stays in the finding; a list that only says more than numbers is reported
+            if list.starts_readable {
+                self.report(line);
+            }
+            return;
+        }
+        if names_none(rest) {
+            return;
+        }
+        let numbers = list.numbers();
+        let mut unread = list.bad || numbers.is_empty() || !settles;
+        if settles {
+            unread |= !self.put(&numbers, kind, None);
+        }
+        if unread {
+            self.report(line);
+        }
+    }
+}
+
+fn read_ticks(body: &str, criteria: usize) -> Ticks {
+    let mut t = Ticks {
+        criteria,
+        ..Ticks::default()
+    };
+    let Some(verdict) = parse_verdict(body) else {
+        return t;
+    };
+    let changes = matches!(verdict, Verdict::Changes(_));
+    let mut lines = body.lines().map(str::trim).skip_while(|l| l.is_empty());
+    // a finding has begun: on the verdict line or with a bullet
+    let mut in_finding = changes
+        && lines
+            .next()
+            .and_then(|l| tagged(l, "changes:"))
+            .is_some_and(|rest| !rest.is_empty());
+    for line in lines {
+        let item = bullet(line);
+        if let Some(rest) = tagged(line, "ran:") {
+            t.ran(line, rest);
+        } else if let Some(rest) = tagged(item.unwrap_or(line), "not run:") {
+            t.not_run(line, rest);
+        } else if let Some(rest) = tagged(line, "read:") {
+            t.tick(line, rest, CheckKind::Read, in_finding, true);
+        } else if let Some(rest) = tagged(line, "failing:") {
+            t.tick(line, rest, CheckKind::Failing, in_finding, changes);
+        } else if item.is_some_and(|i| !i.is_empty() && !is_record_line(i)) {
+            in_finding = changes;
+        }
+    }
+    t
 }
 
 /// What a verdict settled for each of `criteria` acceptance criteria, keyed by number (from 1).
 /// Empty for a body that is no verdict and for one that names no criterion numbers; a number without a
 /// criterion is ignored. A criterion on several lines takes the worst: failing, not run, ran, read.
 pub fn parse_checks(body: &str, criteria: usize) -> BTreeMap<usize, Check> {
-    let mut out: BTreeMap<usize, Check> = BTreeMap::new();
-    let Some(verdict) = parse_verdict(body) else {
-        return out;
-    };
-    let rank = |k: CheckKind| match k {
-        CheckKind::Read => 0,
-        CheckKind::Ran => 1,
-        CheckKind::NotRun => 2,
-        CheckKind::Failing => 3,
-    };
-    let mut put = |numbers: &[usize], kind: CheckKind, detail: Option<&str>| {
-        for &n in numbers {
-            if n == 0 || n > criteria {
-                continue;
-            }
-            let detail = detail.map(str::to_string);
-            match out.get_mut(&n) {
-                None => {
-                    out.insert(n, Check { kind, detail });
-                }
-                Some(c) if kind == CheckKind::Ran && c.kind == CheckKind::Ran => {
-                    c.detail = c.detail.take().zip(detail).map(|(a, b)| format!("{a}; {b}"));
-                }
-                Some(c) if rank(kind) > rank(c.kind) => {
-                    // a failing criterion keeps the command that showed it
-                    let ran = (c.kind == CheckKind::Ran).then(|| c.detail.take()).flatten();
-                    let detail = detail.or(ran.filter(|_| kind == CheckKind::Failing));
-                    *c = Check { kind, detail };
-                }
-                Some(_) => {}
-            }
-        }
-    };
-    for line in body.lines().map(str::trim) {
-        if let Some(rest) = tagged(line, "ran:") {
-            for (n, cmd) in ran_entries(rest) {
-                let cmd = cmd.trim();
-                if !cmd.is_empty() {
-                    put(&n, CheckKind::Ran, Some(cmd));
-                }
-            }
-        } else if let Some(n) = tagged(line, "read:").and_then(numbers) {
-            put(&n, CheckKind::Read, None);
-        } else if let Some(rest) = tagged(line, "not run:") {
-            for part in rest.split(')') {
-                let part = part.trim_start_matches([';', ',', ' ']);
-                if let Some((n, why)) = part.split_once('(') {
-                    if let Some(n) = numbers(n) {
-                        put(&n, CheckKind::NotRun, Some(why.trim()));
-                    }
-                }
-            }
-        } else if let Some(n) = tagged(line, "failing:").and_then(numbers) {
-            if matches!(verdict, Verdict::Changes(_)) {
-                put(&n, CheckKind::Failing, None);
-            }
-        }
-    }
-    out
+    read_ticks(body, criteria).checks
+}
+
+/// The lines of a verdict that name criteria and could not be read, or not in full, each as written
+/// and once: words among the numbers, a range that runs backwards, a number without one of the
+/// `criteria` criteria. Empty for a body that is no verdict.
+pub fn unread_lines(body: &str, criteria: usize) -> Vec<String> {
+    read_ticks(body, criteria).unread
 }
 
 /// Parse a reviewer's DECISION body. The first non-blank line is `approve` or `changes:`
@@ -597,14 +904,11 @@ pub fn parse_verdict(body: &str) -> Option<Verdict> {
     // inside a record line and its wrapped continuation, which ends at the next bullet
     let mut in_record = false;
     for line in lines {
-        let bullet = line
-            .strip_prefix("- ")
-            .or_else(|| line.strip_prefix("* "))
-            .or_else(|| line.strip_prefix('-'))
-            .or_else(|| line.strip_prefix('*'))
-            .map(str::trim);
-        if is_record_line(line) || is_tick_line(line) || bullet.is_some_and(is_record_line) {
+        let bullet = bullet(line);
+        if is_record_line(line) || bullet.is_some_and(is_record_line) {
             in_record = true;
+        } else if is_tick_line(line) {
+            // only the line itself: what is wrapped under it stays with the finding before it
         } else if let Some(text) = bullet {
             in_record = false;
             if !text.is_empty() {
@@ -1057,5 +1361,143 @@ mod tests {
         assert_eq!(n, 1, "{v}");
         // a bare binary name has no path form, so no second set of rules (3 lane rules, 1 hook rule, 4 permit rules)
         assert_eq!(v["permissions"]["deny"].as_array().unwrap().len(), 8);
+    }
+
+    /// The criterion numbers `tag` settles in a verdict of 9 criteria, and what was not read.
+    fn read_on(tag: &str, list: &str) -> (Vec<usize>, Vec<String>) {
+        let line = match tag {
+            "Ran" => format!("Ran: {list}: cargo test"),
+            _ => format!("{tag}: {list}"),
+        };
+        let body = match tag {
+            "Failing" => format!("changes:\n{line}\n- a finding"),
+            _ => format!("approve\n{line}"),
+        };
+        (
+            parse_checks(&body, 9).into_keys().collect(),
+            unread_lines(&body, 9),
+        )
+    }
+
+    #[test]
+    fn every_list_form_is_read_on_each_of_the_four_lines() {
+        let forms: &[(&str, &[usize])] = &[
+            ("1, 3", &[1, 3]),
+            ("1-3", &[1, 2, 3]),
+            ("1–3", &[1, 2, 3]),
+            ("1 - 3", &[1, 2, 3]),
+            ("#1-#3", &[1, 2, 3]),
+            ("1 and 3", &[1, 3]),
+            ("1, 2, and 4", &[1, 2, 4]),
+            ("#1, #3", &[1, 3]),
+            ("1, 3.", &[1, 3]),
+            ("1 (in the diff), 3", &[1, 3]),
+            ("1, 3 (in the diff; see a.rs:3, b.rs).", &[1, 3]),
+            ("1, 3. (all (both) read)", &[1, 3]),
+        ];
+        for tag in ["Read", "Ran", "Not run", "Failing"] {
+            for (list, want) in forms {
+                let (got, unread) = read_on(tag, list);
+                assert_eq!(got, *want, "{tag}: {list}");
+                assert!(unread.is_empty(), "{tag}: {list}: {unread:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_remark_on_a_not_run_line_is_the_reason_of_the_numbers_before_it() {
+        let c = parse_checks(
+            "approve\nNot run: 1 and 2 (queue gate); 3 (needs (a) write), 4",
+            4,
+        );
+        let why = |n| c[&n].detail.as_deref();
+        assert_eq!(why(1), Some("queue gate"));
+        assert_eq!(why(2), Some("queue gate"));
+        assert_eq!(why(3), Some("needs (a) write"));
+        assert_eq!(why(4), None);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_reported_and_the_rest_of_the_line_counts() {
+        for (line, want) in [
+            ("Read: 1, 3 to 5, 2", &[1, 2][..]),
+            ("Read: 1, 2 and the rest", &[1, 2]),
+            ("Read: all of them", &[]),
+            ("Read: criterion 2", &[]),
+            ("Not run: 1 (queue gate); the export (refused)", &[1]),
+            ("Not run: 1, 2 (needs a write", &[1, 2]),
+            ("Not run: the export criterion (queue gate)", &[]),
+            ("- Not run: two (refused)", &[]),
+            ("Ran: 1, x: cargo test", &[1]),
+            ("Ran: 3 to 5: cargo test", &[]),
+            ("Ran: criterion 2: cargo test", &[]),
+            ("Ran: 2 cargo test", &[]),
+            ("Ran: 2:", &[]),
+            ("Failing: 2", &[]), // under `approve` nothing fails
+        ] {
+            let body = format!("approve\n{line}");
+            let got: Vec<usize> = parse_checks(&body, 5).into_keys().collect();
+            assert_eq!(got, want, "{line}");
+            assert_eq!(unread_lines(&body, 5), [line], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_names_no_criterion_is_not_reported() {
+        let body = "approve\nRan: git log --oneline; git show HEAD:a.rs; 1: cargo test 'a; b: c'\nRead: none.\nNot run: none (all read)\nFailing: none\nNotes: 1 and 2";
+        assert!(unread_lines(body, 2).is_empty(), "{:?}", unread_lines(body, 2));
+        assert_eq!(
+            parse_checks(body, 2)[&1].detail.as_deref(),
+            Some("cargo test 'a; b: c'")
+        );
+        assert!(unread_lines("looks fine\nRead: x", 2).is_empty());
+    }
+
+    #[test]
+    fn a_reversed_or_absurd_range_and_an_unknown_number_settle_nothing_more_and_are_reported() {
+        for (list, want) in [
+            ("3-1", &[][..]),
+            ("1-99999", &[1, 2, 3]),
+            ("1-18446744073709551615", &[1, 2, 3]),
+            ("1-99999999999999999999999", &[]),
+            ("0-2", &[1, 2]),
+            ("2, 9", &[2]),
+        ] {
+            let line = format!("Read: {list}");
+            let body = format!("approve\n{line}");
+            let got: Vec<usize> = parse_checks(&body, 3).into_keys().collect();
+            assert_eq!(got, want, "{list}");
+            assert_eq!(unread_lines(&body, 3), [line], "{list}");
+        }
+    }
+
+    #[test]
+    fn prose_inside_a_finding_stays_in_the_finding() {
+        for (line, reported) in [
+            ("Read: the header is never written", false),
+            ("Failing: 2 tests of the suite time out", false),
+            ("Read: 2 (the header) is skipped", false),
+            ("Read: 1-3 (as the author says)", true),
+            ("Failing: 2, then the loop stops", true),
+        ] {
+            let body = format!("changes:\n- the importer fails:\n{line}");
+            assert_eq!(
+                parse_verdict(&body),
+                Some(Verdict::Changes(vec![format!("the importer fails: {line}")])),
+                "{line}"
+            );
+            assert!(parse_checks(&body, 3).is_empty(), "{line}");
+            assert_eq!(!unread_lines(&body, 3).is_empty(), reported, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_plain_list_after_a_finding_counts_and_takes_no_text_from_it() {
+        let body = "changes:\n- the importer fails\nFailing: #1 and 2.\non empty input";
+        assert_eq!(
+            parse_verdict(body),
+            Some(Verdict::Changes(vec!["the importer fails on empty input".into()]))
+        );
+        assert_eq!(parse_checks(body, 3).into_keys().collect::<Vec<_>>(), [1, 2]);
     }
 }
