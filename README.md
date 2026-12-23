@@ -120,7 +120,9 @@ cargo install --path crates/klobuk
 klobuk --version
 ```
 
-Then, inside the repository you want to build (not this one):
+#### Set up your repository
+
+However you installed it, inside the repository you want to build (not this one):
 
 ```bash
 cd ~/code/my-project
