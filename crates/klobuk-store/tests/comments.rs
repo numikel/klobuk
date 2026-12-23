@@ -341,7 +341,10 @@ fn a_finished_issue_resolves_its_blockers_old_ones_too() {
         // as a repository from before this rule has it: no time on the comment
         rusqlite::Connection::open(dir.path().join("f.db"))
             .unwrap()
-            .execute("UPDATE comments SET resolved_at = NULL", [])
+            .execute(
+                "UPDATE comments SET resolved_at = NULL, created_at = '2026-01-02T03:04:05Z'",
+                [],
+            )
             .unwrap();
         assert!(resolved(&s, &a.id, id), "{end}: counted without a manual step");
         let inbox = s.inbox("human", true, false).unwrap();
@@ -364,4 +367,30 @@ fn an_answer_resolves_the_blocker_it_replies_to() {
     })
     .unwrap();
     assert!(resolved(&s, &a.id, id));
+}
+
+#[test]
+fn a_blocker_posted_after_its_issue_closed_stays_open() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.init_repo("D:/repo", "asf", "main").unwrap();
+    let issue = store
+        .create_issue(&NewIssue {
+            title: "add greeting".into(),
+            ..NewIssue::default()
+        })
+        .unwrap();
+    store.set_status(&issue.id, Status::Done, "orchestrator").unwrap();
+    // what the merge queue writes when the default branch is red after the merge, in the same second
+    let red = store
+        .add_comment(&NewComment {
+            issue_id: issue.id.clone(),
+            author: "orchestrator".into(),
+            kind: CommentType::Blocker,
+            to_lane: "human".into(),
+            body: "main red after merge: gate `test` failed".into(),
+            reply_to: None,
+        })
+        .unwrap();
+    assert_eq!(red.resolved_at, None);
+    assert_eq!(store.comments(&issue.id).unwrap()[0].resolved_at, None);
 }

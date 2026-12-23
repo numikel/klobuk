@@ -1,5 +1,6 @@
 //! `remind::waits`: the one definition of what waits for the human, shared by `klobuk serve` and the TUI.
 
+use klobuk_core::remind::PARKED_ERROR;
 use klobuk_core::remind::{screen_line, waits, Act, EventIndex, Wait, WaitInput, WaitKind};
 use klobuk_core::*;
 
@@ -703,8 +704,6 @@ fn every_kind_of_wait_is_listed_only_while_nobody_is_on_it() {
             // the session itself sits on the permission request, whatever else happens
             let listed = kind == WaitKind::Permission;
             assert_eq!(has(&w, kind), listed, "{kind} while {how}");
-            // the work stops without solving it: the next tick lists it again
-            assert!(has(&unattended(kind), kind), "{kind} after {how}");
         }
     }
 }
@@ -726,8 +725,17 @@ fn an_answered_worker_that_the_loop_resumes_by_itself_is_not_listed() {
 }
 
 #[test]
+fn a_reviewer_that_did_not_start_is_started_again_by_the_loop() {
+    let mut w = unattended(WaitKind::Question);
+    let failed =
+        "cannot start the reviewer: no pane (failed start 1 of 2; the next tick starts a fresh reviewer)";
+    w.queue = vec![merge(1, 1, MergeState::Reviewing, Some(failed), AT)];
+    assert!(!has(&w, WaitKind::Question));
+}
+
+#[test]
 fn a_parked_merge_item_is_nobodys_work() {
     let mut w = unattended(WaitKind::Question);
-    w.queue = vec![merge(1, 1, MergeState::Reviewing, Some("main is dirty"), AT)];
+    w.queue = vec![merge(1, 1, MergeState::Reviewing, Some(PARKED_ERROR), AT)];
     assert!(has(&w, WaitKind::Question));
 }

@@ -809,9 +809,13 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
             Action::None
         }
         KeyCode::Char('M') => {
-            let n = snap.inbox.len();
-            if n == 0 {
+            if snap.inbox.is_empty() {
                 return Action::None;
+            }
+            let n = snap.unread();
+            // nothing but history is left: there is nothing to ask about
+            if n == 0 {
+                return Action::MarkAllRead;
             }
             Action::Confirm {
                 what: format!("mark all {n} read?"),

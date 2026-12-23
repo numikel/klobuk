@@ -1434,3 +1434,33 @@ fn an_open_and_a_resolved_blocker_side_by_side() {
     a.handle_key(code(KeyCode::Enter));
     assert_eq!(opened_comment_id(&a), 8);
 }
+
+#[test]
+fn marking_all_read_does_not_count_resolved_blockers() {
+    let mut s = desk(vec![issue("asf-3", "Open one", Status::InProgress)]);
+    let open = at(
+        comment("asf-3", CommentType::Blocker, "need a key"),
+        7,
+        "2026-11-06T11:50:00Z",
+    );
+    let mut old = at(
+        comment("asf-3", CommentType::Blocker, "the disk is full"),
+        8,
+        "2026-11-06T11:40:00Z",
+    );
+    old.resolved_at = Some("2026-11-06T11:58:00Z".into());
+    s.inbox = vec![open, old.clone()];
+    s.derive();
+    let mut a = view_of(s.clone());
+    match a.handle_key(key('M')) {
+        Action::None => match a.mode() {
+            Mode::Confirm { what, .. } => assert_eq!(what, "mark all 1 read?"),
+            other => panic!("expected a question, got {other:?}"),
+        },
+        other => panic!("expected a question, got {other:?}"),
+    }
+    // nothing but history: there is nothing to ask about
+    s.inbox = vec![old];
+    s.derive();
+    assert_eq!(view_of(s).handle_key(key('M')), Action::MarkAllRead);
+}

@@ -211,11 +211,13 @@ pub(crate) fn active_claims(c: &Connection) -> Result<Vec<Claim>, StoreError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(backend)
 }
 
-/// Read from `comments c`. A BLOCKER to the human on a finished issue counts as resolved from the
-/// moment the issue closed, also one written before klobuk marked it.
+/// Read from `comments c`. A BLOCKER to the human written before its issue closed counts as resolved
+/// from that moment, also one written before klobuk marked it. One of the closing second or later is
+/// about something that happened to the finished issue (the default branch is red) and stays open.
 pub(crate) const COMMENT_COLS: &str = "c.id, c.issue_id, c.author, c.type, c.to_lane, c.body, c.reply_to, \
      COALESCE(c.resolved_at, CASE WHEN c.type = 'BLOCKER' AND c.to_lane = 'human' THEN \
-         (SELECT i.closed_at FROM issues i WHERE i.id = c.issue_id AND i.status IN ('done','cancelled')) END), \
+         (SELECT i.closed_at FROM issues i WHERE i.id = c.issue_id AND i.status IN ('done','cancelled') \
+          AND c.created_at < i.closed_at) END), \
      c.created_at";
 
 pub(crate) fn comment(row: &Row<'_>) -> rusqlite::Result<Comment> {

@@ -634,11 +634,64 @@ fn reply_to_ask(comments: &[Comment], id: i64) -> Option<&Comment> {
         .max_by_key(|c| c.id)
 }
 
-/// Whether the owner has answered what the blocked `run` waits on and the loop sends the answer by
-/// itself, so the next step is not the owner's: after a pause for the usage limits, say. An answer
+/// The newest answer to a BLOCKER or QUESTION of this run that its session has not got: not sent by
+/// a reply, a dialog or an earlier pass, and not read by the worker in its inbox.
+fn undelivered_answer<'c>(
+    store: &impl IssueStore,
+    run: &Run,
+    comments: &'c [Comment],
+) -> Result<Option<&'c Comment>, AppError> {
+    let author = format!("agent:{}", run.issue_id);
+    let at = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
+    let started = at(&run.started_at);
+    let answers: Vec<&Comment> = comments
+        .iter()
+        .filter(|c| matches!(c.kind, CommentType::Blocker | CommentType::Question))
+        .filter(|c| c.author == author && c.to_lane == LANE_HUMAN && at(&c.created_at) >= started)
+        .filter_map(|ask| reply_to_ask(comments, ask.id))
+        .collect();
+    if answers.is_empty() {
+        return Ok(None);
+    }
+    let unread: BTreeSet<i64> = store
+        .inbox(run.issue_id.as_str(), true, false)?
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    // a failed send is left to the owner; it must not stand in front of an older answer
+    let sent: BTreeSet<i64> = events_in(store, &run.issue_id, &[ANSWER_SENT, ANSWER_UNSENT])?
+        .iter()
+        .filter_map(|e| e.payload["comment_id"].as_i64())
+        .collect();
+    Ok(answers
+        .into_iter()
+        .filter(|c| unread.contains(&c.id) && !sent.contains(&c.id))
+        .max_by_key(|c| c.id))
+}
+
+/// The newest QUESTION or BLOCKER to the human still open on the issue, whoever wrote it and in whatever
+/// attempt: `klobuk issue finish` refuses over such a question, and the owner is the one to move.
+fn open_to_owner(comments: &[Comment]) -> Option<&Comment> {
+    let questions = crate::tui::snapshot::unanswered_questions(comments);
+    comments
+        .iter()
+        .filter(|c| {
+            questions.contains(&c.id)
+                || c.kind == CommentType::Blocker
+                    && c.to_lane == LANE_HUMAN
+                    && c.resolved_at.is_none()
+                    && !comments.iter().any(|a| a.id > c.id && a.author == LANE_HUMAN)
+        })
+        .max_by_key(|c| c.id)
+}
+
+/// Whether the owner has answered what the blocked or stalled `run` waits on and the loop sends the
+/// answer by itself, so the next step is not the owner's: after a pause for the usage limits, say. An answer
 /// that could not be sent is left to the owner.
 pub(crate) fn answer_on_its_way(store: &impl IssueStore, run: &Run) -> Result<bool, AppError> {
-    if run.state != RunState::Blocked || run.exit_reason.as_deref() == Some(PERMISSION_PROMPT) {
+    if !matches!(run.state, RunState::Blocked | RunState::Stalled)
+        || run.exit_reason.as_deref() == Some(PERMISSION_PROMPT)
+    {
         return Ok(false);
     }
     let comments = store.comments(&run.issue_id)?;
@@ -646,10 +699,17 @@ pub(crate) fn answer_on_its_way(store: &impl IssueStore, run: &Run) -> Result<bo
         Some(reply) => vec![reply.id],
         None => {
             let held = held_questions(store, run)?;
-            if held.is_empty() || held.iter().any(|q| q.answer.is_none()) {
+            if held.iter().any(|q| q.answer.is_none()) {
                 return Ok(false);
             }
-            held.iter().filter_map(|q| Some(q.answer.as_ref()?.id)).collect()
+            if !held.is_empty() {
+                held.iter().filter_map(|q| Some(q.answer.as_ref()?.id)).collect()
+            } else if run.state == RunState::Stalled {
+                let answer = undelivered_answer(store, run, &comments)?;
+                answer.map(|c| c.id).into_iter().collect()
+            } else {
+                Vec::new()
+            }
         }
     };
     let unsent = events_in(store, &run.issue_id, &[ANSWER_UNSENT])?
@@ -659,7 +719,7 @@ pub(crate) fn answer_on_its_way(store: &impl IssueStore, run: &Run) -> Result<bo
                 .as_i64()
                 .is_some_and(|c| answers.contains(&c))
         });
-    Ok(!unsent)
+    Ok(!answers.is_empty() && !unsent)
 }
 
 /// A session whose hooks and status line have said nothing for this long is checked again.
@@ -3337,7 +3397,8 @@ impl<'a> Worker<'a> {
             return Ok(true);
         }
         let comments = self.ctx.store.comments(&run.issue_id)?;
-        Ok(owner_ask(run, &comments).is_some() || self.undelivered_answer(run, &comments)?.is_some())
+        Ok(owner_ask(run, &comments).is_some()
+            || undelivered_answer(&self.ctx.store, run, &comments)?.is_some())
     }
 
     /// Reopens the conversation `session` with the settings and options of a fresh start, in the same
@@ -3802,32 +3863,47 @@ impl<'a> Worker<'a> {
         Ok(run)
     }
 
-    /// A worker that was sent back and ended its turn without finishing, asking or committing anything
-    /// to verify: nobody is on it any more, so its run is `stalled`.
+    /// A worker whose turn has ended and that nothing else claims. Something open to the owner on its
+    /// issue makes the run wait for it; a worker that was sent back and left the work is `stalled`.
     fn stall_if_left(
         &self,
         run: &Run,
         issue: &Issue,
         handle: &AgentHandle,
     ) -> Result<Option<Transition>, AppError> {
-        // every reopened run has an exit reason: one without costs no event scan
-        if issue.status != Status::InProgress || run.exit_reason.is_none() {
+        if issue.status != Status::InProgress {
             return Ok(None);
         }
-        let reopened = events_of(
-            self.ctx,
-            &run.issue_id,
-            &[SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED],
-        )?
-        .iter()
-        .any(|e| e.run_id.as_ref() == Some(&run.id));
-        let comments = self.ctx.store.comments(&run.issue_id)?;
-        if !reopened || !crate::tui::snapshot::unanswered_questions(&comments).is_empty() {
-            return Ok(None);
+        let store = &self.ctx.store;
+        let comments = store.comments(&run.issue_id)?;
+        // an answer a pause holds back is still on its way: one that failed to go out is not
+        if let Some(answer) = undelivered_answer(store, run, &comments)? {
+            if !events_of(self.ctx, &run.issue_id, &[ANSWER_UNSENT])?
+                .iter()
+                .any(|e| e.payload["comment_id"].as_i64() == Some(answer.id))
+            {
+                return Ok(None);
+            }
         }
         // the API error resend is still on it
         let screen = self.rt.read(handle, API_PANE_LINES).unwrap_or_default();
         if api_error_ending(&screen).is_some() {
+            return Ok(None);
+        }
+        if let Some(open) = open_to_owner(&comments) {
+            let changed = mark_waiting(store, run, open.id)?;
+            return Ok(changed.then(|| waiting_transition(run, &open.body)));
+        }
+        // every reopened run has an exit reason: one without costs no event scan
+        let reopened = run.exit_reason.is_some()
+            && events_of(
+                self.ctx,
+                &run.issue_id,
+                &[SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED],
+            )?
+            .iter()
+            .any(|e| e.run_id.as_ref() == Some(&run.id));
+        if !reopened {
             return Ok(None);
         }
         self.set_state(run, RunState::Stalled, Some(LEFT_UNFINISHED.into()))?;
@@ -3865,7 +3941,9 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         let comments = self.ctx.store.comments(&run.issue_id)?;
-        Ok(owner_ask(run, &comments).map(|c| c.id))
+        Ok(owner_ask(run, &comments)
+            .or_else(|| open_to_owner(&comments))
+            .map(|c| c.id))
     }
 
     /// The bottom of the pane: Herdr refuses a history read longer than the pane of a working agent, the
@@ -4983,7 +5061,7 @@ impl<'a> Worker<'a> {
         }
         // an answer given between the end of the turn and this look; a send that is held or failed
         // leaves the run to the rest of the pass
-        if let Some(reply) = self.undelivered_answer(run, &comments)? {
+        if let Some(reply) = undelivered_answer(&self.ctx.store, run, &comments)? {
             if self.send_answer(run, reply)? {
                 let detail = "the answer was sent to the worker".to_string();
                 return Ok(Some(Some(transition(RunState::Working, detail))));
@@ -5080,43 +5158,6 @@ impl<'a> Worker<'a> {
         )?;
         self.ctx.store.resolve_blockers(&run.issue_id)?;
         Ok(true)
-    }
-
-    /// The newest answer to a BLOCKER or QUESTION of this run that its session has not got: not sent by
-    /// a reply, a dialog or an earlier pass, and not read by the worker in its inbox.
-    fn undelivered_answer<'c>(
-        &self,
-        run: &Run,
-        comments: &'c [Comment],
-    ) -> Result<Option<&'c Comment>, AppError> {
-        let author = format!("agent:{}", run.issue_id);
-        let at = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
-        let started = at(&run.started_at);
-        let answers: Vec<&Comment> = comments
-            .iter()
-            .filter(|c| matches!(c.kind, CommentType::Blocker | CommentType::Question))
-            .filter(|c| c.author == author && c.to_lane == LANE_HUMAN && at(&c.created_at) >= started)
-            .filter_map(|ask| reply_to_ask(comments, ask.id))
-            .collect();
-        if answers.is_empty() {
-            return Ok(None);
-        }
-        let unread: BTreeSet<i64> = self
-            .ctx
-            .store
-            .inbox(run.issue_id.as_str(), true, false)?
-            .iter()
-            .map(|c| c.id)
-            .collect();
-        // a failed send is left to the owner; it must not stand in front of an older answer
-        let sent: BTreeSet<i64> = events_of(self.ctx, &run.issue_id, &[ANSWER_SENT, ANSWER_UNSENT])?
-            .iter()
-            .filter_map(|e| e.payload["comment_id"].as_i64())
-            .collect();
-        Ok(answers
-            .into_iter()
-            .filter(|c| unread.contains(&c.id) && !sent.contains(&c.id))
-            .max_by_key(|c| c.id))
     }
 
     fn note_sent(&self, run: &Run, comment: i64) -> Result<(), AppError> {
@@ -7278,6 +7319,150 @@ mod tests {
         agent_is(&fx, "idle");
         tick_watch(&fx);
         assert_eq!(now_run(&fx).state, RunState::Blocked);
+    }
+
+    // ---- what nobody in this run asked comes back when the worker stops ----
+
+    fn pause(fx: &mut Fx) {
+        use klobuk_core::limits::{Reading, Source, Window, WindowKind};
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let path = fx.ctx.root.join("limits.json");
+        let mut used_up = Reading::default();
+        let window = Window {
+            used_percentage: 100.0,
+            resets_at: now + 3600,
+            observed_at: now,
+            source: Source::Session,
+        };
+        used_up.set(WindowKind::FiveHour, window);
+        crate::ctx::record_limits(&path, used_up).unwrap();
+        fx.ctx.limits_file = Some(crate::ctx::LimitsFile { path, probe: None });
+    }
+
+    fn owner_answers(fx: &Fx, asked: i64) {
+        fx.ctx
+            .store
+            .add_comment(&NewComment {
+                issue_id: fx.issue.id.clone(),
+                author: LANE_HUMAN.into(),
+                kind: CommentType::Answer,
+                to_lane: fx.issue.id.to_string(),
+                body: "tea".into(),
+                reply_to: Some(asked),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn what_another_author_asked_is_listed_once_the_worker_stops() {
+        use klobuk_core::remind::WaitKind;
+        for (author, kind) in [
+            (LANE_ORCHESTRATOR, CommentType::Question),
+            ("agent:asf-9", CommentType::Question),
+            (LANE_ORCHESTRATOR, CommentType::Blocker),
+        ] {
+            let fx = fixture();
+            parked(&fx, "working");
+            say(&fx, author, kind, "Which drink?");
+            tick_watch(&fx);
+            assert_eq!(listed(&fx), [], "{author} {kind}: the worker is in its turn");
+            agent_is(&fx, "idle");
+            tick_watch(&fx);
+            // one row for the issue: the run, which says what it waits on
+            assert!(
+                listed(&fx).contains(&WaitKind::RunBlocked),
+                "{author} {kind}: {:?}",
+                listed(&fx)
+            );
+            let run = now_run(&fx);
+            assert_eq!(
+                run.exit_reason.as_deref(),
+                Some("Which drink?"),
+                "{author} {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_of_an_earlier_attempt_is_listed_once_the_new_worker_stops() {
+        use klobuk_core::remind::WaitKind;
+        let mut fx = fixture();
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+        // times have second precision: the next attempt starts after the question
+        std::thread::sleep(Duration::from_millis(1100));
+        let patch = RunPatch {
+            state: Some(RunState::Failed),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&fx.run.id, &patch).unwrap();
+        fx.run = fx
+            .ctx
+            .store
+            .create_run(&NewRun {
+                issue_id: fx.issue.id.clone(),
+                runtime: "fake".into(),
+                worktree: ".worktrees/asf-1".into(),
+                branch: "feat/asf-1".into(),
+                base_sha: fx.run.base_sha.clone(),
+                budget_usd: Some(5.0),
+            })
+            .unwrap();
+        parked(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(listed(&fx), [WaitKind::RunBlocked]);
+        // and the answer reaches the session
+        owner_answers(&fx, asked.id);
+        agent_is(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+    }
+
+    #[test]
+    fn a_failed_merge_is_listed_again_once_the_reopened_worker_stops() {
+        use klobuk_core::remind::WaitKind;
+        let fx = fixture();
+        over(&fx, RunState::Succeeded);
+        worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+        assert_eq!(listed(&fx), []);
+        agent_is(&fx, "idle");
+        tick_watch(&fx);
+        // the run speaks for the failed item: one row for the issue
+        assert_eq!(listed(&fx), [WaitKind::RunStalled]);
+    }
+
+    #[test]
+    fn a_reply_to_an_idle_worker_answers_what_another_author_asked() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = say(&fx, LANE_ORCHESTRATOR, CommentType::Question, "Which drink?");
+        worker(&fx).reply(&fx.issue.id, "tea").unwrap();
+        assert_eq!(answers_to(&fx, asked.id), 1);
+    }
+
+    #[test]
+    fn an_answer_held_by_a_pause_neither_stalls_the_worker_nor_is_listed() {
+        for state in [RunState::Working, RunState::Stalled] {
+            let mut fx = fixture();
+            over(&fx, RunState::Succeeded);
+            worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+            let asked = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+            owner_answers(&fx, asked.id);
+            let patch = RunPatch {
+                state: Some(state),
+                ..RunPatch::default()
+            };
+            fx.ctx.store.update_run(&fx.run.id, &patch).unwrap();
+            pause(&mut fx);
+            agent_is(&fx, "idle");
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, state);
+            assert_eq!(listed(&fx), [], "{state}: the loop sends it after the pause");
+
+            fx.ctx.limits_file = None;
+            agent_is(&fx, "idle");
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, RunState::Working, "{state}");
+        }
     }
 
     #[test]

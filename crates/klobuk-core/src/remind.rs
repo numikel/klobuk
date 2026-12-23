@@ -182,6 +182,10 @@ pub struct Wait {
     pub comment: Option<i64>,
 }
 
+/// How `last_error` of an approved merge item begins while uncommitted changes of the default branch
+/// keep it parked (the merge queue writes it): it waits for the owner.
+pub const PARKED_ERROR: &str = "approved, waiting: main has uncommitted changes: ";
+
 /// What [`waits`] reads. The adapter loads these from the store; nothing here touches it.
 #[derive(Debug, Clone, Copy)]
 pub struct WaitInput<'a> {
@@ -201,7 +205,8 @@ pub struct WaitInput<'a> {
     /// BLOCKER comments to the human that are still news (the adapter decides); empty for a view that
     /// shows no row for them.
     pub news: &'a [Comment],
-    /// QUESTION comments a session sits on in an open dialog: listed although its run looks busy.
+    /// QUESTION comments a session sits on: of a dialog that is open, held or closed without a choice.
+    /// Listed although its run looks busy.
     pub asking: &'a BTreeSet<i64>,
     /// Ids of the runs whose owner has answered: the loop sends the answer by itself.
     pub answered: &'a BTreeSet<String>,
@@ -405,7 +410,7 @@ pub fn waits(input: &WaitInput) -> Vec<Wait> {
     out.retain(|w| match w.waiting.kind {
         WaitKind::Permission => true,
         WaitKind::Question if w.comment.is_some_and(|c| input.asking.contains(&c)) => true,
-        WaitKind::RunBlocked
+        WaitKind::RunBlocked | WaitKind::RunStalled
             if newest_run(input, &w.waiting.issue).is_some_and(|r| input.answered.contains(&r.id)) =>
         {
             false
@@ -445,8 +450,11 @@ fn attended<'a>(input: &WaitInput<'a>) -> BTreeSet<&'a IssueId> {
         | MergeState::Gating
         | MergeState::Merging
         | MergeState::PrOpen => true,
-        // with an error it is parked: that one waits for the owner
-        MergeState::Reviewing => m.last_error.is_none(),
+        // a parked one waits for the owner; after a failed reviewer start the next tick starts another
+        MergeState::Reviewing => !m
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(PARKED_ERROR)),
         MergeState::Merged | MergeState::Failed | MergeState::Blocked | MergeState::Skipped => false,
     };
     out.extend(input.queue.iter().filter(|m| in_flight(m)).map(|m| &m.issue_id));

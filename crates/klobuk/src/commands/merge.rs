@@ -91,7 +91,7 @@ pub const UNPARKED: &str = "merge.unparked";
 
 /// What the `last_error` of a parked item starts with; the files follow. It is how a `reviewing` item
 /// is told apart from one whose review runs.
-pub const PARKED_ERROR: &str = "approved, waiting: main has uncommitted changes: ";
+pub use klobuk_core::remind::PARKED_ERROR;
 
 /// Label of the issues filed for tests that failed outside the branch and passed on the rerun.
 const FLAKY_LABEL: &str = "flaky";

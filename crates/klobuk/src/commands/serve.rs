@@ -66,6 +66,7 @@ use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
 use crate::usage_probe::Probe;
+use crate::worker::answer_on_its_way;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
 
 use super::merge::{self, tick_all, TickResult};
@@ -618,7 +619,13 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
         .collect();
     let runs = ctx.store.runs(None, true)?;
     let gate_busy = gate.is_busy() || merge::main_check_owed(ctx)?;
+    // an answer the loop still has to send is work of the loop, not a wait for the owner
+    let mut sending = false;
+    for run in &runs {
+        sending = sending || answer_on_its_way(&ctx.store, run)?;
+    }
     let busy = gate_busy
+        || sending
         || runs.iter().any(|r| run_is_busy(r.state))
         || ctx.store.merge_queue()?.iter().any(|m| merge_is_busy(m.state));
     let paused = ctx.brake().pause().is_some();
@@ -1328,6 +1335,74 @@ mod tests {
             kind: WaitKind::Question,
             reason: "which crate?".into(),
         }
+    }
+
+    /// A blocked run whose owner has answered waits for the loop to send the answer: work in progress.
+    #[test]
+    fn a_blocked_run_with_an_answer_on_its_way_keeps_the_loop_busy() {
+        use klobuk_core::{NewComment, NewEvent, NewIssue, NewRun, RunPatch, LANE_HUMAN};
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let issue = store
+            .create_issue(&NewIssue {
+                title: "add greeting".into(),
+                status: klobuk_core::Status::InProgress,
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let run = store
+            .create_run(&NewRun {
+                issue_id: issue.id.clone(),
+                runtime: "fake".into(),
+                worktree: ".worktrees/asf-1".into(),
+                branch: "feat/asf-1".into(),
+                base_sha: "base".into(),
+                budget_usd: None,
+            })
+            .unwrap();
+        let blocked = RunPatch {
+            state: Some(RunState::Blocked),
+            ..RunPatch::default()
+        };
+        store.update_run(&run.id, &blocked).unwrap();
+        let say = |author: &str, kind, reply_to| {
+            store
+                .add_comment(&NewComment {
+                    issue_id: issue.id.clone(),
+                    author: author.into(),
+                    kind,
+                    to_lane: LANE_HUMAN.into(),
+                    body: "tea".into(),
+                    reply_to,
+                })
+                .unwrap()
+        };
+        let asked = say("agent:asf-1", klobuk_core::CommentType::Question, None);
+        store
+            .append_event(&NewEvent {
+                kind: klobuk_core::run::OWNER_WAIT.into(),
+                issue_id: Some(issue.id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: None,
+                payload: serde_json::json!({ "comment_id": asked.id }),
+            })
+            .unwrap();
+        say(LANE_HUMAN, klobuk_core::CommentType::Answer, Some(asked.id));
+        let ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            config: klobuk_core::Config::default(),
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        };
+        let a = assess(&ctx, false, &GateSlot::reporting_to(&ctx.root)).unwrap();
+        assert!(a.waits.is_empty(), "nothing waits for the owner");
+        assert!(a.busy);
+        assert_eq!(decide_waiting(&a, 1, None, true), None);
     }
 
     /// `decide` as the loop runs by default (it waits for the owner).
