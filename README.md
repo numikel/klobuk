@@ -571,8 +571,19 @@ klobuk run abort mp-3      # stop the worker, release the claim, keep the worktr
 TUI keys: `1`–`7` views (Now, Board, Agents, Inbox, Queue, Log, Config), `Tab`/`Shift+Tab` cycle,
 `j`/`k` move, `g`/`G` jump, `Enter` details (`PageUp`/`PageDown` scroll them), `a` answer, `s` start the selected ready issue,
 `m` enqueue for merge (in the Inbox: mark one issue read, `M` all), `f` focus the worker's pane,
-`v` re-verify a failed run, `x` abort, `t` tick, `S`/`X`/`L` start, stop and focus the loop, `?`
-every binding, `q` quit. The Now view is the
+`v` re-verify a failed run (on the Board: open a review of the selected task), `x` abort, `t` tick,
+`S`/`X`/`L` start, stop and focus the loop, `?` every binding, `q` quit.
+
+On the Board a review has no row or card of its own: it belongs to the task it reviews. The details
+of the task list its review rounds under `Review rounds`, oldest first, each with the round, the
+review issue, the result (`approve`, `changes`, `still running` or `no verdict`), the cost and the
+duration. `v` opens the newest round full screen and, pressed again, the one before it; the action
+keys (`a`, `f`, `r`, `x`, …) then act on the review, and `Esc` returns to the task. While a reviewer
+runs, the row or card of the task reads `review r2` (in red when the reviewer waits for you). The
+filter finds a task by the id of one of its reviews. A review whose task is cancelled or missing
+keeps a row and a card, `(review of …)`.
+
+The Now view is the
 operator's desk: NEEDS YOU lists questions, blocked or stalled runs and failed merges, oldest
 first, each with its age and the one key that acts on it; RUNNING shows workers and reviewers
 with cost and elapsed time. Tick and worker start run in the background with a spinner. The
@@ -690,7 +701,8 @@ ranges, so that a wrapped line of prose stays part of its finding. Under
 is shown in the same way.
 When the loop reads the verdict it saves the result (round, time, reviewer run) with the reviewed
 issue and with the review issue of that round, and writes `checklist.md` next to the kept brief.
-`klobuk issue show` and the details in the Board view of either issue mark each criterion `[x]`
+`klobuk issue show` and the details in the Board view of either issue (`v` on the task opens the
+review issue) mark each criterion `[x]`
 confirmed, `[!]` failing, `[-]` not run or `[ ]` unsettled, with the command or the reason under it.
 On the reviewed issue a later round replaces the result, while each review issue keeps that of its
 own round. A criterion of the reviewed issue whose text you edit starts unchecked there. The ticks

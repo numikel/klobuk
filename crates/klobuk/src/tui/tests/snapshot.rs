@@ -814,3 +814,30 @@ fn the_loader_counts_the_changes_verdicts_of_each_live_issue() {
     let s = load_snapshot(&ctx, None, &BTreeMap::new(), &RuntimeState::default()).unwrap();
     assert_eq!(s.changes_rounds.get(&c), Some(&2));
 }
+
+#[test]
+fn a_review_carries_the_round_it_was_started_for_and_its_comments_come_with_its_task() {
+    let (ctx, [a, ..]) = story();
+    // the order of the merge queue: the `review_started` event, then the review issue
+    let review = ctx
+        .store
+        .create_issue(&new_issue("Review a again", IssueType::Review, Some(&a), &[]))
+        .unwrap()
+        .id;
+    ctx.store
+        .add_comment(&NewComment {
+            issue_id: review.clone(),
+            author: format!("agent:{review}"),
+            kind: CommentType::Decision,
+            to_lane: LANE_HUMAN.into(),
+            body: "approve".into(),
+            reply_to: None,
+        })
+        .unwrap();
+
+    let s = load_snapshot(&ctx, None, &BTreeMap::new(), &RuntimeState::default()).unwrap();
+    assert_eq!(s.review_rounds.get(&review), Some(&2));
+    let detail = load_detail(&ctx, &a).unwrap();
+    assert_eq!(detail.review_comments.len(), 1);
+    assert_eq!(detail.review_comments[0].issue_id, review);
+}
