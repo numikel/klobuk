@@ -1089,8 +1089,8 @@ pub(crate) fn commit_breaches(ctx: &Ctx, wt: &Path) -> Result<Vec<String>, AppEr
 }
 
 /// How a worker rewords commits that break a `[commits]` rule, after a send-back or a refused
-/// `issue finish`. One marker per commit and one
-/// rebase at the end: a rebase in between would change the hashes of the commits still to reword.
+/// `issue finish`. One marker per commit and one rebase at the end: a rebase in between would change
+/// the hashes of the commits still to reword.
 pub(crate) fn reword_step(main: &str) -> String {
     format!(
         "Reword the commits named above. A new commit of your own does not fix them; their content stays as it is, and rewriting your own branch is expected here (never push it). First, for every commit named above, the newest included, run `git commit --allow-empty --only -m \"amend! <hash>\" -m \"<the whole new message>\"` with its `<hash>` from the list, once per commit even when several lines name it. That message replaces the old one, so keep what should stay (`git show -s --format=%B <hash>`); each further `-m` adds a paragraph. Only then, once: `git -c sequence.editor=true rebase -i --autosquash --rebase-merges <oldest hash>~1`, where `<oldest hash>` is the first one listed (no editor opens). Do not rebase in between: it gives every later commit a new hash. Read the result with `git log {main}..HEAD`.\n"
