@@ -1,0 +1,104 @@
+# Builds the ready-to-run archives of `klobuk` and stores them as the workflow artifact
+# `release-files`. It publishes nothing: release.yml attaches them to the GitHub release.
+# Started by release.yml, or by hand to try a build before any tag.
+name: binaries
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: klobuk.exe
+            # the Visual C++ runtime goes into the program: a fresh Windows does not have it
+            rustflags: -C target-feature=+crt-static
+          # musl links statically, so one program runs on any distribution, old or new
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            exe: klobuk
+            rustflags: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      # the bundled SQLite is C code and needs a musl compiler
+      - name: musl tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      # no build cache here: what users download is built from scratch
+      - name: build
+        run: cargo build --release --locked --package klobuk --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      - name: no Visual C++ runtime imports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' |
+            Select-Object -First 1
+          $imports = & $dumpbin /nologo /dependents target/${{ matrix.target }}/release/${{ matrix.exe }}
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed" }
+          $imports
+          if ($imports -match 'vcruntime|msvcp|ucrtbase|api-ms-win-crt') {
+            throw "the program imports the C runtime: it would not start without the redistributable"
+          }
+      - name: run and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" LICENSE README.md package/
+          # prints `klobuk <version>`
+          output="$("package/${{ matrix.exe }}" --version)"
+          echo "$output"
+          version="$(echo "$output" | awk '{print $2}' | tr -d '\r')"
+          name="klobuk-v${version}-${{ matrix.target }}"
+          cd package
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "../dist/${name}.zip" "${{ matrix.exe }}" LICENSE README.md
+          else
+            tar -czf "../dist/${name}.tar.gz" "${{ matrix.exe }}" LICENSE README.md
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- *.zip *.tar.gz | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
