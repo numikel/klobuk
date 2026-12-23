@@ -599,7 +599,7 @@ every_minutes = 30 # then again this often while it still waits; 0 reminds only 
 [serve]                   # defaults of `klobuk serve`; the --interval and --max-ticks flags override them; an edit applies on the next tick of a running serve
 interval_s = 10           # seconds between ticks; >= 1
 # max_ticks = 600         # with --until-done: stop after this many ticks (the pulse and the TUI then say `max_ticks`); absent: no limit
-# keep_awake = true       # Windows does not sleep while an agent, a gate or a review works; the screen may turn off; on battery it sleeps as usual; does nothing on Linux and macOS
+# keep_awake = true       # Windows does not sleep while an agent, a gate or a review works; the screen may turn off; a 5-hour limit pause with work waiting counts; on battery it sleeps as usual; does nothing on Linux and macOS
 
 [limits]                  # the account's subscription limits, as factory sessions or the `/usage` probe report them; shared with everything else on the account
 five_hour_reserve_pct = 10 # percent of the 5-hour window that stays unused (0 to 50): at 100 minus this, `klobuk serve` starts and sends nothing until the window resets; 0 turns this brake off

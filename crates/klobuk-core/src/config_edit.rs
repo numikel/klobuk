@@ -136,7 +136,7 @@ const EDITABLE: &[(&str, &str)] = &[
     ),
     (
         "serve.keep_awake",
-        "Windows only: `klobuk serve` holds off sleep while an agent, a gate or a review works, on AC power (the screen may turn off)",
+        "Windows only: `klobuk serve` holds off sleep while an agent, a gate or a review works, or work waits for the 5-hour limit reset, on AC power (the screen may turn off)",
     ),
     (
         "gate.slow_tests",

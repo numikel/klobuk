@@ -6,7 +6,7 @@
 //! Windows only, through [`SetThreadExecutionState`] with `ES_SYSTEM_REQUIRED` and without
 //! `ES_DISPLAY_REQUIRED`, so the screen may turn off. The state belongs to the calling thread and the
 //! system drops it when that thread ends, a killed process included. On battery nothing is held: there
-//! Modern Standby would end the request a few minutes after the sleep timeout anyway
+//! Modern Standby would end the request five minutes after the sleep timeout anyway
 //! ([`PowerSetRequest`]), and a computer left alone must not run empty.
 //!
 //! [`SetThreadExecutionState`]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate
