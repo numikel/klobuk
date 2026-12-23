@@ -443,6 +443,15 @@ fn kinds_of(records: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// The records of events, which carry a kind; the others are messages of the loop.
+fn event_records(receiver: &Receiver) -> Vec<Value> {
+    receiver
+        .logs()
+        .into_iter()
+        .filter(|r| attributes(r).contains_key("klobuk.event.kind"))
+        .collect()
+}
+
 fn telemetry_on(r: &Repo, content: bool) {
     r.set_config("telemetry.enabled", "true");
     r.set_config("telemetry.include_content", &content.to_string());
@@ -521,7 +530,7 @@ fn the_logs_start_at_the_current_event_and_carry_only_listed_fields() {
     append(&r, "made.up", json!({ "note": "SECRET TEXT" }));
     once(&r, &to(&receiver));
 
-    let records = receiver.logs();
+    let records = event_records(&receiver);
     assert_eq!(kinds_of(&records), ["run.stop", "made.up"], "{records:?}");
     let stop = attributes(&records[0]);
     assert_eq!(stop["klobuk.issue"], "asf-1");
@@ -530,8 +539,11 @@ fn the_logs_start_at_the_current_event_and_carry_only_listed_fields() {
     let seq: u64 = stop["klobuk.event.seq"].parse().unwrap();
     assert_eq!(attributes(&records[1])["klobuk.event.seq"], (seq + 1).to_string());
     assert_eq!(records[0]["severityText"], "info");
-    for record in &records {
+    for record in receiver.logs() {
         assert!(!record.to_string().contains("SECRET"), "{record}");
+        // without `include_content` a message goes out without its text
+        let event = attributes(&record).contains_key("klobuk.event.kind");
+        assert_eq!(record["body"].is_null(), !event, "{record}");
     }
     let resource = attributes(&receiver.bodies("/v1/logs")[0]["resourceLogs"][0]["resource"]);
     assert_eq!(resource["service.name"], "klobuk");
@@ -559,7 +571,7 @@ fn content_goes_out_filtered_and_stays_in_without_a_working_filter() {
     );
     append(&r, "made.up", json!({ "note": "SURPRISE" }));
     once(&r, &env);
-    let records = receiver.logs();
+    let records = event_records(&receiver);
     let stop = attributes(&records[0]);
     assert_eq!(
         stop["klobuk.content.last_assistant_message"],
@@ -574,7 +586,7 @@ fn content_goes_out_filtered_and_stays_in_without_a_working_filter() {
         json!({ "last_assistant_message": "BROKEN FILTER" }),
     );
     once(&r, &env);
-    let records = receiver.logs();
+    let records = event_records(&receiver);
     assert_eq!(kinds_of(&records).last().unwrap(), "run.stop");
     assert!(!format!("{records:?}").contains("BROKEN FILTER"), "{records:?}");
 }
@@ -798,5 +810,41 @@ fn a_receiver_that_is_down_is_warned_about_once_and_the_key_is_never_shown() {
         let path = file.unwrap().path();
         let kept = std::fs::read(&path).unwrap_or_default();
         assert!(!String::from_utf8_lossy(&kept).contains("INVENTED-KEY"));
+    }
+}
+
+#[test]
+fn the_text_output_sends_its_start_and_its_summary_too() {
+    let r = Repo::initialised();
+    telemetry_on(&r, true);
+    let receiver = Receiver::start(Answer::Accept);
+    let out = otel(&r, &to(&receiver)).args(UNTIL_DONE).output().unwrap();
+    assert!(out.status.success(), "{}", both(&out));
+    let bodies: Vec<String> = receiver.logs().iter().map(|r| r["body"].to_string()).collect();
+    for said in ["every 1s", "serve stopped: all_done"] {
+        assert!(bodies.iter().any(|b| b.contains(said)), "{said}: {bodies:?}");
+    }
+}
+
+#[test]
+fn protobuf_is_what_goes_out_without_a_protocol_variable() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::Accept);
+    for _ in 0..2 {
+        let mut c = otel(&r, &to(&receiver));
+        c.env_remove("OTEL_EXPORTER_OTLP_PROTOCOL");
+        let out = c.args(UNTIL_DONE).output().unwrap();
+        assert!(out.status.success(), "{}", both(&out));
+        append(&r, "made.up", json!({}));
+    }
+    let requests = receiver.requests.lock().unwrap();
+    for path in ["/v1/logs", "/v1/metrics"] {
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.path == path && r.headers.to_ascii_lowercase().contains("application/x-protobuf")),
+            "{path}"
+        );
     }
 }

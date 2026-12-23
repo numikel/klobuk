@@ -88,6 +88,10 @@ pub fn report(format: LogFormat, quiet: bool, text: &str) {
     if text.is_empty() {
         return;
     }
+    // as JSON the report is a message, which `message` hands on
+    if format == LogFormat::Text {
+        otlp::forward(Level::Info, None, None, text);
+    }
     match format {
         LogFormat::Text if quiet => {}
         LogFormat::Text => {

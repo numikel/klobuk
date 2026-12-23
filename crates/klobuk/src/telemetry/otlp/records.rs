@@ -8,7 +8,7 @@ use klobuk_core::redact::{redact_home_paths, redact_watched_words};
 use klobuk_core::{Event, IssueId};
 use opentelemetry::logs::{AnyValue, LogRecord as _, Logger as _, LoggerProvider as _, Severity};
 use opentelemetry::{InstrumentationScope, Key, KeyValue};
-use opentelemetry_otlp::LogExporter;
+use opentelemetry_otlp::{LogExporter, WithExportConfig as _};
 use opentelemetry_sdk::logs::{LogBatch, LogExporter as _, SdkLogRecord, SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::Resource;
 use serde_json::Value;
@@ -142,7 +142,11 @@ pub(super) struct Sender {
 
 impl Sender {
     pub(super) fn new(resource: &Resource, outcome: Outcome) -> Result<Sender, ()> {
-        let mut exporter = LogExporter::builder().with_http().build().map_err(drop)?;
+        let mut exporter = LogExporter::builder()
+            .with_http()
+            .with_protocol(super::protocol("LOGS"))
+            .build()
+            .map_err(drop)?;
         exporter.set_resource(resource);
         Ok(Sender {
             exporter,

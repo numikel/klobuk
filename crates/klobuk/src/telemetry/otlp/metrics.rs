@@ -12,7 +12,7 @@ use klobuk_core::{CommentType, Event, IssueId, IssueStore, IssueType, RunState};
 use klobuk_store::SqliteStore;
 use opentelemetry::metrics::{Counter, Gauge, Histogram, MeterProvider as _};
 use opentelemetry::KeyValue;
-use opentelemetry_otlp::MetricExporter;
+use opentelemetry_otlp::{MetricExporter, WithExportConfig as _};
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
@@ -76,7 +76,11 @@ pub(super) struct Meters {
 
 impl Meters {
     pub(super) fn new(resource: Resource, outcome: Outcome, counted_file: PathBuf) -> Result<Meters, ()> {
-        let inner = MetricExporter::builder().with_http().build().map_err(drop)?;
+        let inner = MetricExporter::builder()
+            .with_http()
+            .with_protocol(super::protocol("METRICS"))
+            .build()
+            .map_err(drop)?;
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(Watched {
                 inner,

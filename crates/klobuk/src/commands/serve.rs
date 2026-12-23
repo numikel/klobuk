@@ -70,7 +70,7 @@ use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::keep_awake::{self, agent_at_work, loop_goes_on, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
-use crate::telemetry::otlp::{Gauges, Telemetry};
+use crate::telemetry::otlp::{self, Gauges, Telemetry};
 use crate::telemetry::{self, EventLog, Level, LogFormat};
 use crate::update_check;
 use crate::usage_probe::Probe;
@@ -935,7 +935,13 @@ fn wait_keys(waits: &[OwnerWait]) -> Vec<(IssueId, WaitKind)> {
 
 /// `stuck` is a successful report with exit 3, which `Rendered` cannot express, so it is printed
 /// and the process exits here. The `ok:false` envelope stays reserved for errors.
-fn finish(cli: &Cli, ticks: u64, reason: StopReason, a: Assessment) -> Result<Rendered, AppError> {
+fn finish(
+    cli: &Cli,
+    ticks: u64,
+    reason: StopReason,
+    a: Assessment,
+    telemetry: &mut Telemetry,
+) -> Result<Rendered, AppError> {
     let summary = Summary {
         ticks,
         reason,
@@ -944,7 +950,12 @@ fn finish(cli: &Cli, ticks: u64, reason: StopReason, a: Assessment) -> Result<Re
         questions_waiting: a.questions_waiting,
         waiting: a.waits,
     };
-    let rendered = Rendered::new(&summary, summary_text(&summary))?;
+    let text = summary_text(&summary);
+    // handed on here: the caller prints it when the sender has stopped, and a stuck loop exits the
+    // process below, which runs no destructor
+    otlp::forward(Level::Info, None, None, &text);
+    telemetry.stop();
+    let rendered = Rendered::new(&summary, text)?;
     if reason == StopReason::Stuck {
         print_ok(cli.json, cli.quiet, &rendered);
         let _ = std::io::stdout().flush();
@@ -1297,6 +1308,8 @@ fn stop_gracefully(
     hb.stop(reason.clone());
     serve_pulse::clear_stop_request(&ctx.root);
     let text = format!("serve stopped: {reason} after {ticks} tick(s)");
+    // printed when the sender has stopped already
+    otlp::forward(Level::Info, None, None, &text);
     Rendered::new(&Stopped { ticks, reason }, text)
 }
 
@@ -1337,14 +1350,16 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false);
         drain(&mut events, &ctx);
         send_gauges(&otlp, &ctx);
-        otlp.stop();
         let t = t?;
         if a.log_format == LogFormat::Json {
             // the warning above already listed the uncommitted files; a pause is news to this one tick
             log_report(&t, false, true);
             return Rendered::new(&t, "");
         }
-        return Rendered::new(&t, text(&t));
+        let report = text(&t);
+        // printed when the sender has stopped already
+        otlp::forward(Level::Info, None, None, &report);
+        return Rendered::new(&t, report);
     }
     let (interval, _) = limits(a, &ctx.config);
     // held until this function returns, the wait for a last gate run included
@@ -1376,6 +1391,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // Our own pulse goes first: until it is on disk the pulse is the previous loop's, and a stop asked
     // now would be addressed to a dead pid and never read.
     let mut hb = Heartbeat::start(&ctx.root, mode, &ctx.config, a);
+    hb.telemetry.follow(&ctx.config.telemetry);
     // starting the loop is how the owner resumes a pause that `limits.after_reset = "wait"` held; here,
     // so that a refused second loop and a single `--once` tick leave it in place
     ctx.release_hold();
@@ -1389,7 +1405,6 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // what was written while no loop ran goes out first
     hb.events = follow_events(&ctx, a, true);
     drain(&mut hb.events, &ctx);
-    hb.telemetry.follow(&ctx.config.telemetry);
     // What a stopped serve left mid-way would never be touched again: no gate run is behind it now.
     match merge::recover_orphans(&ctx) {
         Ok(recovered) if !recovered.is_empty() => {
@@ -1423,6 +1438,10 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         }
     }
     drain(&mut hb.events, &ctx);
+    if let Err(e) = &result {
+        // printed when the sender has stopped already
+        otlp::forward(Level::Error, None, None, &format!("error: {}", e.message));
+    }
     // Whatever ended the loop (an error included), a gate command still running is a child of this
     // process: wait for it so that it does not outlive klobuk. Its result is not concluded here; the item
     // is still `gating`/`verifying` in the store and the next start deals with it like with any other.
@@ -1531,9 +1550,7 @@ fn serve_loop(
                 // before `finish`, which exits the process for `stuck`
                 hb.stop(reason.as_str());
                 drain(&mut hb.events, ctx);
-                // `finish` can exit the process, which runs no destructor
-                hb.telemetry.stop();
-                return finish(cli, ticks, reason, assessment);
+                return finish(cli, ticks, reason, assessment, &mut hb.telemetry);
             }
             // Going on: when the loop is idle on the owner, say so in the pulse and (once) on stdout.
             let parked: &[OwnerWait] = if assessment.parked_on_owner() {

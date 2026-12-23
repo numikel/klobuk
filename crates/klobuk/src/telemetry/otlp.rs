@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use klobuk_core::config::TelemetryCfg;
 use klobuk_core::IssueId;
 use klobuk_store::SqliteStore;
+use opentelemetry_otlp::Protocol;
 use serde_json::{Map, Value};
 
 use super::events::EventLog;
@@ -105,6 +106,17 @@ fn target(env: &dyn Fn(&str) -> Option<String>, signal: &str) -> Result<Option<S
     }
 }
 
+/// The encoding a kind is sent in. Set on the exporter: with both encodings built in, its own default
+/// is JSON, and the protocol says protobuf.
+fn protocol(signal: &str) -> Protocol {
+    let asked = process_env(&format!("OTEL_EXPORTER_OTLP_{signal}_PROTOCOL"))
+        .or_else(|| process_env("OTEL_EXPORTER_OTLP_PROTOCOL"));
+    match asked {
+        Some(p) if p.trim().eq_ignore_ascii_case("http/json") => Protocol::HttpJson,
+        _ => Protocol::HttpBinary,
+    }
+}
+
 /// When the receiver last took logs and metrics, as RFC 3339 times.
 pub fn last_sent(root: &Path) -> (Option<String>, Option<String>) {
     let status = read_status(&root.join(STATUS_FILE));
@@ -165,7 +177,7 @@ enum Msg {
 static SINK: Mutex<Option<SyncSender<Msg>>> = Mutex::new(None);
 
 /// Hands a message of the loop to the sender, when there is one. Never waits.
-pub(super) fn forward(level: Level, issue: Option<&IssueId>, run: Option<&str>, text: &str) {
+pub(crate) fn forward(level: Level, issue: Option<&IssueId>, run: Option<&str>, text: &str) {
     let Ok(sink) = SINK.lock() else { return };
     if let Some(tx) = sink.as_ref() {
         let _ = tx.try_send(Msg::Message(records::Message::new(level, issue, run, text)));
