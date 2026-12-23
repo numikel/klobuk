@@ -425,6 +425,25 @@ fn worker_brief_tells_a_worker_sent_back_by_a_reviewer_to_finish_again_the_same_
     );
 }
 
+#[test]
+fn worker_brief_asks_how_a_change_of_stored_or_shared_state_was_checked() {
+    let b = worker_brief();
+    let ritual = &b[b.find("## Finish ritual").expect("finish ritual section")..];
+    for part in [
+        "`## Sequences`",
+        "state that outlives one function call (a stored status, a queue, a question, an event, a lock, a cache)",
+        "who else reads or writes it",
+        "on a repeat",
+        "on a restart in the middle",
+        "when two events come together",
+        "Each entry names a test, or says in one sentence why none is needed",
+        "A change that touches no such state leaves the section out",
+        "\"Review your own change\"",
+    ] {
+        assert!(ritual.contains(part), "{part}:\n{ritual}");
+    }
+}
+
 // ---- review brief ----------------------------------------------------------------------------
 
 #[test]
@@ -847,7 +866,8 @@ Before `finish`, read your whole diff the way the reviewer will (`git diff <defa
 ## Finish ritual
 
 1. Make sure the acceptance criteria hold and the working tree is committed and clean (`git status`).
-2. Write `.factory/runs/asf-9/report.md` with these headings: `## Criteria` (each criterion, then the command or test that shows it and its result, or "left to verification"), `## Not checked` (what you did not run or could not verify, and why, or "nothing") and, only if you have something, `## Noticed, not changed`. The report has no open-questions section: questions go through the question dialog, deviations through DECISION comments.
+2. Write `.factory/runs/asf-9/report.md` with these headings: `## Criteria` (each criterion, then the command or test that shows it and its result, or "left to verification"), `## Not checked` (what you did not run or could not verify, and why, or "nothing"), `## Sequences` (only for a change of stored or shared state, described below) and, only if you have something, `## Noticed, not changed`. The report has no open-questions section: questions go through the question dialog, deviations through DECISION comments.
+   - `## Sequences` is the trace of the checks under "Review your own change" for state that outlives one function call (a stored status, a queue, a question, an event, a lock, a cache). When your change reads or writes such state, give each piece of it an entry: who else reads or writes it, and what happens on a repeat, on a restart in the middle and when two events come together. Each entry names a test, or says in one sentence why none is needed. A change that touches no such state leaves the section out.
 3. Run `D:/bin/klobuk.exe issue finish asf-9 --report .factory/runs/asf-9/report.md`; finish is refused while a QUESTION to human is unanswered.
 4. Stop. The orchestrator verifies the diff against the scope, runs the gates and merges.
 
@@ -932,7 +952,8 @@ Before `finish`, read your whole diff the way the reviewer will (`git diff <defa
 ## Finish ritual
 
 1. Make sure the acceptance criteria hold and the working tree is committed and clean (`git status`).
-2. Write `.factory/runs/asf-9/report.md` with these headings: `## Criteria` (each criterion, then the command or test that shows it and its result, or "left to verification"), `## Not checked` (what you did not run or could not verify, and why, or "nothing") and, only if you have something, `## Noticed, not changed`. The report has no open-questions section: questions go through the question dialog, deviations through DECISION comments.
+2. Write `.factory/runs/asf-9/report.md` with these headings: `## Criteria` (each criterion, then the command or test that shows it and its result, or "left to verification"), `## Not checked` (what you did not run or could not verify, and why, or "nothing"), `## Sequences` (only for a change of stored or shared state, described below) and, only if you have something, `## Noticed, not changed`. The report has no open-questions section: questions go through the question dialog, deviations through DECISION comments.
+   - `## Sequences` is the trace of the checks under "Review your own change" for state that outlives one function call (a stored status, a queue, a question, an event, a lock, a cache). When your change reads or writes such state, give each piece of it an entry: who else reads or writes it, and what happens on a repeat, on a restart in the middle and when two events come together. Each entry names a test, or says in one sentence why none is needed. A change that touches no such state leaves the section out.
 3. Run `D:/bin/klobuk.exe issue finish asf-9 --report .factory/runs/asf-9/report.md`; finish is refused while a QUESTION to human is unanswered.
 4. Stop. The orchestrator verifies the diff against the scope, runs the gates and merges.
 
