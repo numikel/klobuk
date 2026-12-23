@@ -231,6 +231,13 @@ dependencies. Review them: a tight `file_scope` is what lets two workers run in 
 stepping on each other, and the scheduler refuses to run an issue with an empty scope next to
 anything else.
 
+When the PRD leaves questions open, `plan new` (also with `--dry-run`) ends with a note:
+`note: the PRD has 3 open question(s), 1 blocking. Read <prd> and answer the blocking one(s) before
+you start the loop.` `--json` carries `open_questions` and `blocking_questions`. The count expects the
+form the `klobuk-default` prompt asks for: a `### Q1: …` heading and a `Blocks: yes` or `Blocks: no`
+line. A question without a readable `Blocks:` line counts as blocking. A methodology you copied
+earlier keeps its old prompt, so add that form there if you want the note.
+
 Fix what the planner got wrong:
 
 ```bash
@@ -348,7 +355,8 @@ notifications go on) and picks the work up as soon as you answer, with no restar
 - an issue in `blocked`;
 - a failed or blocked merge item.
 
-It is the same list as the NEEDS YOU rows of the TUI. While workers wait for you, each reminder
+It is the list behind the [NEEDS YOU rows](#5-watch-and-answer) of the TUI, where a blocked issue has
+no row of its own. While workers wait for you, each reminder
 ends with how many, such as `(2 workers wait for you)`. When nothing asks for you, the loop is at a
 true dead end and ends with `stuck` (exit 3): an open issue that depends on a cancelled issue (or on
 a cycle), or a `ready` issue when the loop runs without `--dispatch`, because no answer can change
@@ -584,11 +592,45 @@ filter finds a task by the id of one of its reviews. A review whose task is canc
 keeps a row and a card, `(review of …)`.
 
 The Now view is the
-operator's desk: NEEDS YOU lists questions, blocked or stalled runs and failed merges, oldest
-first, each with its age and the one key that acts on it; RUNNING shows workers and reviewers
-with cost and elapsed time. Tick and worker start run in the background with a spinner. The
-Config view lists the editable settings; `Enter` edits one in place, with validation, and writes
-it to `.factory/config.toml`. A running `klobuk serve` reloads the configuration on every tick.
+operator's desk: [NEEDS YOU](#needs-you-and-the-inbox) lists what waits for you; RUNNING shows
+workers and reviewers with cost and elapsed time. Tick and worker start run in the background with a
+spinner. The Config view lists the editable settings; `Enter` edits one in place, with validation,
+and writes it to `.factory/config.toml`. A running `klobuk serve` reloads the configuration on every
+tick.
+
+#### NEEDS YOU and the Inbox
+
+NEEDS YOU, at the top of the Now view and of the Inbox, lists what only you can move:
+
+- a pending permission request;
+- an unanswered QUESTION to `human`, and a worker that waits for your reply;
+- a blocked, stalled, over-budget or failed run;
+- a failed or blocked merge item;
+- an approved branch parked because the main checkout has uncommitted changes.
+
+There is one row per issue, for the most urgent of its waits, oldest first, with its age and the key
+that acts on it (a parked branch has no key: commit or stash the files). An issue is left out while
+somebody is on it: a worker or reviewer is in a turn, its gates or merge run or wait for their slot,
+a reviewer is still to come, or your answer is on its way to the worker. A permission request and a
+question in an open dialog are listed all the same. Done and cancelled issues never appear.
+
+Below it, the Inbox lists FOR YOUR INFORMATION: the unread comments to you or to `all` that no row
+above already stands for. A BLOCKER that no waiting run or failed merge stands for is listed there,
+not under NEEDS YOU. `A` shows every unread comment instead.
+
+A BLOCKER to `human` counts as **resolved** when:
+
+- you answer it: an ANSWER with `--reply-to <n>` resolves that one; a reply to the worker (`a`,
+  `klobuk run reply`) or an ANSWER that `klobuk serve` types into its pane resolves all open ones of
+  the issue;
+- the work has moved past it: a new attempt starts working, the worker's finish is being verified,
+  the branch is queued or merged, or the issue is done or cancelled. A BLOCKER posted after the issue
+  closed (the default branch turned red) stays open.
+
+A worker that goes on by itself in the same session (it leaves its prompt, or you raise its budget)
+resolves only what klobuk had posted about that stop; a BLOCKER written by an agent stays open, and
+so does the one the run was waiting on or one about an answer that never reached it. A resolved
+BLOCKER is marked done, is not counted as unread and is not in the `A` list.
 
 ### 6. Verification and merge
 
@@ -1151,13 +1193,24 @@ A pushed `v*` tag publishes the five crates to crates.io (`.github/workflows/rel
 stored token.
 
 1. Bump the version in the root `Cargo.toml`: `[workspace.package]` and the four `klobuk-*` entries
-   in `[workspace.dependencies]`; commit the updated `Cargo.lock` too.
+   in `[workspace.dependencies]`; commit the updated `Cargo.lock` too. While the major version is 0,
+   a release with a breaking change raises the **minor** version (0.2.x to 0.3.0): Cargo treats all
+   0.2.x versions as compatible. Then check the libraries' public APIs against the latest releases on
+   crates.io with [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks):
+
+   ```bash
+   cargo install cargo-semver-checks --locked   # once
+   cargo semver-checks --workspace
+   ```
+
+   A failure names the breaking changes: raise the version far enough, or undo the change.
 2. Merge to `main` and wait for green CI, the `audit` job included.
 3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. In Windows
    PowerShell 5.1, which has no `&&`: `git tag v0.1.2; if ($LASTEXITCODE -eq 0) { git push origin v0.1.2 }`.
 4. The run checks that the tag equals the workspace version, runs the gates on Windows and
-   Linux and the dependency audit, then waits for a required reviewer of the `release` environment:
-   approve it in the Actions tab. A failed audit stops the run before that approval.
+   Linux, the dependency audit and the semver check, then waits for a required reviewer of the
+   `release` environment: approve it in the Actions tab. A failed audit or semver check stops the run
+   before that approval.
 
 ## Security
 
