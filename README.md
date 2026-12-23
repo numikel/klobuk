@@ -47,13 +47,63 @@ never run a planner, or plan with `klobuk` and merge by hand.
 
 You need:
 
-- Rust 1.89 or newer (`cargo`), git 2.40 or newer.
+- git 2.40 or newer.
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) on `PATH` (`claude --version`).
 - [Herdr](https://herdr.dev) 0.9.5 (protocol 22) with its server running (`herdr status`). Workers
   are Herdr workspaces, so you can watch and talk to them.
 - Optional: the [GitHub CLI](https://cli.github.com) (`gh`) when you merge through pull requests.
 
-Install from crates.io:
+#### Download the program
+
+No Rust and no Visual Studio C++ tools needed. Each
+[GitHub release](https://github.com/numikel/klobuk/releases/latest) has these files, `<version>`
+being a number such as `1.2.3`:
+
+| System | File |
+| --- | --- |
+| Windows x64 | `klobuk-v<version>-x86_64-pc-windows-msvc.zip` |
+| Linux x64 | `klobuk-v<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Both | `SHA256SUMS`, the SHA-256 sum of each archive |
+
+If the latest release does not list them (it was made before klobuk shipped archives), install with
+[cargo](#install-with-cargo).
+
+1. Download your archive and `SHA256SUMS` into the same folder.
+2. Compare the sum. On Windows, in PowerShell, run `Get-FileHash` on the archive and check that the
+   value equals the one on that file's line of `SHA256SUMS` (upper or lower case does not matter):
+
+   ```powershell
+   Get-FileHash .\klobuk-v<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+   Get-Content .\SHA256SUMS
+   ```
+
+   On Linux, this must print `OK` for the archive:
+
+   ```bash
+   sha256sum --check --ignore-missing SHA256SUMS
+   ```
+
+   If the sum differs, delete the archive and download it again.
+3. Unpack it into a folder of its own that stays, for example `C:\Tools\klobuk` (Explorer: **Extract
+   All**) or `~/.local/opt/klobuk` (`mkdir -p` it, then `tar -xzf <archive> -C` it).
+4. Add that folder to `PATH`. On Windows: search the Start menu for "Edit environment variables for
+   your account", select `Path`, **Edit**, **New**, and enter the folder. On Linux, add
+   `export PATH="$HOME/.local/opt/klobuk:$PATH"` to `~/.profile`, then sign in again.
+5. Open a new terminal and check:
+
+   ```bash
+   klobuk --version
+   ```
+
+The programs are not code signed, so Windows may warn that the publisher is unknown ("Windows
+protected your PC"). After the sum matched, select **More info**, then **Run anyway**.
+
+To update, unpack the newer archive over the old one while no klobuk process is running.
+
+#### Install with cargo
+
+This builds klobuk on your computer. It needs Rust 1.89 or newer (`cargo`) and, on Windows, the
+Visual Studio C++ tools:
 
 ```bash
 cargo install klobuk
@@ -1190,7 +1240,17 @@ through it prints "skipping" when the program is missing.
 ### Releasing
 
 A pushed `v*` tag publishes the five crates to crates.io (`.github/workflows/release.yml`), with no
-stored token.
+stored token, and then creates the GitHub release of the tag with the ready-to-run programs.
+
+To try the build of those programs before any tag, start `binaries.yml` by hand once it is on `main`
+(or with **Run workflow** in the Actions tab). It publishes nothing; the archives and `SHA256SUMS`
+are in the run's `release-files` artifact:
+
+```bash
+gh workflow run binaries.yml --ref main
+gh run list --workflow binaries.yml --limit 1    # the run id
+gh run download <run-id> --name release-files --dir trial
+```
 
 1. Bump the version in the root `Cargo.toml`: `[workspace.package]` and the four `klobuk-*` entries
    in `[workspace.dependencies]`; commit the updated `Cargo.lock` too. While the major version is 0,
@@ -1208,9 +1268,13 @@ stored token.
 3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. In Windows
    PowerShell 5.1, which has no `&&`: `git tag v0.1.2; if ($LASTEXITCODE -eq 0) { git push origin v0.1.2 }`.
 4. The run checks that the tag equals the workspace version, runs the gates on Windows and
-   Linux, the dependency audit and the semver check, then waits for a required reviewer of the
-   `release` environment: approve it in the Actions tab. A failed audit or semver check stops the run
-   before that approval.
+   Linux, the dependency audit and the semver check, builds the archives (the `binaries` job), then
+   waits for a required reviewer of the `release` environment: approve it in the Actions tab. A failed
+   audit, semver check or build stops the run before that approval.
+5. After `publish`, the `github-release` job creates the GitHub release with the archives and
+   `SHA256SUMS`; only that job may write to the repository. If it fails, the crates are already on
+   crates.io and stay there: choose **Re-run failed jobs**, not **Re-run all jobs** (which would try
+   to publish the same version again). On a release that already exists it replaces the files.
 
 ## Security
 
