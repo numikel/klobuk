@@ -161,6 +161,12 @@ pub const RUN_VERIFIED: &str = "run.verified";
 /// Event for a sent-back worker that was found idle with new commits and no `klobuk issue finish`.
 const AUTO_FINISHED: &str = "run.auto_finished";
 
+/// Event for a finished run that a reply of the owner reopened; its payload has the branch `head`.
+const REPLY_REOPENED: &str = "run.reply_reopened";
+
+/// Why a reopened run is `stalled` after its worker ended the turn without `klobuk issue finish`.
+const LEFT_UNFINISHED: &str = "the worker ended its turn without finishing";
+
 /// What a worker is sent back to fix beyond a reviewer's findings. Both count against `gate.max_rounds`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fix {
@@ -3717,7 +3723,7 @@ impl<'a> Worker<'a> {
         if !run.state.is_terminal() {
             run = self.guarded(run)?.0;
         }
-        self.send_text(&run, text)?;
+        self.send_text(&run, text, &[])?;
         self.told(&run)?;
         self.unblock(&run)
     }
@@ -3734,7 +3740,8 @@ impl<'a> Worker<'a> {
         if self.answer_held(&run, text)? {
             return Ok(run);
         }
-        if !run.state.is_terminal() {
+        let back = self.goes_back(&run)?;
+        if back || !run.state.is_terminal() {
             run = self.guarded(run)?.0;
         }
         // both read before the text goes out: a send takes a while, and the loop looks meanwhile
@@ -3743,10 +3750,94 @@ impl<'a> Worker<'a> {
         if let Some(done) = self.reply_on_tab(&run, asked.as_ref(), waiting, text, wait)? {
             return Ok(done);
         }
-        self.send_text(&run, text)?;
+        // a worker sent back is waited for until it works: the loop must not find it still idle
+        let until: &[AgentState] = if back { &[AgentState::Working] } else { &[] };
+        self.send_text(&run, text, until)?;
         self.told(&run)?;
         self.settle_answer(&run, asked.as_ref(), waiting, text)?;
+        if back {
+            return self.reopen_for_reply(&run);
+        }
         self.unblock(&run)
+    }
+
+    /// Whether a reply to `run` sends its worker back to work: the run is over and the issue still
+    /// open. A conflict while the branch is in the merge queue, where new work would run into the merge.
+    fn goes_back(&self, run: &Run) -> Result<bool, AppError> {
+        if !matches!(run.state, RunState::Succeeded | RunState::Failed) {
+            return Ok(false);
+        }
+        let open = self.ctx.store.get_issue(&run.issue_id)?.is_some_and(|i| {
+            i.kind != IssueType::Review && !matches!(i.status, Status::Done | Status::Cancelled)
+        });
+        if !open {
+            return Ok(false);
+        }
+        let in_queue = self.ctx.store.merge_queue()?.into_iter().find(|m| {
+            m.issue_id == run.issue_id
+                && !matches!(
+                    m.state,
+                    MergeState::Merged | MergeState::Failed | MergeState::Blocked | MergeState::Skipped
+                )
+        });
+        if let Some(item) = in_queue {
+            return Err(AppError::conflict(format!(
+                "not delivered: the branch of {id} is in the merge queue (#{n} is {state}); take it out \
+                 with `klobuk merge skip {id}`, then reply again",
+                id = run.issue_id,
+                n = item.id,
+                state = item.state
+            )));
+        }
+        Ok(true)
+    }
+
+    fn reopen_for_reply(&self, run: &Run) -> Result<Run, AppError> {
+        let run = self.reopen(run, "resumed by a reply")?;
+        self.ctx
+            .store
+            .set_status(&run.issue_id, Status::InProgress, LANE_HUMAN)?;
+        let head = self.vcs.head(&self.ctx.root.join(&run.worktree)).ok();
+        self.run_event(REPLY_REOPENED, &run, json!({ "head": head }))?;
+        Ok(run)
+    }
+
+    /// A worker that was sent back and ended its turn without finishing, asking or committing anything
+    /// to verify: nobody is on it any more, so its run is `stalled`.
+    fn stall_if_left(
+        &self,
+        run: &Run,
+        issue: &Issue,
+        handle: &AgentHandle,
+    ) -> Result<Option<Transition>, AppError> {
+        // every reopened run has an exit reason: one without costs no event scan
+        if issue.status != Status::InProgress || run.exit_reason.is_none() {
+            return Ok(None);
+        }
+        let reopened = events_of(
+            self.ctx,
+            &run.issue_id,
+            &[SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED],
+        )?
+        .iter()
+        .any(|e| e.run_id.as_ref() == Some(&run.id));
+        let comments = self.ctx.store.comments(&run.issue_id)?;
+        if !reopened || !crate::tui::snapshot::unanswered_questions(&comments).is_empty() {
+            return Ok(None);
+        }
+        // the API error resend is still on it
+        let screen = self.rt.read(handle, API_PANE_LINES).unwrap_or_default();
+        if api_error_ending(&screen).is_some() {
+            return Ok(None);
+        }
+        self.set_state(run, RunState::Stalled, Some(LEFT_UNFINISHED.into()))?;
+        Ok(Some(Transition {
+            run_id: run.id.clone(),
+            issue_id: run.issue_id.clone(),
+            from: run.state,
+            to: RunState::Stalled,
+            detail: LEFT_UNFINISHED.into(),
+        }))
     }
 
     /// The comment a reply answers because the worker stopped with it: the loop has marked the wait, or
@@ -3843,7 +3934,7 @@ impl<'a> Worker<'a> {
         )))
     }
 
-    fn send_text(&self, run: &Run, text: &str) -> Result<(), AppError> {
+    fn send_text(&self, run: &Run, text: &str, until: &[AgentState]) -> Result<(), AppError> {
         self.refuse_while_held(run)?;
         let h = Self::handle(run)?;
         // a prompt typed into a dialog would pick an option
@@ -3860,7 +3951,7 @@ impl<'a> Worker<'a> {
         }
         match self
             .rt
-            .prompt(&h, text, &[], self.ctx.config.worker.prompt_timeout_ms)
+            .prompt(&h, text, until, self.ctx.config.worker.prompt_timeout_ms)
         {
             Ok(_) | Err(RuntimeError::Timeout(_)) | Err(RuntimeError::Stalled(_)) => {}
             Err(e) => return Err(not_delivered(&run.issue_id, e)),
@@ -3935,6 +4026,7 @@ impl<'a> Worker<'a> {
             }
         }
         self.ctx.store.mark_read(LANE_HUMAN, &run.issue_id)?;
+        self.ctx.store.resolve_blockers(&run.issue_id)?;
         Ok(())
     }
 
@@ -4165,7 +4257,8 @@ impl<'a> Worker<'a> {
         if !crate::tui::snapshot::unanswered_questions(&comments).is_empty() {
             return Ok(None);
         }
-        let Some(sent) = sent_back_events(self.ctx, &run.issue_id)?.pop() else {
+        let kinds = [SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED];
+        let Some(sent) = events_of(self.ctx, &run.issue_id, &kinds)?.pop() else {
             return Ok(None);
         };
         let Some(was) = sent.payload["head"]
@@ -4488,7 +4581,7 @@ impl<'a> Worker<'a> {
         if !run.state.is_terminal() {
             run = self.guarded(run)?.0;
         }
-        self.send_text(&run, &text)?;
+        self.send_text(&run, &text, &[])?;
         self.told(&run)?;
         self.unblock(&run)
     }
@@ -4666,7 +4759,10 @@ impl<'a> Worker<'a> {
                     )?;
                 }
                 AgentState::Idle | AgentState::Done if run.state == RunState::Working => {
-                    transitions.extend(self.recover_api_error(run, &handle)?);
+                    match self.recover_api_error(run, &handle)? {
+                        Some(t) => transitions.push(t),
+                        None => transitions.extend(self.stall_if_left(run, &issue, &handle)?),
+                    }
                 }
                 _ => {}
             }
@@ -4979,6 +5075,7 @@ impl<'a> Worker<'a> {
             RunState::Working,
             Some("resumed after the owner answered".into()),
         )?;
+        self.ctx.store.resolve_blockers(&run.issue_id)?;
         Ok(true)
     }
 
@@ -7010,6 +7107,174 @@ mod tests {
     fn comment_by_id(fx: &Fx, id: i64) -> Comment {
         let comments = fx.ctx.store.comments(&fx.issue.id).unwrap();
         comments.into_iter().find(|c| c.id == id).unwrap()
+    }
+
+    // ---- a reply to a worker whose run is over ----
+
+    /// What NEEDS YOU, the header and the reminders would list.
+    fn listed(fx: &Fx) -> Vec<klobuk_core::remind::WaitKind> {
+        let now = OffsetDateTime::now_utc();
+        let waits = crate::commands::remind::collect(&fx.ctx, &Default::default(), now).unwrap();
+        waits.into_iter().map(|w| w.kind).collect()
+    }
+
+    /// The fixture after the screenshot: the run is over, its worker idle in the pane, the merge item
+    /// failed and the queue's BLOCKER open.
+    fn over(fx: &Fx, state: RunState) -> Comment {
+        run_in(fx, state);
+        let status = match state {
+            RunState::Failed => Status::Blocked,
+            _ => Status::InProgress,
+        };
+        fx.ctx
+            .store
+            .set_status(&fx.issue.id, status, LANE_ORCHESTRATOR)
+            .unwrap();
+        let item = fx
+            .ctx
+            .store
+            .enqueue_merge(&fx.issue.id, Some(&fx.run.id), "feat/asf-1")
+            .unwrap();
+        move_item(fx, item.id, MergeState::Failed);
+        say(
+            fx,
+            LANE_ORCHESTRATOR,
+            CommentType::Blocker,
+            "review rounds are used up",
+        )
+    }
+
+    fn move_item(fx: &Fx, item: i64, state: MergeState) {
+        let patch = MergePatch {
+            state: Some(state),
+            ..MergePatch::default()
+        };
+        fx.ctx.store.update_merge(item, &patch).unwrap();
+    }
+
+    fn agent_is(fx: &Fx, state: &str) {
+        FakeRuntime::new(fake_path(fx))
+            .script(json!({ "info": [{ "state": state }] }))
+            .unwrap();
+    }
+
+    fn typed(fx: &Fx, text: &str) -> bool {
+        let log = FakeRuntime::new(fake_path(fx)).log();
+        log.iter()
+            .any(|e| e.op == "prompt" && e.args["text"].as_str() == Some(text))
+    }
+
+    #[test]
+    fn a_reply_to_a_finished_worker_shows_it_working_until_it_finishes_or_stops() {
+        use klobuk_core::remind::WaitKind;
+        for over_as in [RunState::Succeeded, RunState::Failed] {
+            for finishes in [true, false] {
+                let fx = fixture();
+                let blocker = over(&fx, over_as);
+                assert!(!listed(&fx).is_empty(), "{over_as}: it waits for the owner");
+
+                let run = worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+
+                assert_eq!(run.state, RunState::Working, "{over_as}");
+                let issue = fx.ctx.store.get_issue(&fx.issue.id).unwrap().unwrap();
+                assert_eq!(issue.status, Status::InProgress, "{over_as}");
+                assert!(comment_by_id(&fx, blocker.id).resolved_at.is_some(), "{over_as}");
+                agent_is(&fx, "working");
+                tick_watch(&fx);
+                assert_eq!(now_run(&fx).state, RunState::Working, "{over_as}");
+                assert_eq!(listed(&fx), [], "{over_as}: it works");
+
+                if finishes {
+                    // what `klobuk issue finish` writes
+                    fx.ctx
+                        .store
+                        .set_status(&fx.issue.id, Status::InReview, LANE_ORCHESTRATOR)
+                        .unwrap();
+                    let patch = RunPatch {
+                        state: Some(RunState::Finishing),
+                        ..RunPatch::default()
+                    };
+                    fx.ctx.store.update_run(&fx.run.id, &patch).unwrap();
+                    assert_eq!(listed(&fx), [], "{over_as}: it is verified");
+                } else {
+                    agent_is(&fx, "idle");
+                    tick_watch(&fx);
+                    let run = now_run(&fx);
+                    assert_eq!(run.state, RunState::Stalled, "{over_as}");
+                    assert_eq!(
+                        run.exit_reason.as_deref(),
+                        Some("the worker ended its turn without finishing"),
+                        "{over_as}"
+                    );
+                    assert!(
+                        listed(&fx).contains(&WaitKind::RunStalled),
+                        "{over_as}: {:?}",
+                        listed(&fx)
+                    );
+                    // it goes on by itself, and `a` reaches it
+                    agent_is(&fx, "working");
+                    tick_watch(&fx);
+                    assert_eq!(now_run(&fx).state, RunState::Working, "{over_as}");
+                    assert_eq!(listed(&fx), [], "{over_as}");
+                    agent_is(&fx, "idle");
+                    tick_watch(&fx);
+                    let run = worker(&fx).reply(&fx.issue.id, "finish it").unwrap();
+                    assert_eq!(run.state, RunState::Working, "{over_as}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_is_refused_while_the_branch_is_in_the_merge_queue() {
+        for state in [
+            MergeState::Queued,
+            MergeState::Rebasing,
+            MergeState::Gating,
+            MergeState::Reviewing,
+            MergeState::PrOpen,
+            MergeState::Merging,
+        ] {
+            let fx = fixture();
+            over(&fx, RunState::Succeeded);
+            let item = fx.ctx.store.merge_queue().unwrap().remove(0);
+            move_item(&fx, item.id, state);
+
+            let e = worker(&fx).reply(&fx.issue.id, "go on").unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::Conflict, "{state}");
+            assert!(
+                e.message.contains("klobuk merge skip asf-1"),
+                "{state}: {}",
+                e.message
+            );
+            assert!(!typed(&fx, "go on"), "{state}: nothing is typed");
+            assert_eq!(now_run(&fx).state, RunState::Succeeded, "{state}");
+
+            // the way out the message names
+            move_item(&fx, item.id, MergeState::Skipped);
+            let run = worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+            assert_eq!(run.state, RunState::Working, "{state}");
+        }
+    }
+
+    #[test]
+    fn an_idle_worker_that_was_never_sent_back_is_not_stalled_by_its_idle_pane() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+    }
+
+    #[test]
+    fn a_reopened_worker_that_asked_waits_with_its_question_not_stalled() {
+        let fx = fixture();
+        over(&fx, RunState::Succeeded);
+        worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+        say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+        agent_is(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Blocked);
     }
 
     #[test]
