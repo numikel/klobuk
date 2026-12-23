@@ -533,12 +533,14 @@ fn telemetry_check(ctx: &Ctx) -> Check {
     }
 }
 
-fn telemetry_detail(targets: &Targets, last: (Option<String>, Option<String>)) -> (bool, String) {
+fn telemetry_detail(targets: &Targets, last: [Option<String>; 3]) -> (bool, String) {
+    let [logs, metrics, traces] = last;
     let mut sent = Vec::new();
     let mut off = Vec::new();
     for (kind, host, at) in [
-        ("logs", &targets.logs, last.0),
-        ("metrics", &targets.metrics, last.1),
+        ("logs", &targets.logs, logs),
+        ("metrics", &targets.metrics, metrics),
+        ("traces", &targets.traces, traces),
     ] {
         match host {
             Some(host) => {
@@ -556,7 +558,7 @@ fn telemetry_detail(targets: &Targets, last: (Option<String>, Option<String>)) -
         format!("on: {}", sent.join(", "))
     };
     if sent.is_empty() && targets.problems.is_empty() {
-        detail.push_str(": no OTEL_EXPORTER_OTLP_* variable names an address for logs or metrics");
+        detail.push_str(": no OTEL_EXPORTER_OTLP_* variable names an address for logs, metrics or traces");
     } else if !sent.is_empty() {
         for kind in off {
             detail.push_str(&format!("; {kind} are off"));

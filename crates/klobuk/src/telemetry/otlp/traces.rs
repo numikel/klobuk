@@ -52,6 +52,8 @@ pub(super) struct Sender {
     abandoned: Arc<AtomicBool>,
     costs_file: PathBuf,
     costs: Costs,
+    /// Tells the sessions of one repository from those of another with the same issue prefix.
+    repository: String,
 }
 
 impl Sender {
@@ -59,6 +61,7 @@ impl Sender {
         resource: &Resource,
         outcome: Outcome,
         costs_file: PathBuf,
+        repository: String,
         abandoned: Arc<AtomicBool>,
     ) -> Result<Sender, ()> {
         let mut exporter = SpanExporter::builder()
@@ -77,6 +80,7 @@ impl Sender {
             abandoned,
             costs_file,
             costs,
+            repository,
         })
     }
 
@@ -101,6 +105,7 @@ impl Sender {
             models,
             filter,
             costs: &mut self.costs,
+            repository: &self.repository,
             spans: Vec::new(),
         };
         for e in page.iter().filter(|e| ends_something(e)) {
@@ -154,8 +159,12 @@ fn leaves_the_queue(e: &Event) -> bool {
 }
 
 fn ends_something(e: &Event) -> bool {
-    let kinds = [RUN_LOST, "validation.recorded", "run.created"];
-    run_ends(e) || leaves_the_queue(e) || kinds.contains(&e.kind.as_str())
+    match e.kind.as_str() {
+        // only a later attempt can end an earlier one
+        "run.created" => e.payload["attempt"].as_i64() > Some(1),
+        RUN_LOST | "validation.recorded" => true,
+        _ => run_ends(e) || leaves_the_queue(e),
+    }
 }
 
 fn history(store: &SqliteStore) -> Result<Vec<Event>, StoreError> {
@@ -208,6 +217,7 @@ struct Build<'a> {
     models: &'a Models,
     filter: Option<&'a Filter>,
     costs: &'a mut Costs,
+    repository: &'a str,
     spans: Vec<SpanData>,
 }
 
@@ -289,7 +299,7 @@ impl<'a> Build<'a> {
             start_time: SystemTime::from(from),
             end_time: SystemTime::from(until.max(from)),
             attributes: vec![
-                KeyValue::new("session.id", issue.clone()),
+                KeyValue::new("session.id", format!("{}/{issue}", self.repository)),
                 KeyValue::new("langfuse.trace.name", format!("{issue} run {}", run.attempt)),
                 KeyValue::new("klobuk.issue", issue),
                 KeyValue::new("klobuk.run", run.id.clone()),

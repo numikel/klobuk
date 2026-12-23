@@ -36,17 +36,20 @@ const CONTENT: &[(&str, &[&str])] = &[
     ("run.verified", &["gates"]),
 ];
 
-pub(super) fn resource(root: &Path) -> Resource {
-    let repository = root
-        .file_name()
+/// The name of the repository's directory.
+pub(super) fn repository(root: &Path) -> String {
+    root.file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub(super) fn resource(root: &Path) -> Resource {
     Resource::builder()
         .with_service_name("klobuk")
         .with_attributes([
             KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
             KeyValue::new("service.instance.id", uuid::Uuid::new_v4().to_string()),
-            KeyValue::new("vcs.repository.name", repository),
+            KeyValue::new("vcs.repository.name", repository(root)),
         ])
         .build()
 }

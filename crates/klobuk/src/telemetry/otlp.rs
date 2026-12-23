@@ -130,11 +130,11 @@ fn protocol(signal: &str) -> Protocol {
     }
 }
 
-/// When the receiver last took logs and metrics, as RFC 3339 times.
-pub fn last_sent(root: &Path) -> (Option<String>, Option<String>) {
+/// When the receiver last took logs, metrics and traces, as RFC 3339 times.
+pub fn last_sent(root: &Path) -> [Option<String>; 3] {
     let status = read_status(&root.join(STATUS_FILE));
     let at = |kind: &str| status.get(kind).and_then(Value::as_str).map(str::to_string);
-    (at("logs"), at("metrics"))
+    [at("logs"), at("metrics"), at("traces")]
 }
 
 fn read_status(path: &Path) -> Map<String, Value> {
@@ -174,7 +174,7 @@ impl Outcome {
             }
             return;
         }
-        // the lock keeps the two kinds from overwriting each other's time
+        // the lock keeps the kinds from overwriting each other's time
         if let Ok(path) = self.status.lock() {
             let mut status = read_status(&path);
             status.insert(self.kind.into(), super::now().into());
@@ -432,7 +432,8 @@ fn send(
     let mut traces = traces.and_then(|(follower, host)| {
         let outcome = Outcome::new("traces", &host, &status);
         let costs = root.join(TRACED_COSTS_FILE);
-        match traces::Sender::new(&resource, outcome, costs, abandoned.clone()) {
+        let repository = records::repository(root);
+        match traces::Sender::new(&resource, outcome, costs, repository, abandoned.clone()) {
             Ok(sender) => Some((follower, sender)),
             Err(()) => {
                 super::warn("klobuk serve: telemetry: cannot set up the export of traces");

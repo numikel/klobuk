@@ -510,7 +510,7 @@ each goes to and when the receiver last took it.
   merge queue when it is over. The root is sent when the run is merged, skipped, failed, aborted or
   replaced by a new attempt (`klobuk.run.outcome`), so a run that is still going has none. The ids come
   from the run and its events: a restarted loop adds to the same trace. Every span has `session.id`,
-  the issue. `work` and `review` also have `gen_ai.request.model`, the model of the config at the time
+  the name of the repository's directory and the issue (`my-project/asf-12`). `work` and `review` also have `gen_ai.request.model`, the model of the config at the time
   of sending (none for `work` when `[worker] model` is unset), and `gen_ai.usage.cost` in USD; a
   loop that reads two ends of a run at once puts its whole cost on the work before the first.
 - Every record has `service.name=klobuk`, `service.version`, `service.instance.id` (new at each start)

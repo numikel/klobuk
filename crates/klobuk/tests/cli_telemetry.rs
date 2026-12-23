@@ -1324,7 +1324,8 @@ fn a_run_that_is_sent_back_and_reviewed_twice_is_one_trace_in_order() {
     for s in &spans {
         assert_eq!(s["traceId"], root["traceId"], "{s}");
         let a = attributes(s);
-        assert_eq!(a["session.id"], story.task.as_str(), "{s}");
+        let repository = r.path().file_name().unwrap().to_string_lossy();
+        assert_eq!(a["session.id"], format!("{repository}/{}", story.task), "{s}");
         assert_eq!(a["klobuk.issue"], story.task.as_str(), "{s}");
         assert_eq!(a["klobuk.run"], run, "{s}");
         assert_eq!(a["klobuk.run.attempt"], "1", "{s}");

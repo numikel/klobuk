@@ -1248,8 +1248,15 @@ fn doctor_says_where_telemetry_goes_and_when_it_last_worked_and_never_the_key() 
     assert_eq!(
         row(&[traces]),
         (
+            true,
+            "on: traces to collector.example:4318 (nothing sent yet); logs are off; metrics are off".into()
+        )
+    );
+    assert_eq!(
+        row(&[]),
+        (
             false,
-            "on, but nothing is sent: no OTEL_EXPORTER_OTLP_* variable names an address for logs or metrics"
+            "on, but nothing is sent: no OTEL_EXPORTER_OTLP_* variable names an address for logs, metrics or traces"
                 .into()
         )
     );
@@ -1257,21 +1264,22 @@ fn doctor_says_where_telemetry_goes_and_when_it_last_worked_and_never_the_key() 
         row(&[address]),
         (
             true,
-            "on: logs to collector.example:4318 (nothing sent yet), metrics to collector.example:4318 (nothing sent yet)"
+            "on: logs to collector.example:4318 (nothing sent yet), metrics to collector.example:4318 (nothing sent yet), traces to collector.example:4318 (nothing sent yet)"
                 .into()
         )
     );
     std::fs::create_dir_all(r.path().join(".factory/runs")).unwrap();
     std::fs::write(
         r.path().join(".factory/runs/telemetry.json"),
-        r#"{"metrics":"2026-01-15T14:03:07Z"}"#,
+        r#"{"metrics":"2026-01-15T14:03:07Z","traces":"2026-01-15T14:04:09Z"}"#,
     )
     .unwrap();
     assert_eq!(
         row(&[address, ("OTEL_LOGS_EXPORTER", "none")]),
         (
             true,
-            "on: metrics to collector.example:4318 (last sent 2026-01-15T14:03:07Z); logs are off".into()
+            "on: metrics to collector.example:4318 (last sent 2026-01-15T14:03:07Z), traces to collector.example:4318 (last sent 2026-01-15T14:04:09Z); logs are off"
+                .into()
         )
     );
     let (ok, detail) = row(&[address, ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc")]);
