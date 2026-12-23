@@ -688,11 +688,13 @@ Below a finding a `Read:` or `Failing:` line ticks only when it is a plain list 
 ranges, so that a wrapped line of prose stays part of its finding. Under
 `changes:` a `Ran:`, `Read:` or `Failing:` line written as a bullet is a finding: it ticks nothing and
 is shown in the same way.
-When the loop reads the verdict it saves the result with the issue (round, time, reviewer run) and
-writes `checklist.md` next to the kept brief. `klobuk issue show` and the details in the Board view
-mark each criterion `[x]` confirmed, `[!]` failing, `[-]` not run or `[ ]` unsettled, with the
-command or the reason under it. A later round replaces the result, and a criterion whose text you
-edit starts unchecked. The ticks are only shown: no approve or merge is refused because of them.
+When the loop reads the verdict it saves the result (round, time, reviewer run) with the reviewed
+issue and with the review issue of that round, and writes `checklist.md` next to the kept brief.
+`klobuk issue show` and the details in the Board view of either issue mark each criterion `[x]`
+confirmed, `[!]` failing, `[-]` not run or `[ ]` unsettled, with the command or the reason under it.
+On the reviewed issue a later round replaces the result, while each review issue keeps that of its
+own round. A criterion of the reviewed issue whose text you edit starts unchecked there. The ticks
+are only shown: no approve or merge is refused because of them.
 
 The review brief is kept under `.factory/runs/<review-run-id>/brief.md` in the repository, next to the
 reports, because the review worktree is removed after the merge. Briefs and send-back files call
