@@ -70,6 +70,7 @@ use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::keep_awake::{self, agent_at_work, loop_goes_on, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
+use crate::update_check;
 use crate::usage_probe::Probe;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
 use crate::worker::{answer_on_its_way, finished_again};
@@ -1336,6 +1337,8 @@ fn serve_loop(
             eprintln!("klobuk serve: {warning}");
         }
         hb.set_limits(&ctx.config, a);
+        // on a thread of its own: GitHub never holds up a tick
+        update_check::look_in_background(ctx.config.updates.check);
         let ticked = tick(
             ctx,
             a.dispatch,

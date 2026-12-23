@@ -45,6 +45,7 @@ use crate::commands::config::{log_change, value_of};
 use crate::commands::serve::{request_loop_stop, start_loop};
 use crate::ctx::{Ctx, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
+use crate::update_check;
 use crate::worker::Worker;
 use app::{Action, App, View};
 use snapshot::{config_rows, load_detail, load_snapshot, read_config_text, RuntimeState};
@@ -652,6 +653,8 @@ fn event_loop(
             last_agents -= AGENT_REFRESH;
         }
         if last_store.elapsed() >= STORE_REFRESH {
+            // on a thread of its own; `tui --once` never comes here and so never asks
+            update_check::look_in_background(app.snap.updates_check);
             let with_agents = last_agents.elapsed() >= AGENT_REFRESH;
             let rt = if with_agents {
                 Some(worker.rt.as_ref())

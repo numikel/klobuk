@@ -1140,3 +1140,61 @@ fn doctor_lists_a_folder_under_worktrees_that_git_does_not_know() {
         "{d}"
     );
 }
+
+const NEWER: &str = "new release 99.0.0: https://github.com/numikel/klobuk/releases/tag/v99.0.0";
+
+#[test]
+fn doctor_names_a_newer_release_asking_once_a_day_and_not_at_all_when_turned_off() {
+    let r = Repo::initialised();
+    let (url, requests) = common::release_server("v99.0.0");
+    let doctor = |args: &[&str]| {
+        let out = r
+            .klobuk()
+            .args(["repo", "doctor"])
+            .args(args)
+            .env(common::ENV_UPDATE_URL, &url)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "a newer release never fails doctor");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = doctor(&[]);
+    assert!(text.contains(&format!("warn update     {NEWER}\n")), "{text}");
+    let v: serde_json::Value = serde_json::from_str(&doctor(&["--json"])).unwrap();
+    let c = check(&v["result"], "update");
+    assert_eq!(
+        (c["ok"].clone(), c["required"].clone(), c["detail"].clone()),
+        (false.into(), false.into(), NEWER.into())
+    );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    r.set_config("updates.check", "false");
+    std::fs::remove_file(r.path().join("update-check.json")).unwrap();
+    let text = doctor(&[]);
+    assert!(!text.contains("update"), "{text}");
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn doctor_says_nothing_about_the_same_release_an_older_one_or_no_answer() {
+    let same = format!("v{}", env!("CARGO_PKG_VERSION"));
+    // nothing listens on port 9 of this machine
+    let unreachable = "http://127.0.0.1:9/latest".to_string();
+    for url in [
+        common::release_server(&same).0,
+        common::release_server("v0.0.1").0,
+        unreachable,
+    ] {
+        let r = Repo::initialised();
+        let out = r
+            .klobuk()
+            .args(["repo", "doctor"])
+            .env(common::ENV_UPDATE_URL, url)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.contains("update") && !text.contains("release"), "{text}");
+        assert!(r.path().join("update-check.json").exists(), "the look was made");
+    }
+}

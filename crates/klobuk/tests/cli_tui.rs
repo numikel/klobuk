@@ -805,3 +805,30 @@ fn tui_without_the_flag_starts_nothing() {
     assert!(res.get("loop").is_none(), "{res}");
     assert!(runtime_calls(&repo).iter().all(|(op, _)| op != "open_workspace"));
 }
+
+#[test]
+fn tui_once_shows_the_newer_release_found_earlier_and_never_asks_itself() {
+    let repo = fake_repo();
+    live_loop(&repo);
+    let (url, requests) = common::release_server("v99.0.0");
+    let frame = || {
+        let out = repo
+            .klobuk()
+            .args(["tui", "--once"])
+            .env(common::ENV_UPDATE_URL, &url)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(!frame().contains("new release"));
+    common::found_release(repo.path(), "99.0.0");
+    let text = frame();
+    assert!(
+        text.contains("new release 99.0.0: https://github.com/numikel/klobuk/releases/tag/v99.0.0"),
+        "{text}"
+    );
+    repo.set_config("updates.check", "false");
+    assert!(!frame().contains("new release"));
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

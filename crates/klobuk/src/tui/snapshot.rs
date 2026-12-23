@@ -27,6 +27,7 @@ use crate::commands::remind::{one_wait_per_ask, owner_asks, waiting_runs, Ask};
 use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
+use crate::update_check::{self, Newer};
 use crate::usage_probe::last_failure;
 use crate::worker::{answer_on_its_way, closed_dialog_ids, held_questions, reverifying, PERMISSION_PROMPT};
 use crate::worker::{
@@ -214,6 +215,10 @@ pub struct Snapshot {
     /// Tracked files of the main checkout with uncommitted changes; `None` when a merge cannot trip
     /// over any.
     pub uncommitted: Option<Uncommitted>,
+    /// `[updates] check`: whether the TUI looks for a newer release.
+    pub updates_check: bool,
+    /// The newer release an earlier look found.
+    pub update: Option<Newer>,
 }
 
 /// The loop as [`serve_pulse::liveness`] sees it, with the mode its restart command is shown in and what
@@ -1438,6 +1443,8 @@ pub fn load_snapshot(
         unix,
     );
     let mut snap = Snapshot {
+        updates_check: cfg.updates.check,
+        update: update_check::found(cfg.updates.check),
         held,
         closed_dialogs,
         restarted,

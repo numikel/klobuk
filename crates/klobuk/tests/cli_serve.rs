@@ -3539,3 +3539,47 @@ fn a_session_stopped_on_a_limit_message_goes_on_after_a_manual_reset_only() {
     let text = prompts[sent]["text"].as_str().unwrap();
     assert!(text.starts_with("The usage limit has reset"), "{text}");
 }
+
+/// A loop with one task to dispatch, so it prints a first line, asking `url` for the latest release.
+fn serve_asking(repo: &Repo, url: &str) -> LiveServe {
+    fake_runtime_one_slot(repo);
+    repo.create_issue("greeting", &["--ready", "--scope", "src/**"]);
+    LiveServe::start_env(
+        repo,
+        &["serve", "--dispatch", "--interval", "1"],
+        &[(common::ENV_UPDATE_URL, url)],
+    )
+}
+
+/// The ticks in the pulse of the loop.
+fn pulse_ticks(repo: &Repo) -> u64 {
+    std::fs::read_to_string(repo.path().join(".factory/runs/serve.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|pulse| pulse["ticks"].as_u64())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_running_loop_asks_for_the_latest_release_once() {
+    let repo = Repo::initialised();
+    let (url, requests) = common::release_server("v99.0.0");
+    let mut live = serve_asking(&repo, &url);
+    let state = repo.path().join("update-check.json");
+    live.wait_until(|_| {
+        pulse_ticks(&repo) >= 4 && std::fs::read_to_string(&state).is_ok_and(|s| s.contains("99.0.0"))
+    });
+    live.stop();
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_loop_with_the_update_check_turned_off_asks_nothing() {
+    let repo = Repo::initialised();
+    repo.set_config("updates.check", "false");
+    let (url, requests) = common::release_server("v99.0.0");
+    let mut live = serve_asking(&repo, &url);
+    live.wait_until(|_| pulse_ticks(&repo) >= 4);
+    live.stop();
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

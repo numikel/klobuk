@@ -16,6 +16,8 @@ use tempfile::TempDir;
 pub const ENV_PRIVATE_FILE: &str = "KLOBUK_PRIVATE_FILE";
 /// The variable that names the program of the usage probe, or `off`.
 pub const ENV_PROBE: &str = "KLOBUK_USAGE_PROBE";
+/// The variable that names the address asked for the latest release, or `off`.
+pub const ENV_UPDATE_URL: &str = "KLOBUK_UPDATE_URL";
 
 /// What `repo init` adds to `.gitignore` and `.git/info/exclude` (a copy: the program is a binary
 /// crate; `cli_fixture.rs` compares the two).
@@ -315,6 +317,8 @@ pub fn klobuk_at(cwd: &Path, root: &Path) -> Command {
     c.env(ENV_PRIVATE_FILE, root.join("no-private-file.toml"));
     // `serve` must never ask the real `claude` for the account's limits
     c.env(ENV_PROBE, "off");
+    // nor GitHub for the latest release
+    c.env(ENV_UPDATE_URL, "off");
     for account in ["USERNAME", "USER", "LOGNAME"] {
         c.env_remove(account);
     }
@@ -345,4 +349,43 @@ pub fn git(cwd: &Path, args: &[&str]) {
         st.success(),
         "a git call failed (see the source location of this panic for which one)"
     );
+}
+
+/// A local server in place of GitHub: every request is answered with the release `tag`. Returns the
+/// address for `ENV_UPDATE_URL` and the number of requests so far.
+pub fn release_server(tag: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{BufRead, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/latest", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = requests.clone();
+    let body = serde_json::json!({"tag_name": tag, "draft": false, "prerelease": false}).to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            while head.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, requests)
+}
+
+/// What an earlier look left for `klobuk` run by `klobuk_at(.., root)`: `version` is the latest release.
+pub fn found_release(root: &Path, version: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let state = serde_json::json!({"checked_at": now, "latest": version});
+    std::fs::write(root.join("update-check.json"), state.to_string()).unwrap();
 }

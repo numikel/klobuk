@@ -103,6 +103,7 @@ mod snapshot;
 mod state;
 mod status;
 mod uncommitted;
+mod update;
 mod waiting;
 
 fn id(s: &str) -> IssueId {

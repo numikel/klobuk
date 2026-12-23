@@ -26,6 +26,8 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const STATE_FILE: &str = "update-check.json";
 /// Locked while the state is read and written, never during the request.
 const LOCK_FILE: &str = "update-check.lock";
+/// For the request of `repo doctor`, which waits for it.
+pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(3);
 const INTERVAL_S: i64 = 86_400;
 /// For a whole request made in the background.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +53,11 @@ impl Newer {
     pub fn url(&self) -> String {
         format!("{RELEASE_PAGE}{}", self.version)
     }
+
+    /// The one line the TUI and `repo doctor` show.
+    pub fn line(&self) -> String {
+        format!("new release {}: {}", self.version, self.url())
+    }
 }
 
 /// Where the state is kept and what is asked.
@@ -74,8 +81,21 @@ pub fn source() -> Option<Source> {
 }
 
 /// Where the state is kept: next to the usage reading (so `KLOBUK_PRIVATE_FILE` moves it too).
-pub fn state_path() -> Option<PathBuf> {
+fn state_path() -> Option<PathBuf> {
     limits_path().map(|p| p.with_file_name(STATE_FILE))
+}
+
+/// The look of the loop and the TUI: nothing when `updates.check` is off.
+pub fn look_in_background(enabled: bool) {
+    if let Some(source) = source().filter(|_| enabled) {
+        // never waited for: a look cut off by the end of the program is made again a day later
+        drop(source.refresh_in_background());
+    }
+}
+
+/// The newer release an earlier look found; `None` when `updates.check` is off.
+pub fn found(enabled: bool) -> Option<Newer> {
+    state_path().filter(|_| enabled).and_then(|p| newer(&p))
 }
 
 fn now() -> i64 {

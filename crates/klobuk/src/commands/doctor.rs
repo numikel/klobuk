@@ -17,6 +17,7 @@ use crate::cli::Cli;
 use crate::ctx::{Ctx, Private, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, Rendered};
+use crate::update_check;
 
 #[derive(Serialize)]
 struct Check {
@@ -363,6 +364,21 @@ fn keep_awake_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// A newer release of klobuk, asked for here when the daily request is due. No row without one and
+/// none with `[updates] check = false`; advisory (`required: false`).
+fn update_row(ctx: &Ctx) -> Option<Check> {
+    let enabled = ctx.config.updates.check;
+    if let Some(source) = update_check::source().filter(|_| enabled) {
+        source.refresh(update_check::DOCTOR_TIMEOUT);
+    }
+    Some(Check {
+        name: "update",
+        ok: false,
+        required: false,
+        detail: update_check::found(enabled)?.line(),
+    })
+}
+
 /// Whether `program` starts from `root` the way the gate runner starts it: a path is taken from the
 /// repository root, a bare name is looked up in `path`. Nothing is run. On Windows only `.exe` is
 /// implied, so a `.cmd` or `.bat` script is found under its full name only.
@@ -546,6 +562,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(private_check());
     checks.push(loop_check(&ctx));
     checks.push(keep_awake_check(&ctx));
+    checks.extend(update_row(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);
     let report = Report { ok, checks };
     let mut text = String::new();

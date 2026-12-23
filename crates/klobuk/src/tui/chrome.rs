@@ -3,7 +3,7 @@
 //! area [`render`] hands it.
 //!
 //! Rows from the top: header, the usage limits or why the loop is paused, tabs, the banner (only while something needs the human and the view is
-//! not the Now view, which lists it itself), a rule, the view; from the bottom: a rule, then the hints.
+//! not the Now view, which lists it itself), a newer release of klobuk (only while one is known), a rule, the view; from the bottom: a rule, then the hints.
 
 use std::time::Duration;
 
@@ -292,6 +292,8 @@ struct Rows {
     banner: Option<Rect>,
     /// The banner about uncommitted files of the main checkout, a row of its own.
     uncommitted: Option<Rect>,
+    /// The newer release of klobuk, a row of its own.
+    update: Option<Rect>,
     /// The rule that closes the top chrome (under the banners, or under the tabs without one).
     top_rule: Rect,
     body: Rect,
@@ -300,9 +302,9 @@ struct Rows {
     footer: Rect,
 }
 
-fn split(area: Rect, limits: bool, banner: bool, uncommitted: bool) -> Rows {
-    let mut constraints =
-        vec![Constraint::Length(1); 2 + usize::from(limits) + usize::from(banner) + usize::from(uncommitted)];
+fn split(area: Rect, limits: bool, banner: bool, uncommitted: bool, update: bool) -> Rows {
+    let optional = [limits, banner, uncommitted, update].map(usize::from);
+    let mut constraints = vec![Constraint::Length(1); 2 + optional.iter().sum::<usize>()];
     constraints.extend([
         Constraint::Length(1),
         Constraint::Min(3),
@@ -318,6 +320,7 @@ fn split(area: Rect, limits: bool, banner: bool, uncommitted: bool) -> Rows {
         tabs: rows[tabs],
         banner: banner.then(|| rows[tabs + 1]),
         uncommitted: uncommitted.then(|| rows[tabs + 1 + usize::from(banner)]),
+        update: update.then(|| rows[n - 5]),
         top_rule: rows[n - 4],
         body: rows[n - 3],
         rule: rows[n - 2],
@@ -401,6 +404,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         second.is_some(),
         has_banner(&app.snap, app.view),
         uncommitted.is_some(),
+        app.snap.update.is_some(),
     );
     frame.render_widget(
         Paragraph::new(header_line(app, usize::from(area.width))),
@@ -422,6 +426,10 @@ pub fn render(frame: &mut Frame, app: &App) {
             Paragraph::new(uncommitted_banner(found, area.width as usize, &app.theme)),
             r,
         );
+    }
+    if let (Some(newer), Some(r)) = (&app.snap.update, rows.update) {
+        let line = trunc(&format!(" {}", newer.line()), area.width as usize);
+        frame.render_widget(Paragraph::new(Line::styled(line, app.theme.dim())), r);
     }
     frame.render_widget(rule(area.width, &app.theme), rows.top_rule);
     app.render_view(frame, rows.body);
