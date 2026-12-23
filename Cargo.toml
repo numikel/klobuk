@@ -34,6 +34,9 @@ uuid = { version = "1.29.3", features = ["v4"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 clap = { version = "4.6.10", features = ["derive"] }
 ratatui = "0.30"
+# the one HTTP client of the program: blocking, as the default client of opentelemetry-otlp; rustls with
+# the trust store of the system, so no TLS library has to be installed
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
 
 # dev
 tempfile = "3.27"

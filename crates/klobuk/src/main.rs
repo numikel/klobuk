@@ -5,6 +5,7 @@ mod git;
 mod keep_awake;
 mod output;
 mod tui;
+mod update_check;
 mod usage_probe;
 mod worker;
 
