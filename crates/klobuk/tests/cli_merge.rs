@@ -4491,3 +4491,116 @@ fn run_report_lists_review_briefs_next_to_the_reports() {
     assert_eq!(text.lines().count(), 2, "one line per file");
     assert!(text.lines().nth(1).unwrap().contains("review-brief"));
 }
+
+// ---- ticks on the review issue of a round (asf-359) --------------------------------------------
+
+fn criteria_of(f: &F, id: &str) -> serde_json::Value {
+    f.repo.ok(&["issue", "show", id])["issue"]["acceptance"].clone()
+}
+
+fn show_text_of(f: &F, id: &str) -> String {
+    let out = f.repo.klobuk().args(["issue", "show", id]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// No box is ticked and no round is named.
+fn assert_unticked(f: &F, id: &str) {
+    let saved = criteria_of(f, id);
+    assert!(
+        saved.as_array().unwrap().iter().all(|a| a.get("tick").is_none()),
+        "{saved}"
+    );
+    let text = show_text_of(f, id);
+    assert!(
+        text.contains("acceptance:\n  [ ] 1. greets\n  [ ] 2. exports\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn each_review_issue_keeps_the_ticks_of_its_own_round() {
+    let f = reviewing_criteria();
+    let first = review_id(&f);
+    assert_unticked(&f, &first);
+    lose_the_worker(&f);
+    decide_as(
+        &f,
+        &first,
+        "changes:\nRead: 1\nFailing: 2\nNot run: 3 (queue gate)\n- criterion 2: nothing is exported",
+    );
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let round1 = criteria_of(&f, &first);
+    assert_eq!(round1, criteria(&f), "both issues hold the same result");
+    assert_eq!(round1[1]["tick"]["kind"], "failing", "{round1}");
+    assert_eq!(round1[2]["tick"]["detail"], "queue gate", "{round1}");
+    assert_eq!(round1[0]["tick"]["round"], 1, "{round1}");
+
+    f.repo.ok(&["merge", "retry", &f.issue]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let second = review_id(&f);
+    assert_ne!(second, first);
+    assert_unticked(&f, &second);
+    decide_as(&f, &second, "approve\nRan: 2: cargo test export\nRead: 1");
+    f.repo.ok(&["merge", "tick", "--once"]);
+
+    let round2 = criteria_of(&f, &second);
+    assert_eq!(round2, criteria(&f), "both issues hold the same result");
+    assert_eq!(round2[1]["tick"]["round"], 2, "{round2}");
+    assert_eq!(criteria_of(&f, &first), round1, "round 1 was changed");
+    for (id, parts) in [
+        (
+            &first,
+            [
+                "acceptance (review round 1, ",
+                "  [!] 2. exports\n      failing\n",
+                "  [-] 3. gates pass\n      not run: queue gate\n",
+            ],
+        ),
+        (
+            &second,
+            [
+                "acceptance (review round 2, ",
+                "  [x] 2. exports\n      ran: cargo test export\n",
+                "  [ ] 3. gates pass\n",
+            ],
+        ),
+    ] {
+        let text = show_text_of(&f, id);
+        for part in parts {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_review_issue_without_a_readable_verdict_stays_unticked() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    decide_as(&f, &rid, "looks fine\nRead: 1");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    assert_unticked(&f, &rid);
+}
+
+#[test]
+fn the_command_saved_on_a_review_issue_is_redacted_in_the_export() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    decide_as(
+        &f,
+        &rid,
+        "approve\nRan: 2: cargo run -- export C:/Users/anna/notes",
+    );
+    f.repo.ok(&["merge", "tick", "--once"]);
+    f.repo.ok(&["export"]);
+    let export = std::fs::read_to_string(f.repo.path().join(".factory/issues.jsonl")).unwrap();
+    let id = format!(r#""id":"{rid}""#);
+    let line = export
+        .lines()
+        .find(|l| l.contains(r#""kind":"issue""#) && l.contains(&id))
+        .unwrap();
+    assert!(
+        line.contains("cargo run -- export ~/notes"),
+        "the review issue holds no redacted command"
+    );
+    assert!(!export.contains("Users/anna"), "a home path reached the export");
+}

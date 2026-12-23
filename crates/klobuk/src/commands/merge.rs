@@ -1658,11 +1658,12 @@ fn record_unread(
     Ok(())
 }
 
-/// Saves what the verdict `comment` settled for each criterion with the issue, and writes the
-/// checklist into the reviewer's kept folder. The numbers of a verdict refer to the list the reviewer
-/// was given, which the review issue holds: a criterion of `id` takes the result of the one with the
-/// same text there, and one that was edited or added since stays unchecked. Reading the same verdict
-/// again changes nothing.
+/// Saves what the verdict `comment` settled for each criterion with the issue and with the review
+/// issue of that round, and writes the checklist into the reviewer's kept folder. The numbers of a
+/// verdict refer to the list the reviewer was given, which the review issue holds: a criterion of
+/// `id` takes the result of the one with the same text there, and one that was edited or added since
+/// stays unchecked. A later round has a review issue of its own, so this one keeps its result.
+/// Reading the same verdict again changes nothing.
 fn record_ticks(ctx: &Ctx, id: &IssueId, comment: &Comment) -> Result<(), AppError> {
     let lane = comment.author.strip_prefix("agent:").unwrap_or(&comment.author);
     let Ok(rid) = lane.parse::<IssueId>() else {
@@ -1691,6 +1692,7 @@ fn record_ticks(ctx: &Ctx, id: &IssueId, comment: &Comment) -> Result<(), AppErr
         });
     }
     ctx.store.record_ticks(id, &reviewed)?;
+    ctx.store.record_ticks(&rid, &reviewed)?;
 
     let mut list = format!("# {id}: review round {round}, {}\n\n", comment.created_at);
     for (n, a) in (1..).zip(&reviewed) {

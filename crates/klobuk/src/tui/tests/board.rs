@@ -2009,3 +2009,56 @@ fn a_detail_longer_than_the_window_scrolls_with_page_down_and_up() {
     a.handle_key(code(KeyCode::Enter));
     assert_eq!(render_to_text(&a, 100, 20), top);
 }
+
+/// The acceptance block of the full detail of `shown`, the review asf-95 of asf-27 being done too.
+fn acceptance_of(shown: &str, reviewed: &[Acceptance], of_review: &[Acceptance]) -> Vec<String> {
+    let mut snap = round4();
+    let i = snap.issues.iter_mut().find(|i| i.id == id("asf-27")).unwrap();
+    i.status = Status::Done;
+    i.acceptance = reviewed.to_vec();
+    let mut r = review("asf-95", Status::Done);
+    r.parent_id = Some(id("asf-27"));
+    r.acceptance = of_review.to_vec();
+    snap.issues.push(r);
+    let mut a = board_app(snap);
+    board::select(&mut a.board, &a.snap, &id(shown));
+    a.handle_key(code(KeyCode::Enter));
+    render_to_text(&a, 100, 34)
+        .lines()
+        .map(|l| l.trim_matches(['│', ' ']).to_string())
+        .skip_while(|l| !l.starts_with("Acceptance"))
+        .take_while(|l| !l.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_detail_of_a_finished_review_shows_its_ticks_as_the_reviewed_issue_does() {
+    let ticked = [
+        criterion("exports notes", Some((CheckKind::Ran, Some("cargo test export")))),
+        criterion("rejects empty input", Some((CheckKind::Failing, None))),
+        criterion("gates pass", Some((CheckKind::NotRun, Some("queue gate")))),
+        criterion("documented", None),
+    ];
+    let of_review = acceptance_of("asf-95", &ticked, &ticked);
+    assert_eq!(
+        of_review,
+        [
+            "Acceptance · review round 2 · 2026-11-06 11:40",
+            "[x] exports notes",
+            "ran: cargo test export",
+            "[!] rejects empty input",
+            "failing",
+            "[-] gates pass",
+            "not run: queue gate",
+            "[ ] documented",
+        ]
+    );
+    assert_eq!(of_review, acceptance_of("asf-27", &ticked, &ticked));
+
+    // a reviewer at work, or one whose verdict was not read
+    let open = [criterion("exports notes", None)];
+    assert_eq!(
+        acceptance_of("asf-95", &ticked, &open),
+        ["Acceptance", "[ ] exports notes"]
+    );
+}
