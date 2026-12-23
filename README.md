@@ -1077,6 +1077,9 @@ probe_interval_minutes = 5  # without a current reading, ask `claude -p /usage` 
 # [commits]                 # all off by default, see "Commit rules"
 # max_subject_chars = 72
 
+[updates]
+check = true              # once a day ask GitHub for the latest release, see "Update check"
+
 [planner]
 runner = "claude"         # claude (headless `claude -p`, read-only tools) | fake (tests)
 model = "claude-haiku-5-5"
@@ -1088,6 +1091,40 @@ Gates on Windows: the gate runner retries a gate whose linker reported `LNK1104`
 holding a freshly linked test binary), moving the locked file aside, and gives up after five
 attempts without progress, so a scanner does not fail your merges. See
 [Gate runs that are run again](#gate-runs-that-are-run-again).
+
+## Update check
+
+Klobuk tells you when a newer release is out. At most once a day it asks the public GitHub API for the
+latest release,
+[`https://api.github.com/repos/numikel/klobuk/releases/latest`](https://api.github.com/repos/numikel/klobuk/releases/latest).
+The request carries the name and version of klobuk (`User-Agent: klobuk/0.3.0`) and nothing about you,
+your machine or your project; as with every request, GitHub sees the address it comes from. A proxy set
+for the system or in `HTTPS_PROXY` is used.
+
+A newer release is one line in the TUI and in `klobuk repo doctor`:
+
+```
+new release 0.4.0: https://github.com/numikel/klobuk/releases/tag/v0.4.0
+```
+
+Klobuk downloads and replaces nothing. Draft releases and pre-releases are not named.
+
+The request is made by a running `klobuk serve`, by the open TUI and by `klobuk repo doctor`, which
+waits a few seconds at most for the answer; `serve --once` and `tui --once` make none. The loop and the
+TUI never wait for it. A failure (no network, a slow server, the rate limit of GitHub) is silent and the
+next try is a day later. The time of the last request and the version found are kept in
+`update-check.json` next to your [private file](#what-the-export-keeps-out-of-git), one for all your
+repositories.
+
+To turn it off, run `klobuk config set updates.check false`, use the Config view, or write:
+
+```toml
+[updates]
+check = false
+```
+
+The setting belongs to the repository: with it off, klobuk makes no request from that repository and
+shows no line there. `KLOBUK_UPDATE_URL=off` in the environment stops the requests everywhere.
 
 ## Methodologies
 
@@ -1130,7 +1167,7 @@ reported and never fatal.
 | Command | Purpose |
 | --- | --- |
 | `klobuk repo init [--prefix p]` | Create `.factory/` (config + database); idempotent, adopts a committed config |
-| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, worktrees, private); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it |
+| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, worktrees, private, and a newer release when one is out); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it |
 | `klobuk config show` / `klobuk config set <key> <value>` | Read and change the editable settings in `.factory/config.toml` (validated, comments kept) |
 | `klobuk issue list [--status s] [--type t] [--label l] [--ready]` | List issues |
 | `klobuk issue show <id> [--dossier]` | One issue with dependencies; `--dossier` adds comments and hand-offs |
