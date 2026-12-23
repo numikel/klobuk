@@ -699,11 +699,14 @@ fn names_criteria(head: &str) -> bool {
             .is_some_and(|w| w.eq_ignore_ascii_case("criterio") || w.eq_ignore_ascii_case("criteria"))
 }
 
+/// The criteria a `Ran:` entry names, as ranges, and its command.
+type Entry = (Vec<(usize, usize)>, String);
+
 /// The entries of a `Ran:` line, `N[, N]: command` separated by semicolons, and whether some part
 /// that names criteria could not be read. A part without numbers continues the command before it (a
 /// semicolon inside quotes); before the first entry it is a command that settles no criterion.
-fn ran_entries(line: &str) -> (Vec<(Vec<(usize, usize)>, String)>, bool) {
-    let mut entries: Vec<(Vec<(usize, usize)>, String)> = Vec::new();
+fn ran_entries(line: &str) -> (Vec<Entry>, bool) {
+    let mut entries: Vec<Entry> = Vec::new();
     let mut unread = false;
     for part in entry_parts(line) {
         if let Some((head, cmd)) = split_entry(part).filter(|(head, _)| names_criteria(head)) {
