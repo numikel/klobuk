@@ -4229,7 +4229,8 @@ impl<'a> Worker<'a> {
         }))
     }
 
-    /// A sent-back worker that fixed the branch but never ran `klobuk issue finish`: its run is `working`,
+    /// A sent-back worker that fixed the branch but never ran `klobuk issue finish`: its run is `working`
+    /// (or `stalled` because it left the work unfinished, see [`Worker::stall_if_left`]),
     /// the issue `in-progress`, the agent idle (or done), the branch head moved past the commit it was
     /// sent back at, the worktree is clean and on its branch (not in the middle of a rebase). That is a
     /// finish in everything but the command, so the issue goes `in-review` the way `klobuk issue finish`
@@ -4246,7 +4247,9 @@ impl<'a> Worker<'a> {
         let idle = agent.is_some_and(|a| matches!(a.state, AgentState::Idle | AgentState::Done));
         // `send_back` always leaves an exit reason on the run it reopens, so a run without one was
         // never sent back and costs no event scan on this tick.
-        if run.state != RunState::Working
+        // a turn too short for the loop to see leaves the run `stalled`, not `working`
+        let left = run.state == RunState::Stalled && run.exit_reason.as_deref() == Some(LEFT_UNFINISHED);
+        if !(run.state == RunState::Working || left)
             || issue.status != Status::InProgress
             || !idle
             || run.exit_reason.is_none()

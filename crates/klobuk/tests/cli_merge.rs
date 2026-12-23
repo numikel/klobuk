@@ -3216,14 +3216,14 @@ fn an_idle_worker_with_a_fix_committed_after_a_send_back_is_verified_and_queued_
         f.repo.ok(&["run", "watch", "--once"])
     };
 
-    // idle but nothing was committed since it was sent back: it may still be thinking
-    assert_eq!(watch("idle")["transitions"].as_array().unwrap().len(), 0);
+    // idle but nothing was committed since it was sent back: it left the work unfinished
+    assert_eq!(watch("idle")["transitions"][0]["to"], "stalled");
     // a fix is committed but the agent is still working on it
     commit_in(&wt, "src/fixed.rs", "\n");
-    assert_eq!(watch("working")["transitions"].as_array().unwrap().len(), 0);
+    assert_eq!(watch("working")["transitions"][0]["to"], "working");
     // idle with loose changes in the worktree: not done
     std::fs::write(wt.join("src/loose.rs"), "\n").unwrap();
-    assert_eq!(watch("idle")["transitions"].as_array().unwrap().len(), 0);
+    assert_eq!(watch("idle")["transitions"][0]["to"], "stalled");
     assert_eq!(status_of(f, &f.issue), "in-progress");
     std::fs::remove_file(wt.join("src/loose.rs")).unwrap();
 

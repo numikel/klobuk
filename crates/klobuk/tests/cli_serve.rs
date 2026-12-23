@@ -1395,11 +1395,13 @@ fn a_merge_gate_in_flight_does_not_stop_the_loop() {
     assert_eq!(queue_states(&g), vec![MergeState::Gating]);
     assert!(!g.release.exists());
 
-    // a question raised during the gate run is announced by a later tick, the gate still held
+    // a question raised during the gate run is announced by a later tick, the gate still held; it is on
+    // an issue without a worker, as a worker in its turn is not waiting for the owner yet
+    let asked = g.repo.create_issue("asked", &[]);
     g.repo.ok(&[
         "issue",
         "comment",
-        &b,
+        &asked,
         "--type",
         "QUESTION",
         "--to",
