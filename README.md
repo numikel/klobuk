@@ -466,6 +466,51 @@ Delete the file to start at the newest event again. A loop that is killed while 
 one line. `klobuk serve --once` beside a running loop leaves the file alone, so its lines come again
 from the loop, or from another such call. `--log-format json` cannot be combined with `--json`, and other commands print as before.
 
+#### Telemetry over OTLP
+
+`klobuk serve` can send its logs and metrics to a receiver that speaks OTLP over HTTP: the
+OpenTelemetry Collector, Prometheus, Loki and others. It is off by default:
+
+```toml
+[telemetry]
+enabled = false
+include_content = false  # also send the texts of events and messages, filtered
+workers = false          # not used yet
+```
+
+The receiver is named by the standard variables only, never in `config.toml`, which is committed:
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._LOGS_ENDPOINT` and `..._METRICS_ENDPOINT`), `..._HEADERS`,
+`..._PROTOCOL` (`http/protobuf`, the default, or `http/json`; gRPC is not spoken) and `..._TIMEOUT`.
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 klobuk serve --dispatch
+```
+
+A kind of data goes out only when a variable names its address: the default local address is never
+used. `OTEL_LOGS_EXPORTER=none`, `OTEL_METRICS_EXPORTER=none` and `OTEL_SDK_DISABLED=true` are
+respected. `klobuk repo doctor` says, for the variables of its own shell, which kinds are on, the host
+each goes to and when the receiver last took it.
+
+- **Logs** are the events and messages of [the JSON output](#the-output-of-the-loop), whatever
+  `--log-format` is. Each event carries `klobuk.event.seq`. The first start with telemetry on begins at
+  the current event; after that, what the receiver did not take is sent again, so an event can arrive
+  twice. Switching telemetry off in a running loop forgets the position.
+- **Metrics**: `klobuk.run.cost` (USD) and `klobuk.run.duration` (s) by `role` and `result`,
+  `klobuk.gate.duration` (s) by `gate`, `stage` and `result`, `klobuk.review.verdicts` by `verdict`,
+  the gauges `klobuk.workers.active`, `klobuk.queue.size` (items of the merge queue on their way) and
+  `klobuk.waiting_for_owner`, and `klobuk.limit.used` (%) by `window`. No metric carries an issue
+  number.
+- Every record has `service.name=klobuk`, `service.version`, `service.instance.id` (new at each start)
+  and `vcs.repository.name`, the name of the repository's directory.
+
+Without `include_content` no text somebody wrote leaves: an event carries the fields listed for its
+kind, and a message only its level, issue and run. With it, texts are added after the home paths are
+rewritten and the watched words of the [private file](#what-the-export-keeps-out-of-git) are replaced.
+When that file cannot be read, the texts stay in.
+
+A receiver that is down or slow does not hold up the loop: it warns once and goes on. Stopping the loop
+waits at most 5 seconds for what is still to be sent.
+
 #### Keeping the computer awake
 
 A Windows computer that goes to sleep stops the factory, on a laptop with Modern Standby also when the
