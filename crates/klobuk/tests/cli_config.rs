@@ -131,6 +131,46 @@ fn set_prints_old_and_new_values_and_says_a_running_serve_picks_them_up() {
     assert_eq!(res["note"], NEXT_TICK, "{res}");
 }
 
+/// The help speaks for all keys at once, so it is held against what `config_edit` says of each.
+#[test]
+fn the_help_of_config_set_agrees_with_when_each_key_applies() {
+    use klobuk_core::config_edit::{applies, editable_keys, Applies};
+
+    let out = assert_cmd::Command::cargo_bin("klobuk")
+        .unwrap()
+        .args(["config", "set", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let restart: Vec<&str> = editable_keys()
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| applies(key) == Applies::Restart)
+        .collect();
+    if restart.is_empty() {
+        assert!(help.contains("No key needs a restart"), "{help}");
+    }
+    assert!(help.contains("on its next tick"), "{help}");
+    for (key, _) in editable_keys() {
+        match applies(key) {
+            // the rule the help states for every key it does not name
+            Applies::NextTick => {}
+            Applies::NextPlan => assert!(
+                key.starts_with("planner.") && help.contains("`planner.*`"),
+                "{key}: {help}"
+            ),
+            Applies::NextQuestion | Applies::Restart => {
+                assert!(help.contains(&format!("`{key}`")), "{key}: {help}");
+            }
+        }
+    }
+}
+
 #[test]
 fn every_key_a_serve_tick_reloads_says_so_and_never_hints_at_a_restart() {
     let r = Repo::initialised();

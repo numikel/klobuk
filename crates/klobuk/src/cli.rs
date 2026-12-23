@@ -110,7 +110,10 @@ pub struct CostArgs {
 pub enum ConfigCmd {
     /// Current values of the editable keys.
     Show,
-    /// Change one editable key, keeping comments and layout. A running `klobuk serve` must be restarted.
+    /// Change one editable key, keeping comments and layout. No key needs a restart: a running
+    /// `klobuk serve` takes it on its next tick, `worker.questions` and `worker.question_wait_minutes`
+    /// apply at the next question, and `planner.*` is read by the next `klobuk plan` only. An
+    /// `--interval` or `--max-ticks` flag of `serve` still wins over its key.
     Set {
         /// Dotted key, e.g. `scheduler.max_parallel` (see `klobuk config show`).
         key: String,
