@@ -5,7 +5,7 @@
 //! The row model ([`Listing`]) is a pure function of the snapshot and the [`State`] (folds and filter),
 //! so the key handling walks exactly the rows the renderer draws; the kanban ([`Kanban`]) is built the
 //! same way. An epic is never an issue row or a card: it is a group header only, and it is not counted in
-//! the status counts.
+//! the status counts. Those count tasks; reviews are counted apart, on the first line.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -428,6 +428,8 @@ impl<'a> Listing<'a> {
 /// not cards. A column runs oldest id first, `done` newest first and capped at [`DONE_CAP`].
 struct Kanban<'a> {
     columns: Vec<Vec<&'a Issue>>,
+    /// The tasks of each column, the capped ones included: what its heading says.
+    tasks: Vec<usize>,
     /// Done cards left out by the cap.
     capped: usize,
 }
@@ -451,13 +453,21 @@ impl<'a> Kanban<'a> {
             cards.sort_by(|a, b| a.id.cmp(&b.id));
         }
         columns[DONE_COL].reverse();
+        let tasks = columns
+            .iter()
+            .map(|cards| cards.iter().filter(|i| i.kind == IssueType::Task).count())
+            .collect();
         let mut capped = 0;
         // a filter shows its matches wherever they are, like it does in the epic list
         if !filtering && !state.done_open && columns[DONE_COL].len() > DONE_CAP {
             capped = columns[DONE_COL].len() - DONE_CAP;
             columns[DONE_COL].truncate(DONE_CAP);
         }
-        Kanban { columns, capped }
+        Kanban {
+            columns,
+            tasks,
+            capped,
+        }
     }
 
     /// The `(column, card)` the cursor rests on: an empty column hands it to the nearest one with cards
@@ -944,8 +954,8 @@ fn render_columns(
     let cursor = kanban.cursor(state);
     for (c, rect) in column_rects(area).into_iter().enumerate() {
         let width = rect.width as usize;
-        let count = kanban.columns[c].len() + if c == DONE_COL { kanban.capped } else { 0 };
-        let mut header = Line::styled(fit(&column_title(COLUMNS[c], count, width), width), theme.bold());
+        let title = column_title(COLUMNS[c], kanban.tasks[c], width);
+        let mut header = Line::styled(fit(&title, width), theme.bold());
         if cursor.is_some_and(|(col, _)| col == c) {
             header = header.style(theme.bold().patch(theme.selected()));
         }
@@ -1066,25 +1076,47 @@ fn card_lines(
     lines
 }
 
-/// `backlog 5 · ready 0 · ...     / filter`: tasks and reviews per status (epics are headers and not
-/// counted); `blocked` and `in-review` only when not zero. The count does not follow the filter.
+/// The first line, then `     / filter`. The epic list counts the tasks per status (`blocked` and
+/// `in-review` only when not zero) and adds the reviews; the kanban, whose column headings count the
+/// tasks, names the reviews per status. Epics are headers and not counted; the line does not follow the
+/// filter.
 fn counts_line(snap: &Snapshot, state: &State, theme: &Theme) -> Line<'static> {
-    let counted = |st: Status| {
+    let counted = |kind: IssueType, st: Status| {
         snap.issues
             .iter()
-            .filter(|i| i.kind != IssueType::Epic && i.status == st)
+            .filter(|i| i.kind == kind && i.status == st)
             .count()
     };
-    let parts: Vec<String> = Status::ALL
-        .iter()
-        .copied()
-        .filter(|st| *st != Status::Cancelled)
-        .filter_map(|st| {
-            let n = counted(st);
-            (n > 0 || !matches!(st, Status::Blocked | Status::InReview)).then(|| format!("{st} {n}"))
-        })
-        .collect();
-    let mut spans = vec![Span::raw(format!(" {}     ", parts.join(" · ")))];
+    let shown = Status::ALL.iter().copied().filter(|st| *st != Status::Cancelled);
+    let parts: Vec<String> = match state.layout {
+        BoardLayout::Epics => {
+            let mut parts: Vec<String> = shown
+                .clone()
+                .filter_map(|st| {
+                    let n = counted(IssueType::Task, st);
+                    (n > 0 || !matches!(st, Status::Blocked | Status::InReview)).then(|| format!("{st} {n}"))
+                })
+                .collect();
+            let reviews: usize = shown.map(|st| counted(IssueType::Review, st)).sum();
+            if reviews > 0 {
+                parts.push(format!("reviews {reviews}"));
+            }
+            parts
+        }
+        BoardLayout::Kanban => shown
+            .filter_map(|st| {
+                let n = counted(IssueType::Review, st);
+                (n > 0).then(|| format!("{n} {st}"))
+            })
+            .collect(),
+    };
+    let text = parts.join(" · ");
+    let lead = match state.layout {
+        BoardLayout::Epics => format!(" {text}     "),
+        BoardLayout::Kanban if text.is_empty() => " ".into(),
+        BoardLayout::Kanban => format!(" reviews: {text}     "),
+    };
+    let mut spans = vec![Span::raw(lead)];
     spans.push(Span::styled("/", theme.key()));
     if state.typing {
         spans.push(Span::raw(format!(" {}▏", state.filter)));

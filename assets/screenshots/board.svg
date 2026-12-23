@@ -22,9 +22,8 @@
 <text x="168" y="49" fill="#d7dae0" textLength="472" lengthAdjust="spacing">│ [3] Agents │ [4] Inbox │ [5] Queue │ [6] Log │ [7] Config</text>
 <text x="0" y="67" fill="#e5c07b" textLength="528" lengthAdjust="spacing" font-weight="700">■ nk-8 asks: Should note sync use a shared folder or a git remote?</text>
 <text x="0" y="85" fill="#8b8e94" textLength="880" lengthAdjust="spacing">──────────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
-<text x="8" y="103" fill="#d7dae0" textLength="568" lengthAdjust="spacing">backlog 2 · ready 1 · in-progress 2 · blocked 1 · validating 1 · done 3</text>
-<text x="616" y="103" fill="#56b6c2" font-weight="700">/</text>
-<text x="632" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">filter</text>
+<text x="8" y="103" fill="#56b6c2" font-weight="700">/</text>
+<text x="24" y="103" fill="#8b8e94" textLength="48" lengthAdjust="spacing">filter</text>
 <text x="0" y="121" fill="#d7dae0" textLength="72" lengthAdjust="spacing" font-weight="700">backlog 2</text>
 <text x="128" y="121" fill="#d7dae0" textLength="56" lengthAdjust="spacing" font-weight="700">ready 1</text>
 <text x="256" y="121" fill="#d7dae0" textLength="200" lengthAdjust="spacing" font-weight="700">in-progress 2   blocked 1</text>

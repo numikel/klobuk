@@ -220,6 +220,95 @@ fn cancelled_issues_are_neither_counted_nor_listed() {
     assert!(!t.contains("asf-94") && !t.contains("cancelled"), "{t}");
 }
 
+fn review(i: &str, status: Status) -> Issue {
+    let mut r = issue(i, "Review of some work", status);
+    r.kind = IssueType::Review;
+    r
+}
+
+/// Two tasks and three reviews that are done, one of each in progress, and a cancelled review.
+fn with_reviews() -> Snapshot {
+    let mut s = desk(vec![
+        issue("asf-1", "First", Status::Done),
+        issue("asf-2", "Second", Status::Done),
+        issue("asf-3", "Third", Status::InProgress),
+        review("asf-4", Status::Done),
+        review("asf-5", Status::Done),
+        review("asf-6", Status::Done),
+        review("asf-7", Status::InProgress),
+        review("asf-8", Status::Cancelled),
+    ]);
+    s.runs.clear();
+    s
+}
+
+#[test]
+fn the_epic_list_counts_tasks_per_status_and_the_reviews_after_them() {
+    for width in [100, 120] {
+        let t = render_to_text(&board_app(with_reviews()), width, 30);
+        let line = line_with(&t, "/ filter");
+        assert_eq!(
+            line.trim(),
+            "backlog 0 · ready 0 · in-progress 1 · validating 0 · done 2 · reviews 4     / filter",
+            "{width}:\n{t}"
+        );
+    }
+}
+
+#[test]
+fn the_first_line_of_the_kanban_holds_the_reviews_per_status_and_the_filter_only() {
+    for width in [80, 120, 160] {
+        let mut a = board_app(with_reviews());
+        a.handle_key(key('b'));
+        let t = render_to_text(&a, width, 30);
+        assert_eq!(
+            line_with(&t, "/ filter").trim_end(),
+            " reviews: 1 in-progress · 3 done     / filter",
+            "{width}:\n{t}"
+        );
+    }
+}
+
+#[test]
+fn without_any_review_no_review_count_is_shown() {
+    let mut a = board_app(round4());
+    let t = render_to_text(&a, 120, 30);
+    assert!(!t.contains("reviews"), "{t}");
+    a.handle_key(key('b'));
+    for width in [80, 120, 160] {
+        let t = render_to_text(&a, width, 30);
+        assert_eq!(line_with(&t, "/ filter").trim_end(), " / filter", "{width}:\n{t}");
+        assert!(!t.contains("reviews"), "{t}");
+    }
+}
+
+#[test]
+fn a_column_heading_counts_tasks_while_every_review_keeps_its_card() {
+    let mut a = board_app(with_reviews());
+    a.handle_key(key('b'));
+    let t = render_to_text(&a, 160, 40);
+    let header = line_with(&t, "backlog 0");
+    assert!(
+        header.contains("in-progress 1") && header.contains("done 2"),
+        "{header:?}"
+    );
+    for card in ["asf-1", "asf-2", "asf-3", "asf-4", "asf-5", "asf-6", "asf-7"] {
+        assert!(has_card(&t, card), "{card}:\n{t}");
+    }
+}
+
+#[test]
+fn the_hidden_done_cards_include_reviews_and_the_heading_still_counts_the_tasks() {
+    let mut issues: Vec<Issue> = (1..=4)
+        .map(|n| issue(&format!("asf-{n}"), "Finished", Status::Done))
+        .collect();
+    issues.extend((5..=8).map(|n| review(&format!("asf-{n}"), Status::Done)));
+    let mut a = board_app(desk(issues));
+    a.handle_key(key('b'));
+    let t = render_to_text(&a, 120, 30);
+    assert!(t.contains("done 4") && t.contains("+3 more"), "{t}");
+}
+
 // ---- groups --------------------------------------------------------------------------------------
 
 #[test]
