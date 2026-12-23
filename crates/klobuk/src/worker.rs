@@ -2139,6 +2139,19 @@ struct LimitEnding {
     input: String,
 }
 
+/// The usage window `run` stands at: the limit ended its turn, and it has made no tool call and got no
+/// continue message since. `None` for a run that goes on.
+pub(crate) fn limit_stop(ctx: &Ctx, run: &Run) -> Result<Option<WindowKind>, AppError> {
+    let events = events_of(ctx, &run.issue_id, &[LIMIT_PAUSED, LIMIT_CONTINUED])?;
+    Ok(events
+        .iter()
+        .rev()
+        .find(|e| e.run_id.as_deref() == Some(run.id.as_str()))
+        .filter(|e| e.kind == LIMIT_PAUSED)
+        .filter(|e| e.payload["tool_calls"].as_i64() == Some(run.tool_calls))
+        .and_then(|e| serde_json::from_value(e.payload["window"].clone()).ok()))
+}
+
 fn limit_ending(screen: &str) -> Option<LimitEnding> {
     let (line, input) = pane_ending(screen, |t| limit_window(t).is_some())?;
     Some(LimitEnding {
@@ -7518,6 +7531,32 @@ mod tests {
         pause(&mut fx);
         tick_watch(&fx);
         assert_eq!(now_run(&fx).state, RunState::Working, "the answer is on its way");
+    }
+
+    #[test]
+    fn a_run_that_stands_at_a_usage_limit_names_its_window_until_it_takes_a_turn() {
+        use klobuk_core::limits::WindowKind;
+        for (line, window) in [
+            (
+                "You've hit your session limit · resets 3:45pm",
+                WindowKind::FiveHour,
+            ),
+            (
+                "You've hit your weekly limit · resets Mon 12:00am",
+                WindowKind::Weekly,
+            ),
+        ] {
+            let fx = fixture();
+            parked(&fx, "idle");
+            turn_ended(&fx, false);
+            assert_eq!(limit_stop(&fx.ctx, &now_run(&fx)).unwrap(), None);
+            shows(&fx, "idle", &pane_after(line, ""));
+            tick_watch(&fx);
+            let mut run = now_run(&fx);
+            assert_eq!(limit_stop(&fx.ctx, &run).unwrap(), Some(window), "{line}");
+            run.tool_calls += 1;
+            assert_eq!(limit_stop(&fx.ctx, &run).unwrap(), None, "it went on");
+        }
     }
 
     #[test]

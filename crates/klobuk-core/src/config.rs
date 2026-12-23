@@ -417,7 +417,7 @@ pub struct ServeCfg {
     /// With `--until-done`: stop after this many ticks (>= 1). Absent: no limit.
     pub max_ticks: Option<u64>,
     /// Windows only: the loop asks the system not to sleep while an agent, a gate or a review works,
-    /// on AC power.
+    /// on AC power, and through a pause for the 5-hour usage window while work waits for its end.
     pub keep_awake: bool,
 }
 

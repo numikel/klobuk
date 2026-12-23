@@ -1,5 +1,8 @@
 //! `[serve] keep_awake`: while the loop has work, ask the system not to sleep.
 //!
+//! Work is a gate run, or an agent: a worker or reviewer that takes turns, one that the loop sends on
+//! when the 5-hour usage window resets, and a task that it starts then.
+//!
 //! Windows only, through [`SetThreadExecutionState`] with `ES_SYSTEM_REQUIRED` and without
 //! `ES_DISPLAY_REQUIRED`, so the screen may turn off. The state belongs to the calling thread and the
 //! system drops it when that thread ends, a killed process included. On battery nothing is held: there
@@ -11,15 +14,30 @@
 
 use std::marker::PhantomData;
 
+use klobuk_core::limits::{Pause, WindowKind};
 use klobuk_core::RunState;
 
-/// Whether a run is an agent at work. `waits` says that it waits for the owner. A run in `verifying`
-/// is not: what works then is its gate run.
-pub fn agent_at_work(state: RunState, waits: bool) -> bool {
-    matches!(
-        state,
-        RunState::Starting | RunState::Working | RunState::Finishing
-    ) && !waits
+/// Whether the loop can go on with what `pause` holds back without the owner and within hours: the
+/// 5-hour window resets by itself. Not for the weekly window (days), not for a pause that
+/// `limits.after_reset = "wait"` leaves to the owner, and not without a pause.
+pub fn goes_on_after_reset(pause: Option<Pause>) -> bool {
+    pause.is_some_and(|p| p.window == WindowKind::FiveHour && !p.until_resumed)
+}
+
+/// Whether a run is an agent at work. `waits` says that it waits for the owner, `limit` the usage
+/// window it stands at, `pause` what holds the loop. A run in `verifying` is not: what works then is its
+/// gate run.
+pub fn agent_at_work(state: RunState, waits: bool, limit: Option<WindowKind>, pause: Option<Pause>) -> bool {
+    // what the loop does next for the run: send the continue message, or start its verification
+    let goes_on = pause.is_none() || goes_on_after_reset(pause);
+    match state {
+        _ if waits => false,
+        RunState::Starting | RunState::Working => {
+            limit.is_none_or(|window| window == WindowKind::FiveHour && goes_on)
+        }
+        RunState::Finishing => goes_on,
+        _ => false,
+    }
 }
 
 /// What the decision is made from.
@@ -30,11 +48,13 @@ pub struct Load {
     pub on_battery: bool,
     pub gate_running: bool,
     pub agents_at_work: usize,
+    /// A task waits to be started when a pause for the 5-hour window ends.
+    pub ready_for_reset: bool,
 }
 
 /// Whether sleep is to be held off.
 pub fn should_hold(load: &Load) -> bool {
-    load.enabled && !load.on_battery && (load.gate_running || load.agents_at_work > 0)
+    load.enabled && !load.on_battery && (load.gate_running || load.agents_at_work > 0 || load.ready_for_reset)
 }
 
 /// The request of this thread: [`KeepAwake::set`] takes and releases it, dropping it releases it.
@@ -126,6 +146,7 @@ mod tests {
         on_battery: false,
         gate_running: false,
         agents_at_work: 1,
+        ready_for_reset: false,
     };
 
     #[test]
@@ -163,6 +184,15 @@ mod tests {
         }
     }
 
+    fn pause(window: WindowKind, until_resumed: bool) -> Option<Pause> {
+        Some(Pause {
+            window,
+            used_percentage: 100.0,
+            resets_at: 0,
+            until_resumed,
+        })
+    }
+
     #[test]
     fn only_a_starting_working_or_finishing_run_that_does_not_wait_is_at_work() {
         for &state in RunState::ALL {
@@ -170,9 +200,54 @@ mod tests {
                 state,
                 RunState::Starting | RunState::Working | RunState::Finishing
             );
-            assert_eq!(agent_at_work(state, false), works, "{state}");
-            assert!(!agent_at_work(state, true), "{state}");
+            assert_eq!(agent_at_work(state, false, None, None), works, "{state}");
+            assert!(!agent_at_work(state, true, None, None), "{state}");
         }
+    }
+
+    #[test]
+    fn a_reset_is_waited_for_only_when_the_five_hour_window_ends_by_itself() {
+        assert!(goes_on_after_reset(pause(WindowKind::FiveHour, false)));
+        for held in [
+            pause(WindowKind::Weekly, false),
+            pause(WindowKind::FiveHour, true),
+            None,
+        ] {
+            assert!(!goes_on_after_reset(held), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_or_finished_run_stays_at_work_only_if_the_loop_goes_on_soon() {
+        let five = pause(WindowKind::FiveHour, false);
+        let week = pause(WindowKind::Weekly, false);
+        let held = pause(WindowKind::FiveHour, true);
+        let stopped = |at, paused| agent_at_work(RunState::Working, false, Some(at), paused);
+        assert!(stopped(WindowKind::FiveHour, five));
+        assert!(stopped(WindowKind::FiveHour, None), "the reset has come");
+        assert!(!stopped(WindowKind::FiveHour, held), "it waits for the owner");
+        assert!(!stopped(WindowKind::Weekly, week));
+        assert!(!stopped(WindowKind::Weekly, five));
+        assert!(!stopped(WindowKind::FiveHour, week), "the week holds the loop");
+        // an agent that still takes turns works, whatever holds the loop
+        assert!(agent_at_work(RunState::Working, false, None, week));
+        let finished = |paused| agent_at_work(RunState::Finishing, false, None, paused);
+        assert!(finished(None) && finished(five));
+        assert!(!finished(week) && !finished(held));
+    }
+
+    #[test]
+    fn a_task_ready_for_the_reset_holds_sleep_off() {
+        let ready = Load {
+            agents_at_work: 0,
+            ready_for_reset: true,
+            ..WORKING
+        };
+        assert!(should_hold(&ready));
+        assert!(!should_hold(&Load {
+            on_battery: true,
+            ..ready
+        }));
     }
 
     /// The system answers with what the thread had asked for, so this sees the real call, whatever

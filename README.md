@@ -443,6 +443,12 @@ screen turns off with the charger connected. With `[serve] keep_awake = true` (o
 `klobuk config set serve.keep_awake true` or the Config view, no restart) the loop asks Windows not to
 sleep while an agent, a gate or a review works. The screen may turn off.
 
+A [pause for the 5-hour usage window](#usage-limits) counts as work while something waits for its end:
+a worker or reviewer that the limit stopped, a finished run still to be verified, or (with `--dispatch`)
+a task ready to start. So the factory goes on after the reset by itself. A pause for the weekly window,
+or one that `limits.after_reset = "wait"` leaves to you, lets the computer sleep. So does a pull request
+that waits for its checks on GitHub.
+
 It lets go when the loop has no work or only waits for you, when it stops, and when it is killed. On
 battery it holds nothing, so the computer sleeps as usual and does not run empty. It does not stop you
 from putting the computer to sleep: the lid and the power button work as before. `klobuk serve --once`

@@ -34,7 +34,8 @@
 //! `klobuk tui --serve` and the TUI's start key.
 //!
 //! With `[serve] keep_awake` the loop holds off sleep (see `keep_awake`) while an agent, a gate or a review
-//! works, judged after every tick and around every worker start. `--once` holds nothing.
+//! works, and through a pause for the 5-hour window that keeps work waiting; judged after every tick and
+//! around every worker start. `--once` holds nothing.
 //!
 //! The config is re-read at the start of every tick (see `ConfigWatch`), so edits take effect
 //! without restarting the loop. Tick reports and the summary carry `questions_waiting`: the
@@ -67,7 +68,7 @@ use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
-use crate::keep_awake::{self, agent_at_work, should_hold, KeepAwake, Load};
+use crate::keep_awake::{self, agent_at_work, goes_on_after_reset, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
 use crate::usage_probe::Probe;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
@@ -215,6 +216,14 @@ fn owner_waits(ctx: &Ctx) -> Result<Vec<OwnerWait>, AppError> {
         .collect())
 }
 
+/// Whether a task waits to be started when the pause in force ends, soon and by itself.
+fn ready_for_reset(ctx: &Ctx, dispatch: bool) -> Result<bool, AppError> {
+    // the plan shells out to git, so it is asked for only during such a pause
+    Ok(dispatch
+        && goes_on_after_reset(ctx.brake().pause())
+        && !super::run::current_plan(ctx)?.slots.is_empty())
+}
+
 /// The agents at work: the runs that keep the computer awake with `[serve] keep_awake`.
 fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
     // a worker asks and waits inside its session, so its run stays `working`
@@ -223,34 +232,40 @@ fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
         .filter(|w| matches!(w.kind, WaitKind::Question | WaitKind::Permission))
         .map(|w| w.issue)
         .collect();
-    Ok(ctx
-        .store
-        .runs(None, true)?
-        .iter()
-        .filter(|r| agent_at_work(r.state, waiting.contains(&r.issue_id)))
-        .count())
+    let pause = ctx.brake().pause();
+    let mut agents = 0;
+    for run in ctx.store.runs(None, true)? {
+        let limit = worker::limit_stop(ctx, &run)?;
+        agents += usize::from(agent_at_work(
+            run.state,
+            waiting.contains(&run.issue_id),
+            limit,
+            pause,
+        ));
+    }
+    Ok(agents)
 }
 
-/// Whether sleep is to be held off with `agents` at work and the gate slot as `gate_running` says.
-fn holds_sleep_off(ctx: &Ctx, gate_running: bool, agents: usize) -> bool {
+/// Whether sleep is to be held off with this much work, by the config and the power source.
+fn holds_sleep_off(ctx: &Ctx, gate_running: bool, agents: usize, ready_for_reset: bool) -> bool {
     should_hold(&Load {
         enabled: ctx.config.serve.keep_awake,
         on_battery: keep_awake::on_battery(),
         gate_running,
         agents_at_work: agents,
+        ready_for_reset,
     })
 }
 
 /// Takes or releases the request from what the store and the gate slot say now. A store that cannot be
 /// read leaves it as it is.
-fn follow_keep_awake(ctx: &Ctx, awake: &mut KeepAwake, gate_running: bool) {
-    let agents = if ctx.config.serve.keep_awake {
-        agents_at_work(ctx)
-    } else {
-        Ok(0)
-    };
-    match agents {
-        Ok(agents) => awake.set(holds_sleep_off(ctx, gate_running, agents)),
+fn follow_keep_awake(ctx: &Ctx, awake: &mut KeepAwake, gate_running: bool, dispatch: bool) {
+    if !ctx.config.serve.keep_awake {
+        awake.set(false);
+        return;
+    }
+    match agents_at_work(ctx).and_then(|agents| Ok((agents, ready_for_reset(ctx, dispatch)?))) {
+        Ok((agents, ready)) => awake.set(holds_sleep_off(ctx, gate_running, agents, ready)),
         Err(e) => eprintln!("klobuk serve: keep_awake: {}", e.message),
     }
 }
@@ -1124,7 +1139,7 @@ fn stop_gracefully(
 ) -> Result<Rendered, AppError> {
     hb.stopping(&reason);
     // from here on only the gate run is work
-    awake.set(holds_sleep_off(ctx, gate.is_busy(), 0));
+    awake.set(holds_sleep_off(ctx, gate.is_busy(), 0, false));
     if gate.is_busy() {
         eprintln!("klobuk serve: stop asked for; the gate run in flight finishes first");
         let mut beat = Instant::now();
@@ -1135,7 +1150,7 @@ fn stop_gracefully(
             std::thread::sleep(STOP_POLL);
             if beat.elapsed() >= Duration::from_secs(1) {
                 hb.touch();
-                awake.set(holds_sleep_off(ctx, true, 0));
+                awake.set(holds_sleep_off(ctx, true, 0, false));
                 beat = Instant::now();
             }
         };
@@ -1293,7 +1308,7 @@ fn serve_loop(
             &mut || {
                 hb.touch();
                 // a worker start: an agent's work, and it can block for the whole start window
-                awake.set(holds_sleep_off(ctx, false, 1));
+                awake.set(holds_sleep_off(ctx, false, 1, false));
             },
             &halted,
         );
@@ -1330,7 +1345,7 @@ fn serve_loop(
             }
         };
         hb.beat(ticks);
-        follow_keep_awake(ctx, &mut awake, gate.is_busy());
+        follow_keep_awake(ctx, &mut awake, gate.is_busy(), a.dispatch);
         if a.until_done {
             let assessment = assess(ctx, a.dispatch, gate)?;
             if let Some(reason) = decide(
@@ -1534,6 +1549,57 @@ mod tests {
             })
             .unwrap();
         assert_eq!(agents_at_work(&ctx).unwrap(), 0);
+    }
+
+    /// A task that only the 5-hour window holds back is started after the reset, so the loop must be awake.
+    #[test]
+    fn a_task_waits_for_the_reset_only_in_a_five_hour_pause_of_a_dispatching_loop() {
+        use klobuk_core::limits::{Reading, Source, Window, WindowKind};
+        use klobuk_core::{NewIssue, LANE_HUMAN};
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        store
+            .create_issue(&NewIssue {
+                title: "add greeting".into(),
+                status: klobuk_core::Status::Ready,
+                file_scope: vec!["src/**".into()],
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let mut ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            config: klobuk_core::Config::default(),
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        };
+        assert!(!ready_for_reset(&ctx, true).unwrap(), "nothing holds it back");
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let path = dir.path().join("limits.json");
+        let mut used_up = Reading::default();
+        used_up.set(
+            WindowKind::FiveHour,
+            Window {
+                used_percentage: 100.0,
+                resets_at: now + 3600,
+                observed_at: now,
+                source: Source::Session,
+            },
+        );
+        crate::ctx::record_limits(&path, used_up).unwrap();
+        ctx.limits_file = Some(LimitsFile { path, probe: None });
+        assert!(ready_for_reset(&ctx, true).unwrap());
+        assert!(!ready_for_reset(&ctx, false).unwrap(), "it never starts a worker");
     }
 
     /// The next tick starts another reviewer by itself: the loop is not stuck.
