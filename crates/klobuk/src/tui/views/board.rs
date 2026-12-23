@@ -1109,7 +1109,7 @@ fn card_lines(
     lines
 }
 
-/// The first line, then `     / filter`. The epic list counts the tasks per status (`blocked` and
+/// The first line: the counts, then `/ filter`. The epic list counts the tasks per status (`blocked` and
 /// `in-review` only when not zero) and adds the reviews; the kanban, whose column headings count the
 /// tasks, names the reviews per status. Epics are headers and not counted; the line does not follow the
 /// filter. The filter part is never shortened for the counts (see [`fit_counts`]).
