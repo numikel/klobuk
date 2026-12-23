@@ -37,6 +37,12 @@ ratatui = "0.30"
 # the one HTTP client of the program: blocking, as the default client of opentelemetry-otlp; rustls with
 # the trust store of the system, so no TLS library has to be installed
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
+# OTLP telemetry: the SDK runs on threads of its own, no tokio and no gRPC
+opentelemetry = { version = "0.33", default-features = false, features = ["logs", "metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["logs", "metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["logs", "metrics", "http-proto", "http-json", "reqwest-blocking-client"] }
+# drives the export futures, which the blocking HTTP client finishes on the first poll
+futures-executor = "0.3"
 
 # dev
 tempfile = "3.27"

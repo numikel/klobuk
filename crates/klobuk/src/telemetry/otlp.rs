@@ -1,0 +1,430 @@
+//! Logs and metrics of the loop over OTLP/HTTP.
+//!
+//! Everything that talks to the receiver runs on a thread of its own with its own connection to the
+//! store: the loop only hands it the gauges of a tick and its messages through a bounded channel, so
+//! a receiver that is slow or down never holds up a tick. Stopping waits a few seconds for what is
+//! still to be sent. The logs keep their position in the store and move it only after the receiver
+//! took them, so an event can go out twice and is not lost.
+//!
+//! The address, the protocol and the headers come from the `OTEL_EXPORTER_OTLP_*` variables, which
+//! the exporter reads itself. No error of the exporter is shown: it can quote the address, and a
+//! response can quote the headers.
+
+mod metrics;
+mod records;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use klobuk_core::config::TelemetryCfg;
+use klobuk_core::IssueId;
+use klobuk_store::SqliteStore;
+use serde_json::{Map, Value};
+
+use super::events::EventLog;
+use super::Level;
+
+pub use metrics::Gauges;
+
+/// The position of each output in the `events` table, and what the counters have already counted.
+const LOGS_CURSOR: &str = ".factory/runs/otlp-logs.cursor";
+const METRICS_CURSOR: &str = ".factory/runs/otlp-metrics.cursor";
+const COUNTED_FILE: &str = ".factory/runs/otlp-counted.json";
+/// When each kind of data was last taken by the receiver.
+const STATUS_FILE: &str = ".factory/runs/telemetry.json";
+
+/// How long stopping waits for the data that is still to be sent.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_secs(1);
+/// The wait before a receiver that did not take the logs is asked again.
+const RETRY: Duration = Duration::from_secs(10);
+/// Messages kept while the receiver does not take them; the oldest go first.
+const KEPT_MESSAGES: usize = 1000;
+
+/// Where one kind of data goes: the host and port of its address, `None` when it goes nowhere.
+#[derive(Debug, Default, PartialEq)]
+pub struct Targets {
+    pub logs: Option<String>,
+    pub metrics: Option<String>,
+    /// Why a kind with an address is not sent.
+    pub problems: Vec<String>,
+}
+
+impl Targets {
+    /// What the environment asks for. A kind goes out only when a variable names its address: the
+    /// default address of the protocol is never used.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Targets {
+        let mut targets = Targets::default();
+        for (kind, name) in [("logs", "LOGS"), ("metrics", "METRICS")] {
+            match target(env, name) {
+                Ok(host) if kind == "logs" => targets.logs = host,
+                Ok(host) => targets.metrics = host,
+                Err(why) => targets.problems.push(format!("{kind} are not sent: {why}")),
+            }
+        }
+        targets
+    }
+}
+
+pub fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn target(env: &dyn Fn(&str) -> Option<String>, signal: &str) -> Result<Option<String>, &'static str> {
+    if env("OTEL_SDK_DISABLED").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
+        return Ok(None);
+    }
+    let asked = env(&format!("OTEL_{signal}_EXPORTER"));
+    if asked.is_some_and(|v| !v.split(',').any(|e| e.trim().eq_ignore_ascii_case("otlp"))) {
+        return Ok(None);
+    }
+    let own = |what: &str| {
+        env(&format!("OTEL_EXPORTER_OTLP_{signal}_{what}"))
+            .or_else(|| env(&format!("OTEL_EXPORTER_OTLP_{what}")))
+    };
+    let Some(address) = own("ENDPOINT") else {
+        return Ok(None);
+    };
+    if own("PROTOCOL").is_some_and(|p| p.trim().eq_ignore_ascii_case("grpc")) {
+        return Err("klobuk speaks OTLP over HTTP only, set the protocol to http/protobuf or http/json");
+    }
+    let url = reqwest::Url::parse(address.trim()).ok();
+    let host = url.as_ref().and_then(|u| {
+        let host = u.host_str()?;
+        Some(match u.port_or_known_default() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        })
+    });
+    match host {
+        Some(host) if url.is_some_and(|u| matches!(u.scheme(), "http" | "https")) => Ok(Some(host)),
+        _ => Err("its address is not an http or https URL"),
+    }
+}
+
+/// When the receiver last took logs and metrics, as RFC 3339 times.
+pub fn last_sent(root: &Path) -> (Option<String>, Option<String>) {
+    let status = read_status(&root.join(STATUS_FILE));
+    let at = |kind: &str| status.get(kind).and_then(Value::as_str).map(str::to_string);
+    (at("logs"), at("metrics"))
+}
+
+fn read_status(path: &Path) -> Map<String, Value> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// What happened to the sends of one kind: warns once, and keeps the time of the last success.
+struct Outcome {
+    kind: &'static str,
+    host: String,
+    status: Arc<Mutex<PathBuf>>,
+    warned: std::sync::atomic::AtomicBool,
+}
+
+impl Outcome {
+    fn new(kind: &'static str, host: &str, status: &Arc<Mutex<PathBuf>>) -> Outcome {
+        Outcome {
+            kind,
+            host: host.to_string(),
+            status: status.clone(),
+            warned: Default::default(),
+        }
+    }
+
+    fn record(&self, ok: bool) {
+        if !ok {
+            if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                super::warn(&format!(
+                    "klobuk serve: telemetry: cannot send {} to {}; the loop goes on and keeps trying",
+                    self.kind, self.host
+                ));
+            }
+            return;
+        }
+        // the lock keeps the two kinds from overwriting each other's time
+        if let Ok(path) = self.status.lock() {
+            let mut status = read_status(&path);
+            status.insert(self.kind.into(), super::now().into());
+            let _ = std::fs::write(&*path, Value::Object(status).to_string());
+        }
+    }
+}
+
+enum Msg {
+    Gauges(Gauges),
+    Message(records::Message),
+}
+
+/// The channel of the running sender, for [`forward`].
+static SINK: Mutex<Option<SyncSender<Msg>>> = Mutex::new(None);
+
+/// Hands a message of the loop to the sender, when there is one. Never waits.
+pub(super) fn forward(level: Level, issue: Option<&IssueId>, run: Option<&str>, text: &str) {
+    let Ok(sink) = SINK.lock() else { return };
+    if let Some(tx) = sink.as_ref() {
+        let _ = tx.try_send(Msg::Message(records::Message::new(level, issue, run, text)));
+    }
+}
+
+struct Running {
+    tx: SyncSender<Msg>,
+    done: Receiver<()>,
+    include_content: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The telemetry of one loop, as the config of the current tick asks for it.
+pub struct Telemetry {
+    root: PathBuf,
+    /// `Some(None)`: switched on with nothing to send.
+    on: Option<Option<Running>>,
+}
+
+impl Telemetry {
+    pub fn new(root: &Path) -> Telemetry {
+        Telemetry {
+            root: root.to_path_buf(),
+            on: None,
+        }
+    }
+
+    /// Starts or stops the sender as `[telemetry]` says.
+    pub fn follow(&mut self, cfg: &TelemetryCfg) {
+        if !cfg.enabled {
+            self.stop();
+            // what happens while telemetry is off is not sent when it is switched on again
+            for file in [LOGS_CURSOR, METRICS_CURSOR, COUNTED_FILE] {
+                let _ = std::fs::remove_file(self.root.join(file));
+            }
+            return;
+        }
+        let running = self
+            .on
+            .get_or_insert_with(|| start(&self.root, cfg.include_content));
+        if let Some(running) = running {
+            running
+                .include_content
+                .store(cfg.include_content, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_sending(&self) -> bool {
+        matches!(self.on, Some(Some(_)))
+    }
+
+    pub fn gauges(&self, gauges: Gauges) {
+        if let Some(Some(running)) = &self.on {
+            let _ = running.tx.try_send(Msg::Gauges(gauges));
+        }
+    }
+
+    /// Sends what is left, waiting [`STOP_WAIT`] at most.
+    pub fn stop(&mut self) {
+        let Some(Some(running)) = self.on.take() else {
+            return;
+        };
+        if let Ok(mut sink) = SINK.lock() {
+            *sink = None;
+        }
+        let Running { tx, done, .. } = running;
+        // the sender ends once it has read everything that is in the channel
+        drop(tx);
+        let _ = done.recv_timeout(STOP_WAIT);
+    }
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn start(root: &Path, include_content: bool) -> Option<Running> {
+    let targets = Targets::from_env(&process_env);
+    for problem in &targets.problems {
+        super::warn(&format!("klobuk serve: telemetry: {problem}"));
+    }
+    if targets.logs.is_none() && targets.metrics.is_none() {
+        return None;
+    }
+    let store = match SqliteStore::open(&root.join(".factory/factory.db")) {
+        Ok(store) => store,
+        Err(e) => {
+            super::warn(&format!("klobuk serve: telemetry: cannot read the store: {e}"));
+            return None;
+        }
+    };
+    // the positions are taken now, before the tick: its events are new to them
+    let logs = targets.logs.as_ref().map(|host| {
+        let log = EventLog::open_at(&store, root.join(LOGS_CURSOR), true);
+        (log, host.clone())
+    });
+    let metrics = targets.metrics.as_ref().map(|host| {
+        let log = EventLog::open_at(&store, root.join(METRICS_CURSOR), true);
+        (log, host.clone())
+    });
+    let include_content = Arc::new(std::sync::atomic::AtomicBool::new(include_content));
+    // one slot for every message that is kept, and the gauges of many ticks
+    let (tx, rx) = sync_channel(KEPT_MESSAGES);
+    let (finished, done) = sync_channel(1);
+    let root = root.to_path_buf();
+    let content = include_content.clone();
+    let spawned = std::thread::Builder::new()
+        .name("telemetry".into())
+        .spawn(move || {
+            send(&root, &store, logs, metrics, &content, &rx);
+            let _ = finished.send(());
+        });
+    if let Err(e) = spawned {
+        super::warn(&format!("klobuk serve: telemetry: cannot start: {e}"));
+        return None;
+    }
+    if let Ok(mut sink) = SINK.lock() {
+        *sink = Some(tx.clone());
+    }
+    Some(Running {
+        tx,
+        done,
+        include_content,
+    })
+}
+
+/// The work of the sender's thread, until the loop drops its end of the channel.
+fn send(
+    root: &Path,
+    store: &SqliteStore,
+    logs: Option<(EventLog, String)>,
+    metrics: Option<(EventLog, String)>,
+    include_content: &std::sync::atomic::AtomicBool,
+    rx: &Receiver<Msg>,
+) {
+    let status = Arc::new(Mutex::new(root.join(STATUS_FILE)));
+    let resource = records::resource(root);
+    let mut metrics = metrics.and_then(|(follower, host)| {
+        let outcome = Outcome::new("metrics", &host, &status);
+        let counted = root.join(COUNTED_FILE);
+        match metrics::Meters::new(resource.clone(), outcome, counted) {
+            Ok(meters) => Some((follower, meters)),
+            Err(()) => {
+                super::warn("klobuk serve: telemetry: cannot set up the export of metrics");
+                None
+            }
+        }
+    });
+    let mut logs = logs.and_then(|(follower, host)| {
+        match records::Sender::new(&resource, Outcome::new("logs", &host, &status)) {
+            Ok(sender) => Some((follower, sender)),
+            Err(()) => {
+                super::warn("klobuk serve: telemetry: cannot set up the export of logs");
+                None
+            }
+        }
+    });
+    let mut messages = VecDeque::new();
+    let mut next = Instant::now();
+    loop {
+        let stopping = match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(Msg::Gauges(gauges)) => {
+                if let Some((_, meters)) = &metrics {
+                    meters.gauges(&gauges);
+                }
+                false
+            }
+            Ok(Msg::Message(message)) => {
+                if logs.is_some() {
+                    if messages.len() == KEPT_MESSAGES {
+                        messages.pop_front();
+                    }
+                    messages.push_back(message);
+                }
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+        };
+        if !stopping && Instant::now() < next {
+            continue;
+        }
+        next = Instant::now() + POLL;
+        if let Some((follower, meters)) = &mut metrics {
+            follower.drain_pages(store, &mut |events| {
+                meters.count(store, events);
+                true
+            });
+        }
+        // before the logs: a receiver of logs that hangs must not take the metrics with it
+        if stopping {
+            if let Some((_, meters)) = metrics.take() {
+                meters.shutdown();
+            }
+        }
+        if let Some((follower, sender)) = &mut logs {
+            let content = include_content.load(std::sync::atomic::Ordering::Relaxed);
+            let filter = records::Filter::load(content);
+            let sent = follower.drain_pages(store, &mut |events| sender.events(events, filter.as_ref()))
+                && (messages.is_empty() || sender.messages(messages.make_contiguous(), filter.as_ref()));
+            if sent {
+                messages.clear();
+            } else {
+                next = Instant::now() + RETRY;
+            }
+        }
+        if stopping {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn targets(vars: &[(&str, &str)]) -> Targets {
+        Targets::from_env(&|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn a_kind_needs_an_address_of_its_own_or_the_general_one() {
+        assert_eq!(targets(&[]), Targets::default());
+        let traces = targets(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://a:1/v1/traces")]);
+        assert_eq!(traces, Targets::default());
+        let both = targets(&[(
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "http://user:key@a:4318/x?token=key",
+        )]);
+        assert_eq!(both.logs.as_deref(), Some("a:4318"));
+        assert_eq!(both.metrics.as_deref(), Some("a:4318"));
+        let one = targets(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://b/v1/logs")]);
+        assert_eq!((one.logs.as_deref(), one.metrics), (Some("b:443"), None));
+    }
+
+    #[test]
+    fn exporters_and_the_sdk_can_be_switched_off() {
+        let address = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318");
+        let no_logs = targets(&[address, ("OTEL_LOGS_EXPORTER", "none")]);
+        assert_eq!((no_logs.logs, no_logs.metrics.is_some()), (None, true));
+        let no_metrics = targets(&[address, ("OTEL_METRICS_EXPORTER", "None")]);
+        assert_eq!((no_metrics.logs.is_some(), no_metrics.metrics), (true, None));
+        assert_eq!(
+            targets(&[address, ("OTEL_SDK_DISABLED", "TRUE")]),
+            Targets::default()
+        );
+    }
+
+    #[test]
+    fn grpc_and_a_broken_address_are_said_without_the_address() {
+        let grpc = targets(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4317"),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+        ]);
+        assert_eq!((grpc.logs.as_deref(), grpc.problems.len()), (None, 2));
+        let broken = targets(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "secret-key")]);
+        assert_eq!(broken.problems.len(), 1);
+        assert!(!broken.problems[0].contains("secret"), "{broken:?}");
+    }
+}

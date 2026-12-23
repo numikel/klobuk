@@ -174,6 +174,14 @@ const EDITABLE: &[(&str, &str)] = &[
         "updates.check",
         "ask GitHub at most once a day for the latest release of klobuk and say when it is newer (nothing is downloaded)",
     ),
+    (
+        "telemetry.enabled",
+        "`klobuk serve` sends logs and metrics over OTLP/HTTP to the receiver of the OTEL_EXPORTER_OTLP_* variables",
+    ),
+    (
+        "telemetry.include_content",
+        "telemetry also carries the texts of events and messages, without home paths and watched words",
+    ),
 ];
 
 /// The `gate.*` keys are not a section of `config.toml` but a field of one `[[gate]]` table. They
@@ -274,6 +282,9 @@ const APPLIES: &[(&str, Applies)] = &[
     ("notify.every_minutes", Applies::NextTick),
     // the loop asks the refreshed config before every look
     ("updates.check", Applies::NextTick),
+    // `serve::serve_loop` hands the refreshed section to the telemetry at the start of every tick
+    ("telemetry.enabled", Applies::NextTick),
+    ("telemetry.include_content", Applies::NextTick),
 ];
 
 /// When a change of `key` takes effect. A key that is not classified counts as [`Applies::Restart`],
@@ -646,6 +657,20 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Notifications,
         kind: FieldKind::Bool,
         help: "ask GitHub once a day for a new release",
+    },
+    ConfigField {
+        key: "telemetry.enabled",
+        label: "Telemetry",
+        group: ConfigGroup::Notifications,
+        kind: FieldKind::Bool,
+        help: "send logs and metrics over OTLP",
+    },
+    ConfigField {
+        key: "telemetry.include_content",
+        label: "Telemetry text",
+        group: ConfigGroup::Notifications,
+        kind: FieldKind::Bool,
+        help: "also send texts, filtered",
     },
 ];
 

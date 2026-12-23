@@ -2,10 +2,19 @@
 
 mod common;
 
-use std::process::Output;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::Repo;
-use klobuk_core::{IssueStore, NewEvent};
+use klobuk_core::{
+    CommentType, GateResult, IssueStore, IssueType, NewComment, NewEvent, NewIssue, NewRun, NewValidation,
+    RunPatch, RunState, Status, ValidationKind,
+};
 use serde_json::{json, Value};
 
 const ONCE: [&str; 4] = ["serve", "--once", "--log-format", "json"];
@@ -245,4 +254,549 @@ fn a_tick_beside_a_running_loop_leaves_its_position_alone() {
         ["made.up"],
         "still new for the output that owns the position"
     );
+}
+
+// ---- OTLP ----
+
+/// What the receiver does with a request.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Accept,
+    Refuse,
+    /// Reads the request and never answers.
+    Hang,
+}
+
+#[derive(Clone)]
+struct Request {
+    path: String,
+    headers: String,
+    body: Value,
+}
+
+/// A local OTLP/HTTP receiver that keeps what it gets.
+struct Receiver {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Receiver {
+    fn start(answer: Answer) -> Receiver {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let receiver = Receiver {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            connections: Arc::default(),
+            requests: Arc::default(),
+        };
+        let (connections, requests) = (receiver.connections.clone(), receiver.requests.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let requests = requests.clone();
+                std::thread::spawn(move || serve_one(stream, answer, &requests));
+            }
+        });
+        receiver
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn bodies(&self, path: &str) -> Vec<Value> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|r| r.path == path)
+            .map(|r| r.body.clone())
+            .collect()
+    }
+
+    /// Every log record received, oldest request first.
+    fn logs(&self) -> Vec<Value> {
+        let mut found = Vec::new();
+        for body in self.bodies("/v1/logs") {
+            for resource in list(&body["resourceLogs"]) {
+                for scope in list(&resource["scopeLogs"]) {
+                    found.extend(list(&scope["logRecords"]));
+                }
+            }
+        }
+        found
+    }
+
+    /// The data points of the metric `name`, of the newest request that has it.
+    fn points(&self, name: &str) -> Vec<Value> {
+        for body in self.bodies("/v1/metrics").iter().rev() {
+            for resource in list(&body["resourceMetrics"]) {
+                for scope in list(&resource["scopeMetrics"]) {
+                    for metric in list(&scope["metrics"]) {
+                        if metric["name"] == name {
+                            let data = ["sum", "gauge", "histogram"]
+                                .iter()
+                                .find_map(|k| metric.get(*k))
+                                .unwrap();
+                            return list(&data["dataPoints"]);
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+fn list(v: &Value) -> Vec<Value> {
+    v.as_array().cloned().unwrap_or_default()
+}
+
+fn serve_one(stream: TcpStream, answer: Answer, requests: &Mutex<Vec<Request>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    loop {
+        let mut start = String::new();
+        if reader.read_line(&mut start).unwrap_or(0) == 0 {
+            return;
+        }
+        let path = start.split_whitespace().nth(1).unwrap_or_default().to_string();
+        let mut headers = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(n) = lower.strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap_or(0);
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        requests.lock().unwrap().push(Request { path, headers, body });
+        let status = match answer {
+            Answer::Accept => "200 OK",
+            Answer::Refuse => "500 Internal Server Error",
+            Answer::Hang => {
+                std::thread::sleep(Duration::from_secs(600));
+                return;
+            }
+        };
+        let _ = write!(
+            writer,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+    }
+}
+
+/// The attributes of a record, a data point or a resource, by key.
+fn attributes(of: &Value) -> BTreeMap<String, String> {
+    list(&of["attributes"])
+        .iter()
+        .map(|a| {
+            let value = &a["value"];
+            let text = ["stringValue", "intValue", "doubleValue", "boolValue"]
+                .iter()
+                .find_map(|k| value.get(*k))
+                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                .unwrap_or_else(|| value.to_string());
+            (a["key"].as_str().unwrap().to_string(), text)
+        })
+        .collect()
+}
+
+fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The number of a data point: `asDouble`, `asInt`, or the sum of a histogram.
+fn number(point: &Value) -> f64 {
+    ["asDouble", "asInt", "sum"]
+        .iter()
+        .find_map(|k| point.get(*k))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or_else(|| panic!("no number: {point}"))
+}
+
+/// The point of `name` with exactly the labels `pairs`.
+fn point(receiver: &Receiver, name: &str, pairs: &[(&str, &str)]) -> Value {
+    let points = receiver.points(name);
+    points
+        .iter()
+        .find(|p| attributes(p) == labels(pairs))
+        .unwrap_or_else(|| panic!("{name} {pairs:?}: {points:?}"))
+        .clone()
+}
+
+fn kinds_of(records: &[Value]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|r| attributes(r).get("klobuk.event.kind").cloned())
+        .collect()
+}
+
+fn telemetry_on(r: &Repo, content: bool) {
+    r.set_config("telemetry.enabled", "true");
+    r.set_config("telemetry.include_content", &content.to_string());
+}
+
+/// `klobuk` with no `OTEL_*` of the real environment and with `env`.
+fn otel(r: &Repo, env: &[(&str, &str)]) -> Command {
+    let mut c = r.klobuk();
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("OTEL_") {
+            c.env_remove(name);
+        }
+    }
+    c.env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json");
+    c.envs(env.iter().copied());
+    c
+}
+
+fn once(r: &Repo, env: &[(&str, &str)]) -> Output {
+    let out = otel(r, env).args(["serve", "--once"]).output().unwrap();
+    assert!(out.status.success(), "{}", both(&out));
+    out
+}
+
+fn both(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A repository whose loop only waits for the owner, so `--until-done` runs to its tick limit.
+fn park(r: &Repo) {
+    let task: klobuk_core::IssueId = r.create_issue("Oil the gate", &[]).parse().unwrap();
+    r.store()
+        .add_comment(&NewComment {
+            issue_id: task.clone(),
+            author: format!("agent:{task}"),
+            kind: CommentType::Question,
+            to_lane: "human".into(),
+            body: "Which oil?".into(),
+            reply_to: None,
+        })
+        .unwrap();
+}
+
+fn to(receiver: &Receiver) -> Vec<(&str, &str)> {
+    vec![("OTEL_EXPORTER_OTLP_ENDPOINT", receiver.url.as_str())]
+}
+
+#[test]
+fn with_telemetry_off_no_connection_is_opened() {
+    let r = Repo::initialised();
+    let receiver = Receiver::start(Answer::Accept);
+    once(&r, &to(&receiver));
+    append(&r, "made.up", json!({}));
+    once(&r, &to(&receiver));
+    assert_eq!(receiver.connections(), 0);
+}
+
+#[test]
+fn the_logs_start_at_the_current_event_and_carry_only_listed_fields() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::Accept);
+    append(&r, "claim.taken", json!({ "worker": "asf-1" }));
+    once(&r, &to(&receiver));
+    assert!(!kinds_of(&receiver.logs()).contains(&"claim.taken".to_string()));
+
+    append(
+        &r,
+        "run.stop",
+        json!({ "stop_hook_active": true, "last_assistant_message": "SECRET TEXT" }),
+    );
+    append(&r, "made.up", json!({ "note": "SECRET TEXT" }));
+    once(&r, &to(&receiver));
+
+    let records = receiver.logs();
+    assert_eq!(kinds_of(&records), ["run.stop", "made.up"], "{records:?}");
+    let stop = attributes(&records[0]);
+    assert_eq!(stop["klobuk.issue"], "asf-1");
+    assert_eq!(stop["klobuk.run"], "run-1");
+    assert_eq!(stop["klobuk.field.stop_hook_active"], "true");
+    let seq: u64 = stop["klobuk.event.seq"].parse().unwrap();
+    assert_eq!(attributes(&records[1])["klobuk.event.seq"], (seq + 1).to_string());
+    assert_eq!(records[0]["severityText"], "info");
+    for record in &records {
+        assert!(!record.to_string().contains("SECRET"), "{record}");
+    }
+    let resource = attributes(&receiver.bodies("/v1/logs")[0]["resourceLogs"][0]["resource"]);
+    assert_eq!(resource["service.name"], "klobuk");
+    assert_eq!(resource["service.version"], env!("CARGO_PKG_VERSION"));
+    assert!(!resource["service.instance.id"].is_empty());
+    let name = r.path().file_name().unwrap().to_string_lossy();
+    assert_eq!(resource["vcs.repository.name"], name);
+}
+
+#[test]
+fn content_goes_out_filtered_and_stays_in_without_a_working_filter() {
+    let r = Repo::initialised();
+    telemetry_on(&r, true);
+    let receiver = Receiver::start(Answer::Accept);
+    let private = r.path().join("private.toml");
+    std::fs::write(&private, "watch = [\"zelda\"]\n").unwrap();
+    let mut env = to(&receiver);
+    env.push((common::ENV_PRIVATE_FILE, private.to_str().unwrap()));
+    once(&r, &env);
+
+    append(
+        &r,
+        "run.stop",
+        json!({ "last_assistant_message": "asked Zelda, see /home/anna/notes.md", "surprise": "SURPRISE" }),
+    );
+    append(&r, "made.up", json!({ "note": "SURPRISE" }));
+    once(&r, &env);
+    let records = receiver.logs();
+    let stop = attributes(&records[0]);
+    assert_eq!(
+        stop["klobuk.content.last_assistant_message"],
+        "asked [redacted], see ~/notes.md"
+    );
+    assert!(!format!("{records:?}").contains("SURPRISE"), "{records:?}");
+
+    std::fs::write(&private, "watch = [").unwrap();
+    append(
+        &r,
+        "run.stop",
+        json!({ "last_assistant_message": "BROKEN FILTER" }),
+    );
+    once(&r, &env);
+    let records = receiver.logs();
+    assert_eq!(kinds_of(&records).last().unwrap(), "run.stop");
+    assert!(!format!("{records:?}").contains("BROKEN FILTER"), "{records:?}");
+}
+
+#[test]
+fn every_metric_arrives_with_its_values_and_labels() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::Accept);
+    let task = r.create_issue("Sweep the yard", &[]);
+    let limits = |used: f64| json!({ "used_percentage": used, "resets_at": 4_102_444_800_i64, "observed_at": 1_800_000_000_i64 });
+    std::fs::write(
+        r.path().join("limits.json"),
+        json!({ "five_hour": limits(42.0), "seven_day": limits(7.0) }).to_string(),
+    )
+    .unwrap();
+    once(&r, &to(&receiver));
+
+    let store = r.store();
+    let task_id: klobuk_core::IssueId = task.parse().unwrap();
+    let review = store
+        .create_issue(&NewIssue {
+            title: format!("Review {task}: Sweep the yard"),
+            kind: IssueType::Review,
+            parent_id: Some(task_id.clone()),
+            status: Status::Backlog,
+            ..NewIssue::default()
+        })
+        .unwrap();
+    for (issue, state, cost) in [
+        (&task_id, RunState::Succeeded, 1.5),
+        (&review.id, RunState::Failed, 0.25),
+    ] {
+        let run = store
+            .create_run(&NewRun {
+                issue_id: issue.clone(),
+                runtime: "herdr".into(),
+                worktree: "wt".into(),
+                branch: "feat/x".into(),
+                base_sha: "abc".into(),
+                budget_usd: None,
+            })
+            .unwrap();
+        let started =
+            time::OffsetDateTime::parse(&run.started_at, &time::format_description::well_known::Rfc3339)
+                .unwrap();
+        let finished = (started + time::Duration::seconds(120))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        store
+            .update_run(
+                &run.id,
+                &RunPatch {
+                    state: Some(state),
+                    cost_usd: Some(cost),
+                    finished_at: Some(finished),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+    }
+    let gate = |name: &str, ok: bool, duration_ms: u64| GateResult {
+        name: name.into(),
+        ok,
+        exit_code: Some(i32::from(!ok)),
+        duration_ms,
+        tail: "SECRET TEXT".into(),
+        attempts: 1,
+    };
+    store
+        .record_validation(&NewValidation {
+            issue_id: task_id.clone(),
+            run_id: None,
+            kind: ValidationKind::Verify,
+            attempt: None,
+            head: None,
+            started_at: "2026-01-15T10:00:00Z".into(),
+            ok: false,
+            note: None,
+            gates: vec![gate("fmt", true, 2_000), gate("test", false, 90_000)],
+        })
+        .unwrap();
+    let comment = |author: String, to: &klobuk_core::IssueId, kind, body: &str| {
+        store
+            .add_comment(&NewComment {
+                issue_id: to.clone(),
+                author,
+                kind,
+                to_lane: "human".into(),
+                body: body.into(),
+                reply_to: None,
+            })
+            .unwrap();
+    };
+    comment(
+        format!("agent:{}", review.id),
+        &task_id,
+        CommentType::Decision,
+        "approve\nRan: none",
+    );
+    comment(
+        format!("agent:{task}"),
+        &task_id,
+        CommentType::Question,
+        "Which broom?",
+    );
+    drop(store);
+    once(&r, &to(&receiver));
+
+    let worker = [("role", "worker"), ("result", "succeeded")];
+    let reviewer = [("role", "reviewer"), ("result", "failed")];
+    assert_eq!(number(&point(&receiver, "klobuk.run.cost", &worker)), 1.5);
+    assert_eq!(number(&point(&receiver, "klobuk.run.cost", &reviewer)), 0.25);
+    assert_eq!(number(&point(&receiver, "klobuk.run.duration", &worker)), 120.0);
+    let fmt = [("gate", "fmt"), ("stage", "verify"), ("result", "pass")];
+    let test = [("gate", "test"), ("stage", "verify"), ("result", "fail")];
+    assert_eq!(number(&point(&receiver, "klobuk.gate.duration", &fmt)), 2.0);
+    assert_eq!(number(&point(&receiver, "klobuk.gate.duration", &test)), 90.0);
+    let approve = [("verdict", "approve")];
+    assert_eq!(number(&point(&receiver, "klobuk.review.verdicts", &approve)), 1.0);
+    assert_eq!(number(&point(&receiver, "klobuk.workers.active", &[])), 0.0);
+    assert_eq!(number(&point(&receiver, "klobuk.queue.size", &[])), 0.0);
+    // the question, and the failed run of the reviewer
+    assert_eq!(number(&point(&receiver, "klobuk.waiting_for_owner", &[])), 2.0);
+    for (window, used) in [("five_hour", 42.0), ("weekly", 7.0)] {
+        let p = point(&receiver, "klobuk.limit.used", &[("window", window)]);
+        assert_eq!(number(&p), used);
+    }
+    for body in receiver.bodies("/v1/metrics") {
+        let text = body.to_string();
+        assert!(!text.contains(&task) && !text.contains("SECRET"), "{text}");
+    }
+}
+
+#[test]
+fn a_kind_of_data_goes_out_only_with_an_address_and_an_exporter() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::Accept);
+    let traces = format!("{}/v1/traces", receiver.url);
+    let only_traces = [("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces.as_str())];
+    once(&r, &only_traces);
+    append(&r, "made.up", json!({}));
+    once(&r, &only_traces);
+    assert_eq!(receiver.connections(), 0);
+
+    let mut env = to(&receiver);
+    env.push(("OTEL_LOGS_EXPORTER", "none"));
+    once(&r, &env);
+    append(&r, "made.up", json!({}));
+    once(&r, &env);
+    assert!(receiver.bodies("/v1/logs").is_empty());
+    assert!(!receiver.bodies("/v1/metrics").is_empty());
+}
+
+#[test]
+fn what_could_not_be_sent_goes_out_after_a_restart() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let down = Receiver::start(Answer::Refuse);
+    once(&r, &to(&down));
+    append(&r, "made.up", json!({}));
+    once(&r, &to(&down));
+
+    let up = Receiver::start(Answer::Accept);
+    once(&r, &to(&up));
+    assert!(
+        kinds_of(&up.logs()).contains(&"made.up".to_string()),
+        "{:?}",
+        up.logs()
+    );
+}
+
+#[test]
+fn a_receiver_that_hangs_holds_the_stop_for_a_few_seconds_only() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::Hang);
+    let mut env = to(&receiver);
+    env.push(("OTEL_EXPORTER_OTLP_TIMEOUT", "600000"));
+    park(&r);
+    once(&r, &env);
+    append(&r, "made.up", json!({}));
+
+    let started = Instant::now();
+    let mut c = otel(&r, &env);
+    c.args(["serve", "--until-done", "--max-ticks", "3", "--interval", "1"]);
+    let out = c.output().unwrap();
+    let took = started.elapsed();
+    assert!(receiver.connections() > 0, "{}", both(&out));
+    // 2 s of ticks, at most 5 s for the data and a wide margin for a loaded machine
+    assert!(took < Duration::from_secs(120), "{took:?}");
+}
+
+#[test]
+fn a_receiver_that_is_down_is_warned_about_once_and_the_key_is_never_shown() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::Refuse);
+    let mut env = to(&receiver);
+    env.push((
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "authorization=Bearer INVENTED-KEY-123",
+    ));
+    env.push(("OTEL_METRIC_EXPORT_INTERVAL", "500"));
+    park(&r);
+    once(&r, &env);
+    append(&r, "made.up", json!({}));
+
+    let mut c = otel(&r, &env);
+    c.args(["serve", "--until-done", "--max-ticks", "8", "--interval", "1"]);
+    let out = c.output().unwrap();
+    let text = both(&out);
+    assert_eq!(text.matches("cannot send logs").count(), 1, "{text}");
+    assert_eq!(text.matches("cannot send metrics").count(), 1, "{text}");
+    assert!(!text.contains("INVENTED-KEY"), "{text}");
+    let requests = receiver.requests.lock().unwrap();
+    assert!(requests.iter().any(|r| r.headers.contains("INVENTED-KEY-123")));
+    drop(requests);
+    for file in std::fs::read_dir(r.path().join(".factory/runs")).unwrap() {
+        let path = file.unwrap().path();
+        let kept = std::fs::read(&path).unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&kept).contains("INVENTED-KEY"));
+    }
 }

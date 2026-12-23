@@ -70,6 +70,7 @@ use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::keep_awake::{self, agent_at_work, loop_goes_on, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
+use crate::telemetry::otlp::{Gauges, Telemetry};
 use crate::telemetry::{self, EventLog, Level, LogFormat};
 use crate::update_check;
 use crate::usage_probe::Probe;
@@ -645,6 +646,42 @@ fn drain(events: &mut Option<EventLog>, ctx: &Ctx) {
     }
 }
 
+/// Hands the telemetry what the store shows now. A read that fails leaves the gauges out.
+fn send_gauges(telemetry: &Telemetry, ctx: &Ctx) {
+    if !telemetry.is_sending() {
+        return;
+    }
+    match gauges(ctx) {
+        Ok(gauges) => telemetry.gauges(gauges),
+        Err(e) => telemetry::warn(&format!("klobuk serve: telemetry: {}", e.message)),
+    }
+}
+
+fn gauges(ctx: &Ctx) -> Result<Gauges, AppError> {
+    let runs = ctx.store.runs(None, true)?;
+    let queue = ctx.store.merge_queue()?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let reading = ctx.limits_file.as_ref().and_then(|f| read_limits(&f.path));
+    let mut limits = Vec::new();
+    if let Some(reading) = reading {
+        for (name, window) in [("five_hour", reading.five_hour), ("weekly", reading.seven_day)] {
+            if let Some(w) = window {
+                // a window that has reset since the reading is not used any more
+                limits.push((name, if w.resets_at > now { w.used_percentage } else { 0.0 }));
+            }
+        }
+    }
+    Ok(Gauges {
+        workers_active: runs.iter().filter(|r| run_is_busy(r.state)).count() as u64,
+        queue_size: queue
+            .iter()
+            .filter(|m| merge_is_busy(m.state) || m.state == MergeState::Reviewing)
+            .count() as u64,
+        waiting_for_owner: owner_waits(ctx)?.len() as u64,
+        limits,
+    })
+}
+
 /// What a tick report says that no event does: the JSON output has the events in its place.
 fn log_report(t: &TickReport, checkout_changed: bool, pause_changed: bool) {
     for e in &t.start_errors {
@@ -964,6 +1001,8 @@ struct Heartbeat {
     warned: bool,
     /// The events the loop writes out; `None` unless the output is JSON.
     events: Option<EventLog>,
+    /// Logs and metrics over OTLP, as `[telemetry]` says.
+    telemetry: Telemetry,
 }
 
 impl Heartbeat {
@@ -974,6 +1013,7 @@ impl Heartbeat {
             pulse: Pulse::start(mode, 0, None, &now_rfc3339()),
             warned: false,
             events: None,
+            telemetry: Telemetry::new(root),
         };
         hb.set_limits(cfg, a);
         hb.pulse.lock = true;
@@ -1289,9 +1329,15 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         // a running loop owns the position of the log
         let alone = serve_pulse::lock_held(&ctx.root) != Some(true);
         let mut events = follow_events(&ctx, a, alone);
+        let mut otlp = Telemetry::new(&ctx.root);
+        if alone {
+            otlp.follow(&ctx.config.telemetry);
+        }
         worker::close_leftover_workspaces(&ctx, &mut || {})?;
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false);
         drain(&mut events, &ctx);
+        send_gauges(&otlp, &ctx);
+        otlp.stop();
         let t = t?;
         if a.log_format == LogFormat::Json {
             // the warning above already listed the uncommitted files; a pause is news to this one tick
@@ -1343,6 +1389,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // what was written while no loop ran goes out first
     hb.events = follow_events(&ctx, a, true);
     drain(&mut hb.events, &ctx);
+    hb.telemetry.follow(&ctx.config.telemetry);
     // What a stopped serve left mid-way would never be touched again: no gate run is behind it now.
     match merge::recover_orphans(&ctx) {
         Ok(recovered) if !recovered.is_empty() => {
@@ -1383,6 +1430,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         telemetry::info("klobuk serve: waiting for the gate run in flight before it exits");
         let _ = gate.wait_finished();
     }
+    hb.telemetry.stop();
     result
 }
 
@@ -1415,6 +1463,7 @@ fn serve_loop(
             telemetry::warn(&format!("klobuk serve: {warning}"));
         }
         hb.set_limits(&ctx.config, a);
+        hb.telemetry.follow(&ctx.config.telemetry);
         // on a thread of its own: GitHub never holds up a tick
         update_check::look_in_background(ctx.config.updates.check);
         let ticked = tick(
@@ -1468,6 +1517,7 @@ fn serve_loop(
             }
         };
         hb.beat(ticks);
+        send_gauges(&hb.telemetry, ctx);
         follow_keep_awake(ctx, &mut awake, gate.is_busy(), a.dispatch, moved);
         if a.until_done {
             let assessment = assess(ctx, a.dispatch, gate)?;
@@ -1481,6 +1531,8 @@ fn serve_loop(
                 // before `finish`, which exits the process for `stuck`
                 hb.stop(reason.as_str());
                 drain(&mut hb.events, ctx);
+                // `finish` can exit the process, which runs no destructor
+                hb.telemetry.stop();
                 return finish(cli, ticks, reason, assessment);
             }
             // Going on: when the loop is idle on the owner, say so in the pulse and (once) on stdout.

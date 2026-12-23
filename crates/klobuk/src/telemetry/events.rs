@@ -185,8 +185,13 @@ impl EventLog {
     }
 
     pub(super) fn open_on(store: &impl Source, root: &Path, keep: bool) -> EventLog {
+        EventLog::open_at(store, root.join(CURSOR_FILE), keep)
+    }
+
+    /// A follower with the position file `path`: each output has its own.
+    pub(super) fn open_at(store: &impl Source, path: PathBuf, keep: bool) -> EventLog {
         let mut log = EventLog {
-            path: root.join(CURSOR_FILE),
+            path,
             keep,
             file: None,
             saved: None,
@@ -205,6 +210,42 @@ impl EventLog {
     pub(super) fn drain_to(&mut self, store: &impl Source, out: &mut dyn FnMut(&Value) -> bool) {
         if let Err(e) = self.follow(store, out) {
             self.warn(&e);
+        }
+    }
+
+    /// Hands `send` the new events a page at a time. A page that `send` could not deliver stays new,
+    /// and `false` says so.
+    pub(super) fn drain_pages(
+        &mut self,
+        store: &impl Source,
+        send: &mut dyn FnMut(&[Event]) -> bool,
+    ) -> bool {
+        match self.pages(store, send) {
+            Ok(sent) => sent,
+            Err(e) => {
+                self.warn(&e);
+                true
+            }
+        }
+    }
+
+    fn pages(&mut self, store: &impl Source, send: &mut dyn FnMut(&[Event]) -> bool) -> Result<bool, String> {
+        let mut at = self.position(store)?;
+        self.save(&at);
+        loop {
+            let page = store.since(at.seq, PAGE).map_err(cannot_read_events)?;
+            let Some(last) = page.last() else {
+                return Ok(true);
+            };
+            if !send(&page) {
+                return Ok(false);
+            }
+            at = Position {
+                seq: last.seq,
+                ts: last.ts.clone(),
+            };
+            self.at = Some(at.clone());
+            self.save(&at);
         }
     }
 

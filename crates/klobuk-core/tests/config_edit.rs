@@ -967,3 +967,24 @@ fn the_update_check_is_on_by_default_and_can_be_turned_off() {
     assert!(set_key("", "updates.check", "maybe").is_err());
     assert!(Config::default_toml().contains("[updates]"));
 }
+
+#[test]
+fn telemetry_is_off_by_default_and_its_switches_can_be_set() {
+    let off = Config::from_toml("").unwrap().telemetry;
+    assert!(!off.enabled && !off.include_content && !off.workers);
+    let out = set_key("", "telemetry.enabled", "true").unwrap();
+    let out = set_key(&out, "telemetry.include_content", "true").unwrap();
+    let on = Config::from_toml(&out).unwrap().telemetry;
+    assert!(on.enabled && on.include_content && !on.workers);
+    for key in ["telemetry.enabled", "telemetry.include_content"] {
+        let field = fields().iter().find(|f| f.key == key).unwrap();
+        assert_eq!(field.kind, FieldKind::Bool);
+        assert_eq!(field.group, ConfigGroup::Notifications);
+        assert_eq!(field.default_value().as_deref(), Some("false"));
+        assert_eq!(
+            klobuk_core::config_edit::applies(key),
+            klobuk_core::config_edit::Applies::NextTick
+        );
+    }
+    assert!(Config::default_toml().contains("[telemetry]"));
+}

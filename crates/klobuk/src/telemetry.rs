@@ -8,6 +8,7 @@
 //! A line that cannot be written is dropped: telemetry never stops the factory.
 
 mod events;
+pub mod otlp;
 #[cfg(test)]
 mod tests;
 
@@ -70,6 +71,7 @@ pub fn error(text: &str) {
 
 /// A message about an issue or a run: stderr as text, a line of stdout as JSON.
 pub fn message(level: Level, issue: Option<&IssueId>, run: Option<&str>, text: &str) {
+    otlp::forward(level, issue, run, text);
     match installed() {
         None => eprintln!("{text}"),
         Some(LogFormat::Text) => {

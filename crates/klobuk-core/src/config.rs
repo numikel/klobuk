@@ -503,6 +503,18 @@ impl Default for UpdatesCfg {
     }
 }
 
+/// `[telemetry]`: logs and metrics over OTLP. The address and the headers of the receiver come from the
+/// `OTEL_EXPORTER_OTLP_*` variables only: this file is committed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryCfg {
+    pub enabled: bool,
+    /// Adds the texts of events and messages, after the filter for home paths and watched words.
+    pub include_content: bool,
+    /// Telemetry of the worker sessions; nothing reads it yet.
+    pub workers: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -522,6 +534,7 @@ pub struct Config {
     pub limits: LimitsCfg,
     pub commits: CommitCfg,
     pub updates: UpdatesCfg,
+    pub telemetry: TelemetryCfg,
 }
 
 const TEMPLATE: &str = r#"# Klobuk configuration (committed). Unknown sections are ignored.
@@ -630,6 +643,11 @@ after_reset = "resume"      # resume | wait: after the reset of a window the loo
 
 [updates]
 check = true              # at most once a day ask GitHub for the latest release of klobuk and say when it is newer; the request carries only "klobuk/<version>"; nothing is downloaded
+
+[telemetry]               # logs and metrics of `klobuk serve` over OTLP/HTTP; the receiver is named by the OTEL_EXPORTER_OTLP_* variables only
+enabled = false
+include_content = false   # also send the texts of events and messages, without home paths and watched words
+workers = false           # telemetry of the worker sessions; not used yet
 "#;
 
 impl Config {
