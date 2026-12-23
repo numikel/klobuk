@@ -543,7 +543,7 @@ fn range(s: &str) -> Option<(usize, usize, &str)> {
     }
     rest.chars()
         .next()
-        .is_none_or(|c| c.is_whitespace() || c == '(' || c == '.')
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '.' | ','))
         .then_some((lo, hi, rest))
 }
 
@@ -655,18 +655,42 @@ fn bullet(line: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The colon that ends the numbers of a `Ran:` entry: the first one outside brackets.
+/// The colon that ends the numbers of a `Ran:` entry: the first one outside brackets that is not
+/// half of a `::` of the command.
 fn split_entry(part: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
     for (at, c) in part.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => return Some((&part[..at], &part[at + 1..])),
+            ':' if depth == 0 && !part[at + 1..].starts_with(':') && !part[..at].ends_with(':') => {
+                return Some((&part[..at], &part[at + 1..]))
+            }
             _ => {}
         }
     }
     None
+}
+
+/// A part of a `Ran:` line without a colon that begins as an entry does: `1, 2`, `3 cargo test`.
+fn lacks_colon(part: &str) -> bool {
+    let part = part.trim();
+    split_entry(part).is_none()
+        && names_criteria(part)
+        && (part.starts_with(|c: char| c.is_alphabetic()) || range(part).is_some())
+}
+
+/// Whether `command` ends inside quotes, so that the semicolon after it was one of its own.
+fn open_quote(command: &str) -> bool {
+    let mut open = None;
+    for c in command.chars() {
+        match open {
+            None if c == '\'' || c == '"' => open = Some(c),
+            Some(quote) if quote == c => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
 }
 
 /// Cuts a `Ran:` line at its semicolons, but not at one inside a remark among the numbers of an
@@ -721,15 +745,24 @@ fn ran_entries(line: &str) -> (Vec<Entry>, bool) {
                 continue;
             }
         }
+        unread |= lacks_colon(part) && !entries.last().is_some_and(|(_, cmd)| open_quote(cmd));
         if let Some((_, cmd)) = entries.last_mut() {
             cmd.push(';');
             cmd.push_str(part);
-        } else if split_entry(part).is_none() {
-            // `2 cargo test`: the colon is missing
-            unread |= range(part.trim()).is_some_and(|(_, _, rest)| !rest.is_empty());
         }
     }
     (entries, unread)
+}
+
+/// Whether the text of a finding is a tick line: its list can be read as criterion numbers.
+fn written_as_ticks(finding: &str) -> bool {
+    if let Some(rest) = tagged(finding, "ran:") {
+        let (entries, unread) = ran_entries(rest);
+        return unread || !entries.is_empty();
+    }
+    ["read:", "failing:"]
+        .iter()
+        .any(|tag| tagged(finding, tag).is_some_and(|l| read_list(l).starts_readable))
 }
 
 /// What [`parse_checks`] and [`unread_lines`] read from one verdict.
@@ -851,11 +884,17 @@ fn read_ticks(body: &str, criteria: usize) -> Ticks {
     let changes = matches!(verdict, Verdict::Changes(_));
     let mut lines = body.lines().map(str::trim).skip_while(|l| l.is_empty());
     // a finding has begun: on the verdict line or with a bullet
-    let mut in_finding = changes
-        && lines
-            .next()
-            .and_then(|l| tagged(l, "changes:"))
-            .is_some_and(|rest| !rest.is_empty());
+    let mut in_finding = false;
+    if let Some((line, rest)) = lines
+        .next()
+        .and_then(|l| Some((l, tagged(l, "changes:")?)))
+        .filter(|(_, rest)| changes && !rest.is_empty())
+    {
+        in_finding = true;
+        if written_as_ticks(rest) {
+            t.report(line);
+        }
+    }
     for line in lines {
         let item = bullet(line);
         // under `approve` no bullet is a finding, so a bulleted tick line is a tick line
@@ -868,8 +907,12 @@ fn read_ticks(body: &str, criteria: usize) -> Ticks {
             t.tick(line, rest, CheckKind::Read, in_finding, true);
         } else if let Some(rest) = tagged(unbulleted, "failing:") {
             t.tick(line, rest, CheckKind::Failing, in_finding, changes);
-        } else if item.is_some_and(|i| !i.is_empty() && !is_record_line(i)) {
+        } else if let Some(finding) = item.filter(|i| !i.is_empty() && !is_record_line(i)) {
             in_finding = changes;
+            // it goes to the author as a finding and ticks nothing: say so
+            if changes && written_as_ticks(finding) {
+                t.report(line);
+            }
         }
     }
     t
@@ -1441,6 +1484,15 @@ mod tests {
             ("Ran: criterion 2: cargo test", &[]),
             ("Ran: 2 cargo test", &[]),
             ("Ran: 2:", &[]),
+            // a colon is missing
+            ("Ran: 1, 2", &[]),
+            ("Ran: 1, 2 cargo test", &[]),
+            ("Ran: 1-3", &[]),
+            ("Ran: #2", &[]),
+            ("Ran: criterion 2 cargo test", &[]),
+            ("Ran: 1; 2: cargo test", &[2]),
+            ("Ran: 1: cargo test; 2, 3 cargo build", &[1]),
+            ("Ran: 1, 2 cargo test a::b", &[]),
             ("Failing: 2", &[]), // under `approve` nothing fails
         ] {
             let body = format!("approve\n{line}");
@@ -1455,6 +1507,50 @@ mod tests {
         let body = "approve\n- Ran: 1: cargo test\n* Read: 2-3\nRead: (4, 5)";
         assert_eq!(parse_checks(body, 5).into_keys().collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(unread_lines(body, 5), ["Read: (4, 5)"]);
+    }
+
+    #[test]
+    fn a_semicolon_inside_quotes_before_a_number_is_not_a_missing_colon() {
+        let body = "approve\nRan: 1: git grep 'a; 2 b'; 2: git grep \"c; 3\"";
+        assert!(unread_lines(body, 3).is_empty(), "{:?}", unread_lines(body, 3));
+        assert_eq!(
+            parse_checks(body, 3)[&1].detail.as_deref(),
+            Some("git grep 'a; 2 b'")
+        );
+    }
+
+    /// Under `changes:` such a line is a finding: it goes to the author and ticks nothing.
+    #[test]
+    fn a_tick_line_written_as_a_finding_is_reported() {
+        for (body, line) in [
+            ("changes:\n- Read: 1, 3\n- a.rs:1: wrong", "- Read: 1, 3"),
+            ("changes:\n* Failing: 2\n- a.rs:1: wrong", "* Failing: 2"),
+            (
+                "changes:\n- Ran: 1: cargo test\n- a.rs:1: wrong",
+                "- Ran: 1: cargo test",
+            ),
+            ("changes:\n- Ran: 1, 2\n- a.rs:1: wrong", "- Ran: 1, 2"),
+            (
+                "changes:\n- a.rs:1: wrong\n- Read: 1-3 (in the diff)",
+                "- Read: 1-3 (in the diff)",
+            ),
+            ("changes: Read: 1, 3\n- a.rs:1: wrong", "changes: Read: 1, 3"),
+        ] {
+            assert!(parse_checks(body, 3).is_empty(), "{body}");
+            assert_eq!(unread_lines(body, 3), [line], "{body}");
+            let Some(Verdict::Changes(findings)) = parse_verdict(body) else {
+                panic!("{body}");
+            };
+            assert_eq!(findings.len(), 2, "{body}");
+        }
+        for prose in [
+            "- Read: the header is never written",
+            "- Failing: 2 tests of the suite time out",
+            "- Ran: the loop twice",
+        ] {
+            let body = format!("changes:\n{prose}");
+            assert!(unread_lines(&body, 3).is_empty(), "{prose}");
+        }
     }
 
     #[test]

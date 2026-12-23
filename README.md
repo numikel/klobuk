@@ -656,7 +656,9 @@ In these lists klobuk also reads ranges (`1-3`, `1–3`), `and`, a leading `#`, 
 a remark in brackets. A line that names criteria and cannot be read in full is shown in the Log view
 with its review round and text (event `review.line_unread`), and what could be read still counts.
 Below a finding only a list of bare numbers ticks anything, so that a wrapped line of prose stays
-part of its finding.
+part of its finding. Under
+`changes:` a `Ran:`, `Read:` or `Failing:` line written as a bullet is a finding: it ticks nothing and
+is shown in the same way.
 When the loop reads the verdict it saves the result with the issue (round, time, reviewer run) and
 writes `checklist.md` next to the kept brief. `klobuk issue show` and the details in the Board view
 mark each criterion `[x]` confirmed, `[!]` failing, `[-]` not run or `[ ]` unsettled, with the
