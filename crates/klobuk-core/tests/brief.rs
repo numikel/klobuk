@@ -1053,6 +1053,7 @@ After the verdict line, in this order:
 - `Read:` one plain line (not a bullet): the numbers of the criteria you settled from the diff, separated by commas. Leave the line out when there are none.
 - `Failing:` under `changes:` only, one plain line (not a bullet): the numbers of the criteria that do not hold, separated by commas. Each still needs its finding bullet.
 - `Notes:` one plain line (not a bullet), only if you have notes, separated by semicolons. It stays on record and is not sent back as work.
+- In the number lists of these four lines klobuk also reads ranges (`1-3`), `and`, `#2`, a final full stop and a remark in brackets; write them above the bullets, and nothing else among the numbers.
 - Under `changes:` only: one bullet (`- ...`) per finding, saying where (file and line, or the criterion), what goes wrong (the input or sequence of events and the wrong result) and every other place with the same mistake.
 
 A good finding reads like this: src/report.rs:88: exporting an empty list writes no header row, so the importer rejects the file; export_csv at src/report.rs:140 does the same.
