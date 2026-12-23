@@ -401,7 +401,7 @@ fn gh_sync_mirrors_issues_closes_done_ones_and_is_idempotent() {
     assert_eq!(gh(&f).issue_list(f.repo.path()).unwrap().len(), 2);
 
     // local terminal → remote closed with a reason
-    f.repo.ok(&["issue", "status", &second, "cancelled"]);
+    f.repo.set_status(&second, "cancelled");
     let res = f.repo.ok(&["gh", "sync"]);
     assert_eq!(res["closed"][0]["id"], second, "{res}");
     assert_eq!(res["closed"][0]["number"], 2);
@@ -440,7 +440,7 @@ fn gh_sync_dry_run_reports_without_touching_github_or_labels() {
 #[test]
 fn gh_sync_skips_terminal_issues_that_were_never_mirrored() {
     let f = setup();
-    f.repo.ok(&["issue", "status", &f.issue, "cancelled"]);
+    f.repo.set_status(&f.issue, "cancelled");
     let res = f.repo.ok(&["gh", "sync"]);
     assert_eq!(res["skipped"], serde_json::json!([f.issue]), "{res}");
     assert!(gh(&f).issue_list(f.repo.path()).unwrap().is_empty());
@@ -508,7 +508,7 @@ fn gh_sync_ignores_forged_markers_and_reports_duplicate_mirrors() {
     assert_eq!(res["duplicates"][0]["used"], 2, "{res}");
     assert_eq!(res["duplicates"][0]["ignored"], serde_json::json!([4]), "{res}");
     // closing asf-1 closes the recorded mirror only
-    f.repo.ok(&["issue", "status", &f.issue, "cancelled"]);
+    f.repo.set_status(&f.issue, "cancelled");
     let res = f.repo.ok(&["gh", "sync"]);
     assert_eq!(res["closed"][0]["number"], 2, "{res}");
     let remote = gh(&f).issue_list(f.repo.path()).unwrap();
@@ -599,7 +599,7 @@ fn gh_sync_never_mirrors_onto_a_foreign_authored_issue_and_lists_it() {
     assert_eq!(res["foreign"][0]["number"], 1, "{res}");
 
     // closing the local issue closes our mirror and leaves the foreign one open
-    f.repo.ok(&["issue", "status", &f.issue, "cancelled"]);
+    f.repo.set_status(&f.issue, "cancelled");
     let res = f.repo.ok(&["gh", "sync"]);
     assert_eq!(res["closed"][0]["number"], 3, "{res}");
     let remote = gh(&f).issue_list(f.repo.path()).unwrap();

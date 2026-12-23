@@ -84,7 +84,7 @@ fn serve_once_closes_epics_whose_children_are_all_done() {
 
     let res = repo.ok(&["serve", "--once"]);
     assert_eq!(res["closed_epics"], serde_json::json!([]), "{res}");
-    repo.ok(&["issue", "status", &child, "done"]);
+    repo.set_status(&child, "done");
     let res = repo.ok(&["serve", "--once"]);
     assert_eq!(res["closed_epics"], serde_json::json!([epic.clone()]), "{res}");
     assert_eq!(repo.ok(&["issue", "show", &epic])["issue"]["status"], "done");
@@ -158,7 +158,7 @@ fn until_done_stops_with_all_done_after_one_tick() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
     let a = repo.create_issue("a", &["--scope", "src/a.rs"]);
-    repo.ok(&["issue", "status", &a, "done"]);
+    repo.set_status(&a, "done");
 
     let res = repo.ok(&["serve", "--until-done"]);
     assert_eq!(res["reason"], "all_done", "{res}");
@@ -204,7 +204,7 @@ fn until_done_with_dispatch_is_stuck_only_when_the_plan_has_no_slot() {
     // `a` is cancelled, so `b` can never be promoted: a dead end, nothing is plannable or running and
     // nothing waits for the owner (a `blocked` `a` would, see `until_done_waits_for_what_the_owner_can_resolve`)
     let a = repo.create_issue("a", &["--scope", "src/a.rs"]);
-    repo.ok(&["issue", "status", &a, "cancelled"]);
+    repo.set_status(&a, "cancelled");
     repo.create_issue("b", &["--dep", &a, "--scope", "src/b.rs"]);
     // this test is about `stuck`: no alert report may precede the single summary object
     set_notify(&repo, "[notify]\non_new = false\n");
@@ -762,7 +762,7 @@ fn until_done_waits_for_what_the_owner_can_resolve_and_the_dead_ends_still_exit(
     let q = repo.create_issue("asks", &["--scope", "src/q.rs"]);
     let qid = ask_human(&repo, &q, "which crate?");
     let blocked = repo.create_issue("blocked", &["--scope", "src/b.rs"]);
-    repo.ok(&["issue", "status", &blocked, "blocked"]);
+    repo.set_status(&blocked, "blocked");
 
     let mut live = LiveServe::start(&repo, &LOOP);
     live.wait_until(|lines| waiting_notice(lines).is_some());
@@ -790,7 +790,7 @@ fn until_done_waits_for_what_the_owner_can_resolve_and_the_dead_ends_still_exit(
 
     // the owner unblocks the issue and answers the question: nothing waits any more and nothing can
     // start without --dispatch, so what remains is a dead end and the loop ends `stuck`, exit 3
-    repo.ok(&["issue", "status", &blocked, "ready"]);
+    repo.set_status(&blocked, "ready");
     repo.ok(&[
         "--lane",
         "human",
@@ -817,7 +817,7 @@ fn exit_when_waiting_ends_the_loop_where_the_default_waits() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
     let a = repo.create_issue("a", &["--scope", "src/a.rs"]);
-    repo.ok(&["issue", "status", &a, "blocked"]);
+    repo.set_status(&a, "blocked");
 
     // the old behaviour, for scripts that want the exit code
     let (v, code) = last_line_json(&repo, &["serve", "--until-done", "--exit-when-waiting"]);
@@ -839,7 +839,7 @@ fn max_ticks_ends_a_loop_in_both_modes() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
     let a = repo.create_issue("a", &["--scope", "src/a.rs"]);
-    repo.ok(&["issue", "status", &a, "blocked"]);
+    repo.set_status(&a, "blocked");
     // waiting (the default): only the limit ends the loop, and that is not a failure
     let (v, code) = last_line_json(
         &repo,
@@ -899,7 +899,7 @@ fn repo_with_an_old_blocked_issue() -> (Repo, String) {
         .replace("runtime = \"herdr\"", "runtime = \"fake\"");
     std::fs::write(&cfg, s).unwrap();
     let id = repo.create_issue("stuck", &[]);
-    repo.ok(&["issue", "status", &id, "blocked"]);
+    repo.set_status(&id, "blocked");
     repo.ok(&[
         "issue",
         "comment",
@@ -1043,7 +1043,7 @@ fn a_fresh_wait_is_not_reminded_yet() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
     let id = repo.create_issue("fresh", &[]);
-    repo.ok(&["issue", "status", &id, "blocked"]);
+    repo.set_status(&id, "blocked");
     let res = repo.ok(&["serve", "--once"]);
     assert_eq!(res["reminders"], serde_json::json!([]), "{res}");
 }
@@ -1992,7 +1992,7 @@ fn a_loop_that_stops_for_a_reason_leaves_stopped_at_and_the_reason() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
     let a = repo.create_issue("a", &["--scope", "src/a.rs"]);
-    repo.ok(&["issue", "status", &a, "done"]);
+    repo.set_status(&a, "done");
     repo.ok(&["serve", "--until-done"]);
     let p = pulse_of(&repo);
     assert_eq!(p["stop_reason"], "all_done", "{p}");

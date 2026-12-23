@@ -76,6 +76,10 @@ fn a_fixture_repository_is_the_one_the_program_makes() {
         let by_program = program.create_issue_by_program(title, flags);
         assert_eq!(fixture.create_issue(title, flags), by_program);
     }
+    for (id, status) in [("asf-1", "done"), ("asf-2", "cancelled")] {
+        program.ok(&["issue", "status", id, status]);
+        fixture.set_status(id, status);
+    }
     assert_same(&program, &fixture);
 }
 

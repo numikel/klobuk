@@ -2211,7 +2211,7 @@ fn an_open_issue_with_the_same_title_is_not_filed_again_but_a_closed_one_is() {
     let again = flaky_setup("src/**", "src/greet.rs", FLAKY_TEST, 1);
     let g = &again.f;
     let closed = g.repo.create_issue(&title, &[]);
-    g.repo.ok(&["issue", "status", &closed, "done"]);
+    g.repo.set_status(&closed, "done");
     g.repo.ok(&["merge", "tick", "--once"]);
     assert_eq!(flaky_issues(g).len(), 2, "the closed one and the new report");
 }

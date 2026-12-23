@@ -183,16 +183,32 @@ impl Repo {
         );
         let store = self.store();
         let id = store.create_issue(&n).unwrap().id.to_string();
-        let config = self.config();
-        if config.store.auto_export {
-            let mut out = Vec::new();
-            let opts = ExportOpts {
-                include_comments: config.store.export_comments,
-            };
-            store.export_jsonl(&mut out, &opts).unwrap();
-            std::fs::write(self.path().join(".factory/issues.jsonl"), out).unwrap();
-        }
+        self.auto_export(&store);
         id
+    }
+
+    /// As `klobuk issue status <id> <status>` run at the repository root leaves it, written without
+    /// starting the program. A test about `issue status` itself runs the command.
+    pub fn set_status(&self, id: &str, status: &str) {
+        let store = self.store();
+        store
+            .set_status(&id.parse().unwrap(), status.parse().unwrap(), LANE_ORCHESTRATOR)
+            .unwrap();
+        self.auto_export(&store);
+    }
+
+    /// The export the program rewrites after a command that changed an issue.
+    fn auto_export(&self, store: &SqliteStore) {
+        let config = self.config();
+        if !config.store.auto_export {
+            return;
+        }
+        let mut out = Vec::new();
+        let opts = ExportOpts {
+            include_comments: config.store.export_comments,
+        };
+        store.export_jsonl(&mut out, &opts).unwrap();
+        std::fs::write(self.path().join(".factory/issues.jsonl"), out).unwrap();
     }
 
     /// As `klobuk config set <key> <value>` run at the repository root leaves it (the file and the

@@ -453,7 +453,7 @@ fn tui_once_now_lists_what_needs_you_what_runs_what_is_next_and_what_is_done() {
         },
     )
     .unwrap();
-    repo.ok(&["issue", "status", &shipped, "done"]);
+    repo.set_status(&shipped, "done");
     live_loop(&repo);
 
     let text = tui_once_view(&repo, "now");
