@@ -1099,6 +1099,33 @@ fn an_identical_patch_after_a_rebase_onto_moved_main_skips_the_review() {
     assert_eq!(start_agents(&f), agents, "no reviewer started");
 }
 
+/// The user's git settings change what `git diff` prints, and the fingerprint is read from that: the
+/// approval here was recorded without `key`, the retry reads the branch with it.
+fn the_approval_survives_the_git_setting(key: &str, value: &str) {
+    let f = approved_but_main_moved();
+    git(f.repo.path(), &["config", key, value]);
+    let rounds = events_of(&f, "merge.review_started").len();
+
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert_eq!(
+        events_of(&f, "merge.review_started").len(),
+        rounds,
+        "no new review round"
+    );
+}
+
+#[test]
+fn coloured_git_output_does_not_change_the_fingerprint() {
+    the_approval_survives_the_git_setting("color.ui", "always");
+}
+
+#[test]
+fn an_external_diff_program_does_not_change_the_fingerprint() {
+    // `true` prints nothing, as a diff tool that opens a window of its own does
+    the_approval_survives_the_git_setting("diff.external", "true");
+}
+
 #[test]
 fn a_whitespace_only_change_gets_a_different_fingerprint_and_a_new_review_round() {
     let f = approved_but_main_moved();

@@ -30,10 +30,13 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String, AppError> {
 /// The diff is passed on byte-for-byte (no trimming). `--verbatim` treats whitespace as significant,
 /// so a whitespace-only edit yields a different id; it implies the stable algorithm (file order does
 /// not matter) and needs git 2.39+, otherwise this errors and callers fall back to a normal review.
+///
+/// `git diff` follows the user's config: colour codes (`color.ui=always`) or an external diff
+/// program (`diff.external`) leave `patch-id` nothing to read, hence `--no-color --no-ext-diff`.
 pub fn patch_id(cwd: &Path, base: &str, branch: &str) -> Result<Option<String>, AppError> {
     let range = format!("{base}...{branch}");
     let diff = Command::new("git")
-        .args(["diff", &range])
+        .args(["diff", "--no-color", "--no-ext-diff", &range])
         .current_dir(cwd)
         .output()
         .map_err(|e| AppError::io(format!("cannot run git: {e}")))?;
