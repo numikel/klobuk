@@ -6,6 +6,10 @@
 //! so the key handling walks exactly the rows the renderer draws; the kanban ([`Kanban`]) is built the
 //! same way. An epic is never an issue row or a card: it is a group header only, and it is not counted in
 //! the status counts. Those count tasks; reviews are counted apart, on the first line.
+//!
+//! A review has no row or card of its own: it belongs to the task it reviews. Only one whose task the
+//! Board does not list keeps them, so it never vanishes. The review of a listed task is opened over the
+//! selection (full screen); every action key then acts on the review, Esc goes back to the task.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -83,6 +87,8 @@ pub struct State {
     pub detail: bool,
     /// The detail fills the whole area (Enter); Esc comes back.
     full: bool,
+    /// The review opened over its task, and whether the detail was full before it was.
+    review: Option<(IssueId, bool)>,
     /// Lines of the full detail scrolled out of sight; drawing it keeps the value in range.
     scroll: Cell<u16>,
     filter: String,
@@ -102,6 +108,7 @@ impl Default for State {
             done_open: false,
             detail: true,
             full: false,
+            review: None,
             scroll: Cell::new(0),
             filter: String::new(),
             typing: false,
@@ -254,7 +261,7 @@ pub const BINDINGS: &[Binding] = &[
 struct EpicGroup<'a> {
     /// `None` = the last group, `No epic`.
     epic: Option<&'a Issue>,
-    /// Tasks and reviews, in row order.
+    /// The tasks, and the reviews that have no task on the Board, in row order.
     members: Vec<&'a Issue>,
     /// Finished and all tasks (reviews are internal and do not count for the bar).
     done: usize,
@@ -280,6 +287,21 @@ fn epic_of<'a>(snap: &'a Snapshot, issue: &Issue) -> Option<&'a Issue> {
         parent = p.parent_id.as_ref();
     }
     None
+}
+
+/// The task that the review issue `issue` belongs to, when the Board lists that task: such a review has
+/// no row or card of its own.
+fn task_of<'a>(snap: &'a Snapshot, issue: &Issue) -> Option<&'a Issue> {
+    if issue.kind != IssueType::Review {
+        return None;
+    }
+    snap.issue(issue.parent_id.as_ref()?)
+        .filter(|p| p.kind == IssueType::Task && p.status != Status::Cancelled)
+}
+
+/// Whether `issue` is a row or a card: no epic, nothing cancelled, no review that has its task here.
+fn listed(snap: &Snapshot, issue: &Issue) -> bool {
+    issue.kind != IssueType::Epic && issue.status != Status::Cancelled && task_of(snap, issue).is_none()
 }
 
 /// Backlog and ready rows come after all others; inside each part by id.
@@ -317,6 +339,7 @@ fn groups(snap: &Snapshot) -> Vec<EpicGroup<'_>> {
         let done = tasks.filter(|i| i.status == Status::Done).count();
         let all_done = members.iter().all(|i| i.status == Status::Done);
         let complete = all_done && (!members.is_empty() || e.status == Status::Done);
+        members.retain(|i| listed(snap, i));
         let g = EpicGroup {
             epic: Some(e),
             members,
@@ -330,6 +353,7 @@ fn groups(snap: &Snapshot) -> Vec<EpicGroup<'_>> {
             open.push(g);
         }
     }
+    loose.retain(|i| listed(snap, i));
     loose.sort_by_key(|i| row_order(i));
     let mut out = open;
     out.extend(finished);
@@ -364,8 +388,14 @@ fn text_hit(issue: &Issue, needle: &str) -> bool {
     issue.id.as_str().contains(needle) || issue.title.to_lowercase().contains(needle)
 }
 
-fn issue_hit(issue: &Issue, needle: &str) -> bool {
-    text_hit(issue, needle) || issue.status.to_string().contains(needle)
+/// Whether the filter shows `issue`: by its id, title or status, or by the id of one of its reviews.
+fn issue_hit(snap: &Snapshot, issue: &Issue, needle: &str) -> bool {
+    text_hit(issue, needle)
+        || issue.status.to_string().contains(needle)
+        || snap
+            .review_of
+            .iter()
+            .any(|(review, link)| link.reviews == issue.id && review.as_str().contains(needle))
 }
 
 impl<'a> Listing<'a> {
@@ -382,7 +412,7 @@ impl<'a> Listing<'a> {
                 g.members
                     .iter()
                     .copied()
-                    .filter(|i| issue_hit(i, &needle))
+                    .filter(|i| issue_hit(snap, i, &needle))
                     .collect()
             } else {
                 g.members.clone()
@@ -424,8 +454,8 @@ impl<'a> Listing<'a> {
     }
 }
 
-/// The kanban: the cards of every [`COLUMNS`] status that match the filter. Epics and cancelled issues are
-/// not cards. A column runs oldest id first, `done` newest first and capped at [`DONE_CAP`].
+/// The kanban: the cards of every [`COLUMNS`] status that match the filter (see [`listed`] for what is a
+/// card). A column runs oldest id first, `done` newest first with its tasks capped at [`DONE_CAP`].
 struct Kanban<'a> {
     columns: Vec<Vec<&'a Issue>>,
     /// The tasks of each column, the capped ones included: what its heading says.
@@ -442,8 +472,8 @@ impl<'a> Kanban<'a> {
         for i in snap
             .issues
             .iter()
-            .filter(|i| i.kind != IssueType::Epic && i.status != Status::Cancelled)
-            .filter(|i| !filtering || issue_hit(i, &needle))
+            .filter(|i| listed(snap, i))
+            .filter(|i| !filtering || issue_hit(snap, i, &needle))
         {
             if let Some(c) = COLUMNS.iter().position(|s| *s == i.status) {
                 columns[c].push(i);
@@ -459,9 +489,14 @@ impl<'a> Kanban<'a> {
             .collect();
         let mut capped = 0;
         // a filter shows its matches wherever they are, like it does in the epic list
-        if !filtering && !state.done_open && columns[DONE_COL].len() > DONE_CAP {
-            capped = columns[DONE_COL].len() - DONE_CAP;
-            columns[DONE_COL].truncate(DONE_CAP);
+        if !filtering && !state.done_open {
+            // only tasks are capped: a review without a task would be gone behind `+K more`
+            let mut seen = 0;
+            columns[DONE_COL].retain(|i| {
+                seen += usize::from(i.kind == IssueType::Task);
+                i.kind != IssueType::Task || seen <= DONE_CAP
+            });
+            capped = seen.saturating_sub(DONE_CAP);
         }
         Kanban {
             columns,
@@ -521,6 +556,38 @@ pub fn selected(snap: &Snapshot, state: &State) -> usize {
 /// The issue the selection points at; in the epic list a header stands for its epic and `No epic` for
 /// nothing, in the kanban only a card is selected.
 pub fn selected_issue(snap: &Snapshot, state: &State) -> Option<IssueId> {
+    if let Some(review) = opened(snap, state) {
+        return Some(review.clone());
+    }
+    selected_row(snap, state)
+}
+
+/// The review that is open over the selection, while the store has it.
+fn opened<'a>(snap: &Snapshot, state: &'a State) -> Option<&'a IssueId> {
+    state
+        .review
+        .as_ref()
+        .map(|(id, _)| id)
+        .filter(|id| snap.issue(id).is_some())
+}
+
+/// Shows `review` full screen; the selection underneath stays where it is.
+fn open_review(state: &mut State, review: IssueId) {
+    let was = state.review.take().map_or(state.full, |(_, full)| full);
+    state.review = Some((review, was));
+    state.full = true;
+    state.scroll.set(0);
+}
+
+/// Back from an opened review to what was shown before it.
+fn close_review(state: &mut State) {
+    if let Some((_, full)) = state.review.take() {
+        state.full = full;
+    }
+}
+
+/// The issue of the row or card under the cursor.
+fn selected_row(snap: &Snapshot, state: &State) -> Option<IssueId> {
     match state.layout {
         BoardLayout::Epics => {
             let listing = Listing::build(snap, state);
@@ -550,9 +617,16 @@ fn point_kanban(state: &mut State, snap: &Snapshot, id: &IssueId) {
 }
 
 /// Moves the selection to `id` in both layouts, opening its group (and dropping a filter that hides it).
-/// It stays where it was when the Board does not list `id`.
+/// It stays where it was when the Board does not list `id`. A review that belongs to a task selects the
+/// task and opens the review.
 pub fn select(state: &mut State, snap: &Snapshot, id: &IssueId) {
     state.full = false;
+    state.review = None;
+    if let Some(task) = snap.issue(id).and_then(|i| task_of(snap, i)) {
+        select(state, snap, &task.id);
+        open_review(state, id.clone());
+        return;
+    }
     for g in groups(snap) {
         if g.members.iter().any(|i| &i.id == id) {
             state.folds.insert(g.key(), false);
@@ -639,6 +713,7 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         BoardLayout::Kanban => kanban_move(&key, snap, state),
     };
     if moved {
+        close_review(state);
         return Action::None;
     }
     if state.full {
@@ -659,7 +734,9 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         .is_some_and(|i| i.kind == IssueType::Epic);
     match (key.code, sel) {
         (KeyCode::Esc, _) => {
-            if state.full {
+            if opened(snap, state).is_some() {
+                close_review(state);
+            } else if state.full {
                 state.full = false;
             } else if !state.filter.is_empty() {
                 clear_filter(snap, state);
@@ -677,11 +754,18 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         (KeyCode::Char('/'), _) => {
             state.typing = true;
             state.full = false;
+            state.review = None;
             Action::None
         }
         // in the kanban `kanban_move` took h and l above
-        (KeyCode::Char('h'), _) => fold(snap, state, true),
-        (KeyCode::Char('l'), _) => fold(snap, state, false),
+        (KeyCode::Char('h'), _) => {
+            close_review(state);
+            fold(snap, state, true)
+        }
+        (KeyCode::Char('l'), _) => {
+            close_review(state);
+            fold(snap, state, false)
+        }
         (KeyCode::Char('b'), _) => {
             toggle_layout(snap, state);
             Action::None
@@ -750,6 +834,7 @@ fn kanban_move(key: &KeyEvent, snap: &Snapshot, state: &mut State) -> bool {
 /// `b`: the other layout, with the selected issue still selected. In the epic list an epic header
 /// stands for its first card.
 fn toggle_layout(snap: &Snapshot, state: &mut State) {
+    close_review(state);
     let keep = selected_issue(snap, state);
     state.done_open = false;
     match state.layout {
@@ -885,8 +970,8 @@ fn render_epics(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, t
     let listing = Listing::build(snap, state);
     let at = state.selected.min(listing.rows.len().saturating_sub(1));
     let id = listing.id_at(at);
-    if state.full && id.is_some() {
-        render_detail(frame, rest, snap, id.as_ref(), Some(&state.scroll), theme);
+    if state.full && (id.is_some() || opened(snap, state).is_some()) {
+        render_full(frame, rest, snap, state, theme);
         return;
     }
     if rest.width >= PANEL_MIN_WIDTH && !listing.rows.is_empty() {
@@ -903,8 +988,8 @@ fn render_kanban(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, 
     let kanban = Kanban::build(snap, state);
     let cursor = kanban.cursor(state);
     let id = cursor.map(|at| kanban.id_at(at));
-    if state.full && id.is_some() {
-        render_detail(frame, rest, snap, id.as_ref(), Some(&state.scroll), theme);
+    if state.full && (id.is_some() || opened(snap, state).is_some()) {
+        render_full(frame, rest, snap, state, theme);
         return;
     }
     if rest.width >= PANEL_MIN_WIDTH && id.is_some() {
@@ -915,6 +1000,16 @@ fn render_kanban(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, 
     } else {
         render_columns(frame, rest, snap, state, &kanban, theme);
     }
+}
+
+/// The detail of the selection, or of the review opened over it, over the whole view.
+fn render_full(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
+    let id = selected_issue(snap, state);
+    let back = match opened(snap, state).and(selected_row(snap, state)) {
+        Some(task) => format!(" back to {task}"),
+        None => " back to the list".to_string(),
+    };
+    render_detail(frame, area, snap, id.as_ref(), Some((&state.scroll, back)), theme);
 }
 
 /// The widths of the columns, `usable` cells in all, given what each heading needs: every column gets
@@ -1439,13 +1534,14 @@ fn issue_line(
 /// Lines one PageUp / PageDown moves the full detail by.
 const SCROLL_PAGE: u16 = 10;
 
-/// The bordered detail of `id`: the panel next to the list, or the whole area when `scroll` is given.
+/// The bordered detail of `id`: the panel next to the list, or the whole area when `full` gives the
+/// scroll position and what Esc does.
 fn render_detail(
     frame: &mut Frame,
     area: Rect,
     snap: &Snapshot,
     id: Option<&IssueId>,
-    scroll: Option<&Cell<u16>>,
+    full: Option<(&Cell<u16>, String)>,
     theme: &Theme,
 ) {
     let width = (area.width as usize).saturating_sub(4);
@@ -1456,11 +1552,11 @@ fn render_detail(
             theme.dim(),
         )],
     };
-    if scroll.is_some() {
+    if let Some((_, back)) = &full {
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
             Span::styled("Esc", theme.key()),
-            Span::styled(" back to the list", theme.dim()),
+            Span::styled(back.clone(), theme.dim()),
         ]));
     }
     let lines: Vec<Line> = lines
@@ -1472,7 +1568,7 @@ fn render_detail(
         .collect();
     let mut block = Block::bordered();
     let mut top = 0;
-    if let Some(scroll) = scroll {
+    if let Some((scroll, _)) = full {
         let below = lines.len().saturating_sub(area.height.saturating_sub(2) as usize);
         if below > 0 {
             block = block.title_bottom(" PgUp/PgDn scroll ");

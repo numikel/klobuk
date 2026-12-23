@@ -340,7 +340,6 @@ fn symbols_differ_per_state_and_carry_their_colours() {
     s.issues.push(issue("asf-62", "Shipped", Status::Done));
     let mut b = board_app(s);
     assert_eq!(cell_style(&b, "asf-24", "●").0, Color::Green);
-    assert_eq!(cell_style(&b, "asf-31", "◆").0, Color::Yellow);
     assert_eq!(cell_style(&b, "asf-60", "◆").0, Color::Yellow);
     assert_eq!(cell_style(&b, "asf-5   in-progress", "■").0, Color::Red);
     let (_, m) = cell_style(&b, "asf-62", "✓");

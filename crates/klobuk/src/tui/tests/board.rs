@@ -283,31 +283,87 @@ fn without_any_review_no_review_count_is_shown() {
     }
 }
 
-#[test]
-fn a_column_heading_counts_tasks_while_every_review_keeps_its_card() {
-    let mut a = board_app(with_reviews());
-    a.handle_key(key('b'));
-    let t = render_to_text(&a, 120, 40);
-    let header = line_with(&t, "backlog 0");
-    assert!(
-        header.contains("in-progress 1") && header.contains("done 2"),
-        "{header:?}"
-    );
-    for card in ["asf-1", "asf-2", "asf-3", "asf-4", "asf-5", "asf-6", "asf-7"] {
-        assert!(has_card(&t, card), "{card}:\n{t}");
+/// `review(i, status)` of the task `of`.
+fn review_of(i: &str, status: Status, of: &str) -> Issue {
+    let mut r = review(i, status);
+    r.parent_id = Some(id(of));
+    r
+}
+
+/// Six finished tasks, each with a finished review, and a task under review.
+fn tasks_and_their_reviews() -> Snapshot {
+    let mut issues = vec![epic("asf-1", "Round", Status::InProgress)];
+    for n in 11..=16 {
+        let task = format!("asf-{n}");
+        issues.push(kid(&task, "Finished work", Status::Done, "asf-1"));
+        issues.push(review_of(&format!("asf-{}", n + 20), Status::Done, &task));
     }
+    issues.push(kid("asf-17", "Open work", Status::InReview, "asf-1"));
+    issues.push(review_of("asf-37", Status::InReview, "asf-17"));
+    let mut s = desk(issues);
+    s.runs.clear();
+    s
 }
 
 #[test]
-fn the_hidden_done_cards_include_reviews_and_the_heading_still_counts_the_tasks() {
-    let mut issues: Vec<Issue> = (1..=4)
-        .map(|n| issue(&format!("asf-{n}"), "Finished", Status::Done))
-        .collect();
-    issues.extend((5..=8).map(|n| review(&format!("asf-{n}"), Status::Done)));
-    let mut a = board_app(desk(issues));
+fn a_review_of_a_task_on_the_board_has_no_card_and_no_row() {
+    let mut a = board_app(tasks_and_their_reviews());
+    board::select(&mut a.board, &a.snap, &id("asf-17"));
+    let list = render_to_text(&a, 100, 40);
+    row(&list, "asf-17");
+    assert!(!list.contains("asf-37") && !list.contains("asf-36"), "{list}");
+
     a.handle_key(key('b'));
-    let t = render_to_text(&a, 120, 30);
-    assert!(t.contains("done 4") && t.contains("+3 more"), "{t}");
+    let t = render_to_text(&a, 119, 40);
+    // the newest five finished tasks, and one more of the tasks
+    for card in ["asf-12", "asf-13", "asf-14", "asf-15", "asf-16", "asf-17"] {
+        assert!(has_card(&t, card), "{card}:\n{t}");
+    }
+    assert!(!has_card(&t, "asf-11") && !t.contains("asf-3"), "{t}");
+    assert!(t.contains("done 6") && t.contains("+1 more"), "{t}");
+}
+
+#[test]
+fn a_review_whose_task_is_not_on_the_board_keeps_its_row_and_card() {
+    let mut issues = vec![issue("asf-2", "Dropped", Status::Cancelled)];
+    issues.extend((11..=17).map(|n| issue(&format!("asf-{n}"), "Finished", Status::Done)));
+    issues.push(review_of("asf-3", Status::Done, "asf-2"));
+    issues.push(review_of("asf-4", Status::Done, "asf-99"));
+    issues.push(review("asf-5", Status::Done));
+    let mut s = desk(issues);
+    s.runs.clear();
+    let mut a = board_app(s);
+    let list = render_to_text(&a, 100, 40);
+    for orphan in ["asf-3", "asf-4", "asf-5"] {
+        assert!(list.contains(orphan), "{orphan}:\n{list}");
+    }
+    a.handle_key(key('b'));
+    let t = render_to_text(&a, 119, 50);
+    // older than the five newest tasks, and still not hidden behind `+K more`
+    for orphan in ["asf-3", "asf-4", "asf-5"] {
+        assert!(has_card(&t, orphan), "{orphan}:\n{t}");
+    }
+    assert!(t.contains("done 7") && t.contains("+2 more"), "{t}");
+}
+
+#[test]
+fn the_id_of_a_review_finds_its_task_in_both_layouts() {
+    let mut a = board_app(tasks_and_their_reviews());
+    for keys in [&[][..], &['b'][..]] {
+        press(&mut a, keys);
+        press(&mut a, &['/']);
+        press(&mut a, &['a', 's', 'f', '-', '3', '1']);
+        a.handle_key(code(KeyCode::Enter));
+        let t = render_to_text(&a, 119, 30);
+        assert!(t.contains("asf-11"), "{t}");
+        assert!(!t.contains("asf-12"), "{t}");
+        assert_eq!(
+            board::selected_issue(&a.snap, &a.board),
+            Some(id("asf-11")),
+            "{t}"
+        );
+        a.handle_key(code(KeyCode::Esc));
+    }
 }
 
 /// `count` issues of each status; `kind` says whether they are tasks or reviews.
@@ -463,7 +519,7 @@ fn a_review_is_listed_under_the_epic_of_the_task_it_reviews_but_does_not_count_f
     let t = render_to_text(&board_app(s), 100, 30);
     assert!(!t.contains("No epic"), "{t}");
     assert!(line_with(&t, "▾ asf-1").contains("0/1"), "{t}");
-    line_with(&t, "asf-3 (review of asf-2)");
+    assert!(!t.contains("asf-3"), "{t}");
 }
 
 #[test]

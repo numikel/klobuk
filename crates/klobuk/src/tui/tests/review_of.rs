@@ -1,6 +1,7 @@
 //! Every view says which issue a reviewer reviews: asf-31 reviews asf-24 in `working_desk`.
 
 use super::*;
+use crate::tui::views::board;
 
 /// What a reviewer's row reads, and what follows the id of a review issue.
 const TEXT: &str = "asf-24 · opus · round 1";
@@ -61,14 +62,19 @@ fn the_agents_row_and_the_pane_preview_title_use_the_same_text() {
     );
 }
 
+/// `working_desk` with its task cancelled: the review is then the only trace of it on the Board.
+fn orphaned_review() -> Snapshot {
+    let mut s = working_desk();
+    s.issues[0].status = Status::Cancelled;
+    s
+}
+
 #[test]
-fn the_board_list_follows_a_review_issue_with_the_reviewed_one_and_the_detail_names_it() {
-    let mut a = board_app(working_desk());
+fn the_board_list_follows_a_review_without_a_task_with_the_reviewed_one_and_the_detail_names_it() {
+    let mut a = board_app(orphaned_review());
     let t = render_to_text(&a, 100, 30);
     assert!(line_with(&t, "asf-31").contains(LABEL), "{t}");
-    assert!(!line_with(&t, "● asf-24").contains("review of"), "{t}");
-    a.handle_key(key('j'));
-    a.handle_key(key('j'));
+    board::select(&mut a.board, &a.snap, &id("asf-31"));
     a.handle_key(code(KeyCode::Enter));
     let t = render_to_text(&a, 120, 30);
     assert!(
@@ -79,7 +85,7 @@ fn the_board_list_follows_a_review_issue_with_the_reviewed_one_and_the_detail_na
 
 #[test]
 fn a_kanban_card_keeps_the_reviewed_id_when_the_column_is_narrow() {
-    let mut a = board_app(working_desk());
+    let mut a = board_app(orphaned_review());
     a.handle_key(key('b'));
     let wide = render_to_text(&a, 200, 30);
     assert!(wide.contains("(review of asf-24)"), "{wide}");
