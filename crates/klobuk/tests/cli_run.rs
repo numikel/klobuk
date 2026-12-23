@@ -3588,10 +3588,11 @@ fn reword_head(f: &F, message: &str) {
 #[test]
 fn verification_and_run_verify_fail_a_branch_whose_commit_breaks_a_rule() {
     let f = setup();
-    turn_commit_rules_on(&f);
     no_send_back(&f);
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
+    // on only now, or `issue finish` itself would refuse
+    turn_commit_rules_on(&f);
     reword_head(&f, "add src/greet.rs\n\nMade-with: some tool");
     let res = f.repo.ok(&["run", "watch", "--once"]);
     assert_eq!(res["transitions"][0]["to"], "failed", "{res}");
@@ -3626,9 +3627,10 @@ fn verification_and_run_verify_fail_a_branch_whose_commit_breaks_a_rule() {
 #[test]
 fn a_broken_commit_rule_goes_back_to_the_worker_like_a_failed_gate() {
     let f = setup();
-    turn_commit_rules_on(&f);
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
+    // on only now, or `issue finish` itself would refuse
+    turn_commit_rules_on(&f);
     fake(&f)
         .script(serde_json::json!({ "info": [{"state": "idle"}] }))
         .unwrap();
@@ -3651,11 +3653,12 @@ fn a_broken_commit_rule_goes_back_to_the_worker_like_a_failed_gate() {
 #[test]
 fn a_failed_gate_and_a_broken_commit_rule_go_back_together() {
     let f = setup();
-    turn_commit_rules_on(&f);
     add_fixed_file_gate(&f);
     f.repo.ok(&["config", "set", "gate.max_rounds", "2"]);
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
+    // on only now, or `issue finish` itself would refuse
+    turn_commit_rules_on(&f);
     fake(&f)
         .script(serde_json::json!({ "info": [{"state": "idle"}] }))
         .unwrap();
@@ -3673,11 +3676,12 @@ fn a_failed_gate_and_a_broken_commit_rule_go_back_together() {
 #[test]
 fn the_reword_advice_works_for_several_commits_in_one_go() {
     let f = setup();
-    turn_commit_rules_on(&f);
     f.repo.ok(&["run", "start", &f.issue]);
     commit_in(&wt(&f), "src/one.rs", "");
     commit_in(&wt(&f), "src/two.rs", "");
     worker_finishes(&f);
+    // on only now, or `issue finish` itself would refuse
+    turn_commit_rules_on(&f);
     fake(&f)
         .script(serde_json::json!({ "info": [{"state": "idle"}] }))
         .unwrap();
