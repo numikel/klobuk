@@ -1013,12 +1013,21 @@ fn a_github_target_says_a_factory_file_stops_the_pull_not_the_merge() {
 
 /// The `gates` check of `repo doctor` for a repository with `gates` appended to its config.
 fn doctor_gates(gates: &str) -> serde_json::Value {
+    doctor_gates_with(gates, &[])
+}
+
+/// The same with `env` set for `klobuk`.
+fn doctor_gates_with(gates: &str, env: &[(&str, &str)]) -> serde_json::Value {
     let r = Repo::initialised();
     let cfg = r.path().join(".factory/config.toml");
     let s = std::fs::read_to_string(&cfg).unwrap();
     std::fs::write(&cfg, format!("{s}\n{gates}")).unwrap();
-    let report = r.ok(&["repo", "doctor"]);
-    let found = check(&report, "gates").clone();
+    let mut c = r.klobuk();
+    c.envs(env.iter().copied());
+    let out = c.args(["repo", "doctor", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let found = check(&envelope["result"], "gates").clone();
     assert_eq!(found["required"], false, "a warning, never a failure: {found}");
     found
 }
@@ -1059,6 +1068,16 @@ fn doctor_accepts_installed_gate_programs_and_built_in_cargo_commands() {
     let found = doctor_gates(
         "[[gate]]\nname = \"head\"\ncmd = [\"git\", \"--version\"]\n\
          [[gate]]\nname = \"test\"\ncmd = [\"cargo\", \"test\", \"--workspace\"]\n",
+    );
+    assert_eq!(found["ok"], true, "{found}");
+}
+
+/// CI sets `CARGO_TERM_COLOR=always`, which colours the names `cargo --list` prints.
+#[test]
+fn doctor_reads_the_cargo_commands_when_cargo_is_told_to_colour() {
+    let found = doctor_gates_with(
+        "[[gate]]\nname = \"test\"\ncmd = [\"cargo\", \"test\"]\n",
+        &[("CARGO_TERM_COLOR", "always")],
     );
     assert_eq!(found["ok"], true, "{found}");
 }

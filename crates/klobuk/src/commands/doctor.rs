@@ -375,8 +375,9 @@ fn is_executable(file: &Path) -> bool {
 /// The subcommands `cargo` knows in `root`: built in, installed `cargo-<name>` programs and aliases.
 /// `None` when cargo cannot be asked.
 fn cargo_commands(root: &Path) -> Option<HashSet<String>> {
+    // the flag beats CARGO_TERM_COLOR=always, which wraps every name in ANSI codes
     let out = Command::new("cargo")
-        .arg("--list")
+        .args(["--color", "never", "--list"])
         .current_dir(root)
         .output()
         .ok()?;
