@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,10 +38,15 @@ pub struct Gauges {
 struct Watched {
     inner: MetricExporter,
     outcome: Arc<Outcome>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl PushMetricExporter for Watched {
     async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        // switched off: nothing leaves, also not the last export of a provider that is dropped
+        if self.abandoned.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let result = self.inner.export(metrics).await;
         self.outcome.record(result.is_ok());
         result
@@ -69,14 +75,21 @@ pub(super) struct Meters {
     queue: Gauge<u64>,
     waiting: Gauge<u64>,
     limit: Gauge<f64>,
-    /// The cost of each run that the counter already holds: a run that is sent back ends again.
+    /// The runs that have been counted, each with the cost the counter holds of it: a run that is sent
+    /// back ends again. Its cost grows, and its duration is that of its first end, since a histogram
+    /// cannot take an observation back.
     // shortcut: one entry per run, never pruned; prune when the file is rewritten slowly (>10k runs)
     counted: BTreeMap<String, f64>,
     counted_file: PathBuf,
 }
 
 impl Meters {
-    pub(super) fn new(resource: Resource, outcome: Outcome, counted_file: PathBuf) -> Result<Meters, ()> {
+    pub(super) fn new(
+        resource: Resource,
+        outcome: Outcome,
+        counted_file: PathBuf,
+        abandoned: Arc<AtomicBool>,
+    ) -> Result<Meters, ()> {
         let inner = MetricExporter::builder()
             .with_http()
             .with_protocol(super::protocol("METRICS"))
@@ -86,6 +99,7 @@ impl Meters {
             .with_periodic_exporter(Watched {
                 inner,
                 outcome: Arc::new(outcome),
+                abandoned,
             })
             .with_resource(resource)
             .build();
@@ -153,13 +167,19 @@ impl Meters {
             KeyValue::new("role", role(store, &run.issue_id)),
             KeyValue::new("result", e.payload["to"].as_str().unwrap_or_default().to_string()),
         ];
-        let before = self.counted.get(&run.id).copied().unwrap_or_default();
+        let counted = self.counted.get(&run.id).copied();
+        let before = counted.unwrap_or_default();
         if run.cost_usd > before {
             self.cost.add(run.cost_usd - before, &labels);
-            self.counted.insert(run.id.clone(), run.cost_usd);
+        }
+        if counted.is_none() || run.cost_usd > before {
+            self.counted.insert(run.id.clone(), run.cost_usd.max(before));
             if let Ok(text) = serde_json::to_vec(&self.counted) {
                 let _ = std::fs::write(&self.counted_file, text);
             }
+        }
+        if counted.is_some() {
+            return;
         }
         let time = |t: &str| OffsetDateTime::parse(t, &Rfc3339).ok();
         let finished = run.finished_at.as_deref().unwrap_or(&e.ts);

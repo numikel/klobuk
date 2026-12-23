@@ -494,12 +494,16 @@ each goes to and when the receiver last took it.
 - **Logs** are the events and messages of [the JSON output](#the-output-of-the-loop), whatever
   `--log-format` is. Each event carries `klobuk.event.seq`. The first start with telemetry on begins at
   the current event; after that, what the receiver did not take is sent again, so an event can arrive
-  twice. Switching telemetry off in a running loop forgets the position.
+  twice. What it refuses for what it holds (HTTP 400, 413 or 422, for example an entry older than the
+  receiver accepts) would be refused again: the loop sends the page in halves to find it, leaves it
+  behind and warns once. Switching telemetry off in a running loop sends nothing more and forgets the
+  position.
 - **Metrics**: `klobuk.run.cost` (USD) and `klobuk.run.duration` (s) by `role` and `result`,
   `klobuk.gate.duration` (s) by `gate`, `stage` and `result`, `klobuk.review.verdicts` by `verdict`,
   the gauges `klobuk.workers.active`, `klobuk.queue.size` (items of the merge queue on their way) and
   `klobuk.waiting_for_owner`, and `klobuk.limit.used` (%) by `window`. No metric carries an issue
-  number.
+  number. A run that is sent back and ends again is counted once in `klobuk.run.duration`, with the
+  time to its first end; its later cost is added to `klobuk.run.cost`.
 - Every record has `service.name=klobuk`, `service.version`, `service.instance.id` (new at each start)
   and `vcs.repository.name`, the name of the repository's directory.
 

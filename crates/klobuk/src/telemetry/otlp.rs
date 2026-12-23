@@ -3,8 +3,10 @@
 //! Everything that talks to the receiver runs on a thread of its own with its own connection to the
 //! store: the loop only hands it the gauges of a tick and its messages through a bounded channel, so
 //! a receiver that is slow or down never holds up a tick. Stopping waits a few seconds for what is
-//! still to be sent. The logs keep their position in the store and move it only after the receiver
-//! took them, so an event can go out twice and is not lost.
+//! still to be sent; switching telemetry off waits for nothing. The logs keep their position in the
+//! store and move it only after the receiver took them, so an event can go out twice and is not lost
+//! to a receiver that is down. What a receiver refuses for what it holds is left behind with a
+//! warning: it would be refused again, and would hold back everything after it.
 //!
 //! The address, the protocol and the headers come from the `OTEL_EXPORTER_OTLP_*` variables, which
 //! the exporter reads itself. No error of the exporter is shown: it can quote the address, and a
@@ -15,6 +17,7 @@ mod records;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -136,7 +139,8 @@ struct Outcome {
     kind: &'static str,
     host: String,
     status: Arc<Mutex<PathBuf>>,
-    warned: std::sync::atomic::AtomicBool,
+    warned: AtomicBool,
+    left: AtomicBool,
 }
 
 impl Outcome {
@@ -146,12 +150,13 @@ impl Outcome {
             host: host.to_string(),
             status: status.clone(),
             warned: Default::default(),
+            left: Default::default(),
         }
     }
 
     fn record(&self, ok: bool) {
         if !ok {
-            if !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if !self.warned.swap(true, Ordering::Relaxed) {
                 super::warn(&format!(
                     "klobuk serve: telemetry: cannot send {} to {}; the loop goes on and keeps trying",
                     self.kind, self.host
@@ -164,6 +169,16 @@ impl Outcome {
             let mut status = read_status(&path);
             status.insert(self.kind.into(), super::now().into());
             let _ = std::fs::write(&*path, Value::Object(status).to_string());
+        }
+    }
+
+    /// Once: the receiver refused something that will not be sent again.
+    fn left_behind(&self, why: &str) {
+        if !self.left.swap(true, Ordering::Relaxed) {
+            super::warn(&format!(
+                "klobuk serve: telemetry: {} refused {} for good ({why}); what it refused is left behind",
+                self.host, self.kind
+            ));
         }
     }
 }
@@ -187,7 +202,9 @@ pub(crate) fn forward(level: Level, issue: Option<&IssueId>, run: Option<&str>, 
 struct Running {
     tx: SyncSender<Msg>,
     done: Receiver<()>,
-    include_content: Arc<std::sync::atomic::AtomicBool>,
+    include_content: Arc<AtomicBool>,
+    /// Set when telemetry is switched off: the sender sends nothing more and ends.
+    abandoned: Arc<AtomicBool>,
 }
 
 /// The telemetry of one loop, as the config of the current tick asks for it.
@@ -208,7 +225,7 @@ impl Telemetry {
     /// Starts or stops the sender as `[telemetry]` says.
     pub fn follow(&mut self, cfg: &TelemetryCfg) {
         if !cfg.enabled {
-            self.stop();
+            self.abandon();
             // what happens while telemetry is off is not sent when it is switched on again
             for file in [LOGS_CURSOR, METRICS_CURSOR, COUNTED_FILE] {
                 let _ = std::fs::remove_file(self.root.join(file));
@@ -221,7 +238,7 @@ impl Telemetry {
         if let Some(running) = running {
             running
                 .include_content
-                .store(cfg.include_content, std::sync::atomic::Ordering::Relaxed);
+                .store(cfg.include_content, Ordering::Relaxed);
         }
     }
 
@@ -235,14 +252,27 @@ impl Telemetry {
         }
     }
 
-    /// Sends what is left, waiting [`STOP_WAIT`] at most.
-    pub fn stop(&mut self) {
-        let Some(Some(running)) = self.on.take() else {
-            return;
-        };
+    /// Takes the sender, so that nothing more is handed to it.
+    fn take(&mut self) -> Option<Running> {
+        let running = self.on.take()??;
         if let Ok(mut sink) = SINK.lock() {
             *sink = None;
         }
+        Some(running)
+    }
+
+    /// Ends the sender without waiting for it: a receiver that hangs must not hold up a tick.
+    fn abandon(&mut self) {
+        if let Some(running) = self.take() {
+            running.abandoned.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sends what is left, waiting [`STOP_WAIT`] at most.
+    pub fn stop(&mut self) {
+        let Some(running) = self.take() else {
+            return;
+        };
         let Running { tx, done, .. } = running;
         // the sender ends once it has read everything that is in the channel
         drop(tx);
@@ -280,16 +310,17 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
         let log = EventLog::open_at(&store, root.join(METRICS_CURSOR), true);
         (log, host.clone())
     });
-    let include_content = Arc::new(std::sync::atomic::AtomicBool::new(include_content));
+    let include_content = Arc::new(AtomicBool::new(include_content));
+    let abandoned = Arc::new(AtomicBool::new(false));
     // one slot for every message that is kept, and the gauges of many ticks
     let (tx, rx) = sync_channel(KEPT_MESSAGES);
     let (finished, done) = sync_channel(1);
     let root = root.to_path_buf();
-    let content = include_content.clone();
+    let (content, off) = (include_content.clone(), abandoned.clone());
     let spawned = std::thread::Builder::new()
         .name("telemetry".into())
         .spawn(move || {
-            send(&root, &store, logs, metrics, &content, &rx);
+            send(&root, &store, logs, metrics, &content, &off, &rx);
             let _ = finished.send(());
         });
     if let Err(e) = spawned {
@@ -303,6 +334,7 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
         tx,
         done,
         include_content,
+        abandoned,
     })
 }
 
@@ -312,7 +344,8 @@ fn send(
     store: &SqliteStore,
     logs: Option<(EventLog, String)>,
     metrics: Option<(EventLog, String)>,
-    include_content: &std::sync::atomic::AtomicBool,
+    include_content: &AtomicBool,
+    abandoned: &Arc<AtomicBool>,
     rx: &Receiver<Msg>,
 ) {
     let status = Arc::new(Mutex::new(root.join(STATUS_FILE)));
@@ -320,7 +353,7 @@ fn send(
     let mut metrics = metrics.and_then(|(follower, host)| {
         let outcome = Outcome::new("metrics", &host, &status);
         let counted = root.join(COUNTED_FILE);
-        match metrics::Meters::new(resource.clone(), outcome, counted) {
+        match metrics::Meters::new(resource.clone(), outcome, counted, abandoned.clone()) {
             Ok(meters) => Some((follower, meters)),
             Err(()) => {
                 super::warn("klobuk serve: telemetry: cannot set up the export of metrics");
@@ -329,7 +362,8 @@ fn send(
         }
     });
     let mut logs = logs.and_then(|(follower, host)| {
-        match records::Sender::new(&resource, Outcome::new("logs", &host, &status)) {
+        let outcome = Outcome::new("logs", &host, &status);
+        match records::Sender::new(&resource, outcome, abandoned.clone()) {
             Ok(sender) => Some((follower, sender)),
             Err(()) => {
                 super::warn("klobuk serve: telemetry: cannot set up the export of logs");
@@ -359,6 +393,10 @@ fn send(
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => true,
         };
+        // switched off: the meters are dropped, and their exporter sends nothing any more
+        if abandoned.load(Ordering::Relaxed) {
+            return;
+        }
         if !stopping && Instant::now() < next {
             continue;
         }
@@ -375,10 +413,8 @@ fn send(
                 meters.shutdown();
             }
         }
-        // shortcut: a page the receiver refuses for good (too old, too large) is sent again for ever
-        // and holds the later ones back; skip it when a receiver is seen to do that
         if let Some((follower, sender)) = &mut logs {
-            let content = include_content.load(std::sync::atomic::Ordering::Relaxed);
+            let content = include_content.load(Ordering::Relaxed);
             let filter = records::Filter::load(content);
             let sent = follower.drain_pages(store, &mut |events| sender.events(events, filter.as_ref()))
                 && (messages.is_empty() || sender.messages(messages.make_contiguous(), filter.as_ref()));
@@ -400,6 +436,26 @@ mod tests {
 
     fn targets(vars: &[(&str, &str)]) -> Targets {
         Targets::from_env(&|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn switching_off_does_not_wait_for_the_sender() {
+        // a sender that is held by its receiver: it never says it is done
+        let (tx, _rx) = sync_channel(1);
+        let (_finished, done) = sync_channel(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut telemetry = Telemetry::new(dir.path());
+        telemetry.on = Some(Some(Running {
+            tx,
+            done,
+            include_content: Arc::default(),
+            abandoned: Arc::default(),
+        }));
+
+        let started = Instant::now();
+        telemetry.follow(&TelemetryCfg::default());
+        assert!(started.elapsed() < STOP_WAIT, "{:?}", started.elapsed());
+        assert!(!telemetry.is_sending());
     }
 
     #[test]

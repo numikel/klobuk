@@ -1,6 +1,8 @@
 //! The log records of events and messages, and their export.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures_executor::block_on;
@@ -132,16 +134,37 @@ fn severity(level: &str) -> (Severity, &'static str) {
     }
 }
 
+/// Why the receiver will not take these records, however often it is asked: it refuses what they
+/// hold or their size. Every other failure can pass, also a wrong key or address. The exporter gives
+/// its errors as text only.
+fn refused_for_good(error: &str) -> Option<&'static str> {
+    [
+        ("status code: 400", "HTTP 400"),
+        ("status code: 413", "HTTP 413"),
+        ("status code: 422", "HTTP 422"),
+        // the limit of the exporter itself
+        ("exceeding the configured limit", "too large"),
+    ]
+    .iter()
+    .find(|(said, _)| error.contains(said))
+    .map(|(_, why)| *why)
+}
+
 pub(super) struct Sender {
     exporter: LogExporter,
     /// Makes the records; nothing is emitted through it.
     logger: SdkLogger,
     scope: InstrumentationScope,
     outcome: Outcome,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Sender {
-    pub(super) fn new(resource: &Resource, outcome: Outcome) -> Result<Sender, ()> {
+    pub(super) fn new(
+        resource: &Resource,
+        outcome: Outcome,
+        abandoned: Arc<AtomicBool>,
+    ) -> Result<Sender, ()> {
         let mut exporter = LogExporter::builder()
             .with_http()
             .with_protocol(super::protocol("LOGS"))
@@ -153,6 +176,7 @@ impl Sender {
             logger: SdkLoggerProvider::builder().build().logger("klobuk"),
             scope: InstrumentationScope::builder("klobuk").build(),
             outcome,
+            abandoned,
         })
     }
 
@@ -222,10 +246,26 @@ impl Sender {
         record
     }
 
+    /// Whether these records are done with: taken, or refused for good. Refused records are sent in
+    /// halves until the ones the receiver will not take are alone.
     fn export(&self, records: &[SdkLogRecord]) -> bool {
+        if self.abandoned.load(Ordering::Relaxed) {
+            return false;
+        }
         let batch: Vec<_> = records.iter().map(|r| (r, &self.scope)).collect();
-        let ok = block_on(self.exporter.export(LogBatch::new(&batch))).is_ok();
-        self.outcome.record(ok);
-        ok
+        let Err(error) = block_on(self.exporter.export(LogBatch::new(&batch))) else {
+            self.outcome.record(true);
+            return true;
+        };
+        let Some(why) = refused_for_good(&error.to_string()) else {
+            self.outcome.record(false);
+            return false;
+        };
+        if records.len() > 1 {
+            let (first, rest) = records.split_at(records.len() / 2);
+            return self.export(first) && self.export(rest);
+        }
+        self.outcome.left_behind(why);
+        true
     }
 }

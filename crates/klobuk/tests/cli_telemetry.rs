@@ -262,7 +262,12 @@ fn a_tick_beside_a_running_loop_leaves_its_position_alone() {
 #[derive(Clone, Copy, PartialEq)]
 enum Answer {
     Accept,
-    Refuse,
+    /// Every request with this status.
+    Refuse(u16),
+    /// Logs that hold this text are refused as bad data, the rest is taken.
+    RefuseHolding(&'static str),
+    /// Logs of more than one record are refused as too large.
+    OneAtATime,
     /// Reads the request and never answers.
     Hang,
 }
@@ -272,6 +277,8 @@ struct Request {
     path: String,
     headers: String,
     body: Value,
+    /// Whether the receiver took it.
+    taken: bool,
 }
 
 /// A local OTLP/HTTP receiver that keeps what it gets.
@@ -315,15 +322,14 @@ impl Receiver {
 
     /// Every log record received, oldest request first.
     fn logs(&self) -> Vec<Value> {
-        let mut found = Vec::new();
-        for body in self.bodies("/v1/logs") {
-            for resource in list(&body["resourceLogs"]) {
-                for scope in list(&resource["scopeLogs"]) {
-                    found.extend(list(&scope["logRecords"]));
-                }
-            }
-        }
-        found
+        self.bodies("/v1/logs").iter().flat_map(records_of).collect()
+    }
+
+    /// The kinds of the events in the log requests that were taken.
+    fn taken_kinds(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        let taken = requests.iter().filter(|r| r.taken && r.path == "/v1/logs");
+        kinds_of(&taken.flat_map(|r| records_of(&r.body)).collect::<Vec<_>>())
     }
 
     /// The data points of the metric `name`, of the newest request that has it.
@@ -345,6 +351,14 @@ impl Receiver {
         }
         Vec::new()
     }
+}
+
+fn records_of(body: &Value) -> Vec<Value> {
+    list(&body["resourceLogs"])
+        .iter()
+        .flat_map(|resource| list(&resource["scopeLogs"]))
+        .flat_map(|scope| list(&scope["logRecords"]))
+        .collect()
 }
 
 fn list(v: &Value) -> Vec<Value> {
@@ -378,18 +392,28 @@ fn serve_one(stream: TcpStream, answer: Answer, requests: &Mutex<Vec<Request>>) 
             return;
         }
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        requests.lock().unwrap().push(Request { path, headers, body });
         let status = match answer {
-            Answer::Accept => "200 OK",
-            Answer::Refuse => "500 Internal Server Error",
-            Answer::Hang => {
-                std::thread::sleep(Duration::from_secs(600));
-                return;
-            }
+            Answer::Accept => 200,
+            Answer::Refuse(status) => status,
+            Answer::RefuseHolding(text) if path == "/v1/logs" && body.to_string().contains(text) => 400,
+            Answer::OneAtATime if records_of(&body).len() > 1 => 413,
+            Answer::RefuseHolding(_) | Answer::OneAtATime => 200,
+            Answer::Hang => 0,
         };
+        let taken = status == 200;
+        requests.lock().unwrap().push(Request {
+            path,
+            headers,
+            body,
+            taken,
+        });
+        if status == 0 {
+            std::thread::sleep(Duration::from_secs(600));
+            return;
+        }
         let _ = write!(
             writer,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
         );
     }
 }
@@ -746,18 +770,57 @@ fn a_kind_of_data_goes_out_only_with_an_address_and_an_exporter() {
 fn what_could_not_be_sent_goes_out_after_a_restart() {
     let r = Repo::initialised();
     telemetry_on(&r, false);
-    let down = Receiver::start(Answer::Refuse);
-    once(&r, &to(&down));
-    append(&r, "made.up", json!({}));
-    once(&r, &to(&down));
+    // failures that can pass: the receiver is in trouble, or the key or the address is wrong
+    for status in [500, 503, 401, 404] {
+        let down = Receiver::start(Answer::Refuse(status));
+        once(&r, &to(&down));
+        append(&r, "made.up", json!({}));
+        once(&r, &to(&down));
 
-    let up = Receiver::start(Answer::Accept);
-    once(&r, &to(&up));
-    assert!(
-        kinds_of(&up.logs()).contains(&"made.up".to_string()),
-        "{:?}",
-        up.logs()
-    );
+        let up = Receiver::start(Answer::Accept);
+        once(&r, &to(&up));
+        assert!(
+            kinds_of(&up.logs()).contains(&"made.up".to_string()),
+            "{status}: {:?}",
+            up.logs()
+        );
+    }
+}
+
+#[test]
+fn what_the_receiver_refuses_for_good_is_left_behind() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::RefuseHolding("made.old"));
+    once(&r, &to(&receiver));
+    for kind in ["made.first", "made.old", "made.last"] {
+        append(&r, kind, json!({}));
+    }
+    let out = once(&r, &to(&receiver));
+
+    assert_eq!(receiver.taken_kinds(), ["made.first", "made.last"]);
+    let text = both(&out);
+    assert_eq!(text.matches("is left behind").count(), 1, "{text}");
+    assert!(!text.contains("keeps trying"), "{text}");
+    // and it is not asked again
+    let next = Receiver::start(Answer::Accept);
+    once(&r, &to(&next));
+    assert!(kinds_of(&next.logs()).is_empty(), "{:?}", next.logs());
+}
+
+#[test]
+fn a_page_that_is_too_large_goes_out_in_parts() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let receiver = Receiver::start(Answer::OneAtATime);
+    once(&r, &to(&receiver));
+    for kind in ["made.a", "made.b", "made.c"] {
+        append(&r, kind, json!({}));
+    }
+    let out = once(&r, &to(&receiver));
+
+    assert_eq!(receiver.taken_kinds(), ["made.a", "made.b", "made.c"]);
+    assert!(!both(&out).contains("left behind"), "{}", both(&out));
 }
 
 #[test]
@@ -785,7 +848,7 @@ fn a_receiver_that_hangs_holds_the_stop_for_a_few_seconds_only() {
 fn a_receiver_that_is_down_is_warned_about_once_and_the_key_is_never_shown() {
     let r = Repo::initialised();
     telemetry_on(&r, false);
-    let receiver = Receiver::start(Answer::Refuse);
+    let receiver = Receiver::start(Answer::Refuse(500));
     let mut env = to(&receiver);
     env.push((
         "OTEL_EXPORTER_OTLP_HEADERS",
@@ -847,4 +910,71 @@ fn protobuf_is_what_goes_out_without_a_protocol_variable() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn a_run_that_is_sent_back_counts_as_one_run() {
+    let r = Repo::initialised();
+    telemetry_on(&r, false);
+    let task: klobuk_core::IssueId = r.create_issue("Sweep the yard", &[]).parse().unwrap();
+    let first = Receiver::start(Answer::Accept);
+    once(&r, &to(&first));
+    let store = r.store();
+    let run = store
+        .create_run(&NewRun {
+            issue_id: task,
+            runtime: "herdr".into(),
+            worktree: "wt".into(),
+            branch: "feat/x".into(),
+            base_sha: "abc".into(),
+            budget_usd: None,
+        })
+        .unwrap();
+    let rfc = &time::format_description::well_known::Rfc3339;
+    let started = time::OffsetDateTime::parse(&run.started_at, rfc).unwrap();
+    let end = |minutes: i64, cost: f64| {
+        let finished = (started + time::Duration::minutes(minutes)).format(rfc).unwrap();
+        store
+            .update_run(
+                &run.id,
+                &RunPatch {
+                    state: Some(RunState::Succeeded),
+                    cost_usd: Some(cost),
+                    finished_at: Some(finished),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+    };
+    let sent_back = || {
+        store
+            .update_run(
+                &run.id,
+                &RunPatch {
+                    state: Some(RunState::Working),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+    };
+    let labels = [("role", "worker"), ("result", "succeeded")];
+
+    end(40, 1.0);
+    once(&r, &to(&first));
+    let duration = point(&first, "klobuk.run.duration", &labels);
+    assert_eq!(number(&duration), 2400.0);
+
+    // ends again twice: the first time seen by one loop, the second by the same one
+    sent_back();
+    end(100, 3.0);
+    sent_back();
+    end(130, 3.5);
+    let second = Receiver::start(Answer::Accept);
+    once(&r, &to(&second));
+    assert!(
+        second.points("klobuk.run.duration").is_empty(),
+        "{:?}",
+        second.points("klobuk.run.duration")
+    );
+    assert_eq!(number(&point(&second, "klobuk.run.cost", &labels)), 2.5);
 }
