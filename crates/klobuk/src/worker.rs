@@ -2128,7 +2128,8 @@ const LIMIT_GRACE_S: i64 = 600;
 /// Event for an agent whose turn ended on a usage-limit message. Its payload has the `window`, the
 /// `message` as printed, the run's `tool_calls` and `resume_at`, when the continue message is due.
 const LIMIT_PAUSED: &str = "run.limit_paused";
-/// A turn that ended on an API error while the loop was paused: it waits to be sent again. Not named
+/// A turn that is over while the loop is paused, and waits for what the loop holds back: an answer, or
+/// the resend after an API error. Not named
 /// `run.api_*`, whose events count the back-off.
 const TURN_HELD: &str = "run.turn_held";
 
@@ -2143,20 +2144,25 @@ struct LimitEnding {
 }
 
 /// Whether `run` sits until the loop sends it something it holds back: a fix, the prompt to go on in a
-/// reopened session, or the turn that ended on an API error.
+/// reopened session, the owner's answer, or the turn that ended on an API error.
 pub(crate) fn waits_to_be_sent(ctx: &Ctx, run: &Run) -> Result<bool, AppError> {
     let worker = Worker::new(ctx)?;
     if worker.held_prompt(run)?.is_some() || worker.go_on_due(run)? {
         return Ok(true);
     }
-    Ok(
-        events_of(ctx, &run.issue_id, &[API_ERROR, API_RESEND, TURN_HELD])?
-            .iter()
-            .rev()
-            .find(|e| e.run_id.as_deref() == Some(run.id.as_str()))
-            .filter(|e| e.payload["tool_calls"].as_i64() == Some(run.tool_calls))
-            .is_some_and(|e| e.payload["gave_up"].as_bool() != Some(true)),
-    )
+    turn_waits(ctx, run, &[API_ERROR, API_RESEND, ANSWER_SENT, TURN_HELD])
+}
+
+/// Whether the newest of the `kinds` events of `run` says that the turn it is still at is over and
+/// waits to be sent on: nothing was sent since, and no tool was called.
+fn turn_waits(ctx: &Ctx, run: &Run, kinds: &[&str]) -> Result<bool, AppError> {
+    Ok(events_of(ctx, &run.issue_id, kinds)?
+        .iter()
+        .rev()
+        .find(|e| e.run_id.as_deref() == Some(run.id.as_str()))
+        .filter(|e| e.kind != API_RESEND && e.kind != ANSWER_SENT)
+        .filter(|e| e.payload["tool_calls"].as_i64() == Some(run.tool_calls))
+        .is_some_and(|e| e.payload["gave_up"].as_bool() != Some(true)))
 }
 
 /// The usage window `run` stands at: the limit ended its turn, and it has made no tool call and got no
@@ -5291,13 +5297,15 @@ impl<'a> Worker<'a> {
 
     /// [`Worker::send_answer`] for the answers `ids`, all in the one prompt `text`.
     fn send_answers(&self, run: &Run, ids: &[i64], text: &str) -> Result<bool, AppError> {
-        if self.ctx.pause().is_some() {
-            return Ok(false);
-        }
         if events_of(self.ctx, &run.issue_id, &[ANSWER_UNSENT])?
             .iter()
             .any(|e| e.payload["comment_id"].as_i64().is_some_and(|c| ids.contains(&c)))
         {
+            return Ok(false);
+        }
+        // the answer is sent only once the turn is over, so from here on the run just waits
+        if self.ctx.pause().is_some() {
+            self.note_turn_held(run)?;
             return Ok(false);
         }
         if let Err(e) = self.deliver(run, &Self::handle(run)?, text) {
@@ -5330,6 +5338,14 @@ impl<'a> Worker<'a> {
         )?;
         self.ctx.store.resolve_blockers(&run.issue_id)?;
         Ok(true)
+    }
+
+    /// Records, once a turn, that the loop holds back what `run` waits for.
+    fn note_turn_held(&self, run: &Run) -> Result<(), AppError> {
+        if !turn_waits(self.ctx, run, &[TURN_HELD, ANSWER_SENT])? {
+            self.run_event(TURN_HELD, run, json!({ "tool_calls": run.tool_calls }))?;
+        }
+        Ok(())
     }
 
     fn note_sent(&self, run: &Run, comment: i64) -> Result<(), AppError> {
@@ -5381,10 +5397,7 @@ impl<'a> Worker<'a> {
         };
         // nothing is sent while the loop is paused for the usage limits, and no resend is counted
         if self.ctx.pause().is_some() {
-            let noted = self.ctx.store.last_run_event(&run.id, TURN_HELD)?;
-            if noted.is_none_or(|e| e.payload["tool_calls"].as_i64() != Some(run.tool_calls)) {
-                self.run_event(TURN_HELD, run, json!({ "tool_calls": run.tool_calls }))?;
-            }
+            self.note_turn_held(run)?;
             return Ok(None);
         }
         let events = events_of(self.ctx, &run.issue_id, &[API_ERROR, API_RESEND])?;
@@ -7674,7 +7687,11 @@ mod tests {
     // ---- what nobody in this run asked comes back when the worker stops ----
 
     fn pause(fx: &mut Fx) {
-        use klobuk_core::limits::{Reading, Source, Window, WindowKind};
+        pause_at(fx, klobuk_core::limits::WindowKind::FiveHour);
+    }
+
+    fn pause_at(fx: &mut Fx, kind: klobuk_core::limits::WindowKind) {
+        use klobuk_core::limits::{Reading, Source, Window};
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let path = fx.ctx.root.join("limits.json");
         let mut used_up = Reading::default();
@@ -7684,7 +7701,7 @@ mod tests {
             observed_at: now,
             source: Source::Session,
         };
-        used_up.set(WindowKind::FiveHour, window);
+        used_up.set(kind, window);
         crate::ctx::record_limits(&path, used_up).unwrap();
         fx.ctx.limits_file = Some(crate::ctx::LimitsFile { path, probe: None });
     }
@@ -7812,6 +7829,60 @@ mod tests {
             agent_is(&fx, "idle");
             tick_watch(&fx);
             assert_eq!(now_run(&fx).state, RunState::Working, "{state}");
+        }
+    }
+
+    /// The owner answered during the turn, and the pause holds the answer back once the turn has ended:
+    /// nothing works until the loop sends it.
+    #[test]
+    fn a_run_whose_answer_a_long_pause_holds_back_is_no_agent_at_work() {
+        use crate::commands::serve::agents_at_work;
+        use klobuk_core::limits::WindowKind;
+        for held in [false, true] {
+            let mut fx = fixture();
+            let asked = if held {
+                parked(&fx, "working");
+                let asked = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+                let question = json!({ "id": asked.id, "text": asked.body });
+                signal(
+                    &fx,
+                    DIALOG_ASKED,
+                    json!({ "mode": HELD, "questions": [question] }),
+                );
+                asked
+            } else {
+                over(&fx, RunState::Succeeded);
+                worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+                say(&fx, "agent:asf-1", CommentType::Question, "Which drink?")
+            };
+            owner_answers(&fx, asked.id);
+            let patch = RunPatch {
+                state: Some(RunState::Working),
+                ..RunPatch::default()
+            };
+            fx.ctx.store.update_run(&fx.run.id, &patch).unwrap();
+            pause_at(&mut fx, WindowKind::Weekly);
+
+            agent_is(&fx, "working");
+            tick_watch(&fx);
+            assert_eq!(
+                agents_at_work(&fx.ctx).unwrap(),
+                1,
+                "held {held}: still in its turn"
+            );
+
+            agent_is(&fx, "idle");
+            tick_watch(&fx);
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, RunState::Working, "held {held}");
+            assert_eq!(agents_at_work(&fx.ctx).unwrap(), 0, "held {held}");
+
+            fx.ctx.limits_file = None;
+            tick_watch(&fx);
+            assert!(
+                !waits_to_be_sent(&fx.ctx, &now_run(&fx)).unwrap(),
+                "held {held}: sent"
+            );
         }
     }
 

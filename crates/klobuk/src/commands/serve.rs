@@ -249,7 +249,7 @@ fn next_tick_work(ctx: &Ctx, dispatch: bool, moved: bool) -> Result<bool, AppErr
 }
 
 /// The agents at work: the runs that keep the computer awake with `[serve] keep_awake`.
-fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
+pub(crate) fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
     let asked = ctx.store.pending_permissions()?;
     let pause = ctx.brake().pause();
     let mut agents = 0;
@@ -1725,6 +1725,19 @@ mod tests {
         let epic: IssueId = "asf-7".parse().unwrap();
         assert!(!frees_work(&[], &[]));
         assert!(frees_work(&[], &[epic]));
+
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let issue = store
+            .create_issue(&klobuk_core::NewIssue {
+                title: "add greeting".into(),
+                ..klobuk_core::NewIssue::default()
+            })
+            .unwrap();
+        let mut item = store.enqueue_merge(&issue.id, None, "feat/asf-1").unwrap();
+        assert!(!frees_work(std::slice::from_ref(&item), &[]), "queued");
+        item.state = MergeState::Merged;
+        assert!(frees_work(&[item], &[]), "merged");
     }
 
     /// A ready task is started by the next tick, or by the one after the 5-hour window reset.
