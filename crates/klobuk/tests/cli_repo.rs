@@ -1289,3 +1289,52 @@ fn doctor_says_where_telemetry_goes_and_when_it_last_worked_and_never_the_key() 
         "{detail}"
     );
 }
+
+/// The telemetry row of `repo doctor` with workers on and these `OTEL_*` variables.
+fn doctor_sessions(vars: &[(&str, &str)]) -> (bool, String) {
+    let r = Repo::initialised();
+    r.set_config("telemetry.enabled", "true");
+    r.set_config("telemetry.workers", "true");
+    let mut cmd = r.klobuk();
+    for (name, _) in std::env::vars().filter(|(k, _)| k.starts_with("OTEL_")) {
+        cmd.env_remove(name);
+    }
+    let out = cmd
+        .envs(vars.iter().copied())
+        .args(["repo", "doctor", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = v["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "telemetry")
+        .expect("a telemetry row")
+        .clone();
+    (
+        row["ok"].as_bool().unwrap(),
+        row["detail"].as_str().unwrap().to_string(),
+    )
+}
+
+#[test]
+fn doctor_warns_when_sessions_would_send_to_an_address_that_needs_a_key() {
+    let (ok, detail) = doctor_sessions(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")]);
+    assert!(ok, "{detail}");
+    assert!(
+        detail.contains("sessions send metrics to 127.0.0.1:4318 and logs to 127.0.0.1:4318"),
+        "{detail}"
+    );
+    let (ok, detail) = doctor_sessions(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://receiver.example/otlp"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=sekret"),
+    ]);
+    assert!(!ok, "{detail}");
+    assert!(
+        detail.contains("without the key it needs")
+            && detail.contains("point OTEL_EXPORTER_OTLP_METRICS_ENDPOINT at a Collector"),
+        "{detail}"
+    );
+    assert!(!detail.contains("sekret"));
+}

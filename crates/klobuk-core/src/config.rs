@@ -511,7 +511,8 @@ pub struct TelemetryCfg {
     pub enabled: bool,
     /// Adds the texts of events and messages, after the filter for home paths and watched words.
     pub include_content: bool,
-    /// Telemetry of the worker sessions; nothing reads it yet.
+    /// With `enabled`: worker and reviewer sessions send Claude Code's own metrics and events, to the
+    /// same variables and without a key.
     pub workers: bool,
 }
 
@@ -647,7 +648,7 @@ check = true              # at most once a day ask GitHub for the latest release
 [telemetry]               # logs and metrics of `klobuk serve` over OTLP/HTTP; the receiver is named by the OTEL_EXPORTER_OTLP_* variables only
 enabled = false
 include_content = false   # also send the texts of events and messages, without home paths and watched words
-workers = false           # telemetry of the worker sessions; not used yet
+workers = false           # with enabled: worker and reviewer sessions send Claude Code's metrics and events, without a key
 "#;
 
 impl Config {

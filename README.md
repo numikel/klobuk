@@ -475,7 +475,7 @@ OpenTelemetry Collector, Prometheus, Loki, Langfuse and others. It is off by def
 [telemetry]
 enabled = false
 include_content = false  # also send the texts of events and messages, filtered
-workers = false          # not used yet
+workers = false          # also turn on Claude Code's telemetry in worker and reviewer sessions
 ```
 
 The receiver is named by the standard variables only, never in `config.toml`, which is committed:
@@ -534,6 +534,23 @@ klobuk serve --dispatch
 
 A receiver that is down or slow does not hold up the loop: it warns once and goes on. Stopping the loop
 waits at most 5 seconds for what is still to be sent.
+
+**Worker and reviewer sessions.** With `workers = true` as well, every session started from then on
+sends Claude Code's own [metrics and events](https://code.claude.com/docs/en/monitoring-usage) (tokens,
+cost, tools used); traces stay off. It sends them to the address the `OTEL_EXPORTER_OTLP_*` variables
+of the process that starts it name for metrics and logs, with the resource attributes `klobuk.issue`
+(of a reviewer: the reviewed issue), `klobuk.run`, `klobuk.run.attempt`, `klobuk.role` (`worker` or
+`reviewer`) and `vcs.repository.name`, after those of your own `OTEL_RESOURCE_ATTRIBUTES`. Prompts,
+answers, tool input and tool output are not sent, whatever `include_content` says. Claude Code adds
+attributes of its own, among them your account's, such as the e-mail address; drop what you do not want
+in the Collector. Do not add the cost the sessions report to `klobuk.run.cost`: both count the same money.
+
+An agent can read the environment of its session, so no key of the receiver goes there: the header and
+client key variables are set to nothing, and an address that holds a user, password or query is not
+passed on. Point the sessions at a Collector on your computer that adds the key itself, for example
+`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:4318/v1/metrics` and the same for `LOGS`. With
+`workers = true`, `klobuk repo doctor` says where the sessions send and warns when that address needs a
+key.
 
 #### Keeping the computer awake
 

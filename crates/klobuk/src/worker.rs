@@ -30,6 +30,7 @@ use time::OffsetDateTime;
 use crate::commands::merge::GATES_REUSED;
 use crate::ctx::{local_now, read_limits, record_limits, Ctx, ENV_ISSUE, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode};
+use crate::telemetry::otlp::{process_env, sessions};
 use crate::telemetry::{self, Level};
 
 pub const RUNS_DIR: &str = "runs";
@@ -101,6 +102,15 @@ struct Launch<'a> {
     /// run and the review issue are closed (see `start_failed`), because the merge queue starts a fresh
     /// reviewer on its next tick.
     reviewer: bool,
+}
+
+/// Adds `vars` to the `env` of the settings file at `path`.
+fn add_to_settings_env(path: &Path, vars: &[(String, String)]) -> std::io::Result<()> {
+    let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    for (name, value) in vars {
+        settings["env"][name] = value.as_str().into();
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&settings)?)
 }
 
 /// A runtime workspace whose agent is about to be started: the run (patched with the workspace, the
@@ -2921,15 +2931,26 @@ impl<'a> Worker<'a> {
     /// A retry calls this again, so nothing from an abandoned launch (notably the session id) is reused.
     fn open_pane(&self, l: &Launch<'_>, run: &Run) -> Result<Pane, AppError> {
         let id = &run.issue_id;
+        let telemetry = self.session_telemetry(l, run);
+        let mut env = vec![
+            (ENV_ISSUE.into(), id.to_string()),
+            (crate::commands::hook::ENV_RUN.into(), run.id.clone()),
+        ];
+        env.extend(telemetry.iter().cloned());
+        // the pane takes its variables from the runtime's server, the settings win over them
+        if !telemetry.is_empty() {
+            if let Err(e) = add_to_settings_env(&l.settings_path, &telemetry) {
+                telemetry::warn(&format!(
+                    "klobuk: cannot add the telemetry to the settings of {id}: {e}"
+                ));
+            }
+        }
         let ws = self
             .rt
             .open_workspace(&OpenWorkspace {
                 cwd: l.wt_abs.to_path_buf(),
                 label: l.label.clone(),
-                env: vec![
-                    (ENV_ISSUE.into(), id.to_string()),
-                    (crate::commands::hook::ENV_RUN.into(), run.id.clone()),
-                ],
+                env,
             })
             .map_err(rt_err)?;
         let (session_flag, session_id) = match &l.resume {
@@ -2995,6 +3016,37 @@ impl<'a> Worker<'a> {
             start,
             handle,
         })
+    }
+
+    /// The variables that turn on Claude Code's telemetry in this session; none unless `[telemetry]`
+    /// has both `enabled` and `workers`.
+    fn session_telemetry(&self, l: &Launch<'_>, run: &Run) -> Vec<(String, String)> {
+        let cfg = &self.ctx.config.telemetry;
+        if !(cfg.enabled && cfg.workers) {
+            return Vec::new();
+        }
+        let mut issue = run.issue_id.clone();
+        if l.reviewer {
+            // a store that cannot be read costs the session this join, never its start
+            if let Some(reviewed) = self
+                .ctx
+                .store
+                .get_issue(&issue)
+                .ok()
+                .flatten()
+                .and_then(|i| i.parent_id)
+            {
+                issue = reviewed;
+            }
+        }
+        let session = sessions::Session {
+            issue: issue.as_str(),
+            run: &run.id,
+            attempt: run.attempt,
+            role: if l.reviewer { "reviewer" } else { "worker" },
+            root: &self.ctx.root,
+        };
+        sessions::environment(&process_env, &session)
     }
 
     /// `start_agent`, and when Herdr's startup detection times out, a re-read of the agent instead of

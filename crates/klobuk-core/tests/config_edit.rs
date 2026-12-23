@@ -976,7 +976,13 @@ fn telemetry_is_off_by_default_and_its_switches_can_be_set() {
     let out = set_key(&out, "telemetry.include_content", "true").unwrap();
     let on = Config::from_toml(&out).unwrap().telemetry;
     assert!(on.enabled && on.include_content && !on.workers);
-    for key in ["telemetry.enabled", "telemetry.include_content"] {
+    let out = set_key("", "telemetry.workers", "true").unwrap();
+    assert!(Config::from_toml(&out).unwrap().telemetry.workers);
+    for key in [
+        "telemetry.enabled",
+        "telemetry.include_content",
+        "telemetry.workers",
+    ] {
         let field = fields().iter().find(|f| f.key == key).unwrap();
         assert_eq!(field.kind, FieldKind::Bool);
         assert_eq!(field.group, ConfigGroup::Notifications);

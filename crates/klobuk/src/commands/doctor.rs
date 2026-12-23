@@ -17,7 +17,7 @@ use crate::cli::Cli;
 use crate::ctx::{Ctx, Private, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, Rendered};
-use crate::telemetry::otlp::{last_sent, process_env, Targets};
+use crate::telemetry::otlp::{last_sent, process_env, sessions, Targets};
 use crate::update_check;
 
 #[derive(Serialize)]
@@ -521,7 +521,15 @@ fn gates_check(ctx: &Ctx) -> Check {
 /// of an address is shown: the address and the headers can hold a key.
 fn telemetry_check(ctx: &Ctx) -> Check {
     let (ok, detail) = if ctx.config.telemetry.enabled {
-        telemetry_detail(&Targets::from_env(&process_env), last_sent(&ctx.root))
+        let (mut ok, mut detail) = telemetry_detail(&Targets::from_env(&process_env), last_sent(&ctx.root));
+        if ctx.config.telemetry.workers {
+            let (well, said) = sessions::check(&process_env);
+            ok &= well;
+            for line in said {
+                detail.push_str(&format!("; {line}"));
+            }
+        }
+        (ok, detail)
     } else {
         (true, "off ([telemetry] enabled = false)".to_string())
     };

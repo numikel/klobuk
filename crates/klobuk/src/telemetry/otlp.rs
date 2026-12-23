@@ -14,6 +14,7 @@
 
 mod metrics;
 mod records;
+pub mod sessions;
 mod traces;
 
 use std::collections::VecDeque;
@@ -88,6 +89,26 @@ pub fn process_env(name: &str) -> Option<String> {
 }
 
 fn target(env: &dyn Fn(&str) -> Option<String>, signal: &str) -> Result<Option<String>, &'static str> {
+    Ok(address(env, signal)?.map(|a| host(&a.url)))
+}
+
+/// `host:port` of an address, all of it that is ever shown.
+fn host(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+/// The address the variables name for one kind.
+struct Address {
+    url: reqwest::Url,
+    /// It is that kind's own variable, so it is used as it is; the general one gets `/v1/<kind>`.
+    own: bool,
+}
+
+fn address(env: &dyn Fn(&str) -> Option<String>, signal: &str) -> Result<Option<Address>, &'static str> {
     if env("OTEL_SDK_DISABLED").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")) {
         return Ok(None);
     }
@@ -105,16 +126,13 @@ fn target(env: &dyn Fn(&str) -> Option<String>, signal: &str) -> Result<Option<S
     if own("PROTOCOL").is_some_and(|p| p.trim().eq_ignore_ascii_case("grpc")) {
         return Err("klobuk speaks OTLP over HTTP only, set the protocol to http/protobuf or http/json");
     }
-    let url = reqwest::Url::parse(address.trim()).ok();
-    let host = url.as_ref().and_then(|u| {
-        let host = u.host_str()?;
-        Some(match u.port_or_known_default() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        })
-    });
-    match host {
-        Some(host) if url.is_some_and(|u| matches!(u.scheme(), "http" | "https")) => Ok(Some(host)),
+    match reqwest::Url::parse(address.trim()) {
+        Ok(url) if url.host_str().is_some() && matches!(url.scheme(), "http" | "https") => {
+            Ok(Some(Address {
+                url,
+                own: env(&format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT")).is_some(),
+            }))
+        }
         _ => Err("its address is not an http or https URL"),
     }
 }

@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use common::{git, Repo};
@@ -4325,4 +4326,181 @@ fn run_report_shows_control_characters_and_never_sends_them_to_the_terminal() {
     );
     // a script gets the report as it was written
     assert_eq!(f.repo.ok(&["run", "report", &f.issue])["text"], raw);
+}
+
+// ---- telemetry of the sessions ------------------------------------------------------------------
+
+/// The environment of a loop that sends to a receiver with a key, as the exporter reads it.
+const LOOP_ENV: [(&str, &str); 6] = [
+    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318/"),
+    ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=sekret-general"),
+    ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=sekret-traces"),
+    (
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        "authorization=sekret-metrics",
+    ),
+    ("OTEL_EXPORTER_OTLP_LOGS_HEADERS", "authorization=sekret-logs"),
+    ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=test"),
+];
+
+fn telemetry_on(f: &F, workers: &str) {
+    f.repo.set_config("telemetry.enabled", "true");
+    f.repo.set_config("telemetry.include_content", "true");
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    assert!(s.contains("workers = false"));
+    std::fs::write(
+        &cfg,
+        s.replacen("workers = false", &format!("workers = {workers}"), 1),
+    )
+    .unwrap();
+}
+
+fn in_loop_env(f: &F, args: &[&str]) {
+    let out = f.repo.klobuk().envs(LOOP_ENV).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "exit {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The variables of the `n`th workspace the runtime opened.
+fn pane_env(f: &F, n: usize) -> BTreeMap<String, String> {
+    let log = fake(f).log();
+    let opened = log.iter().filter(|e| e.op == "open_workspace").nth(n).unwrap();
+    opened.args["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|kv| (kv[0].as_str().unwrap().into(), kv[1].as_str().unwrap().into()))
+        .collect()
+}
+
+/// The `env` of the settings file a session of `lane` was started with.
+fn settings_env(f: &F, lane: &str) -> BTreeMap<String, String> {
+    let path = f
+        .repo
+        .path()
+        .join(".worktrees")
+        .join(lane)
+        .join(".factory/runs")
+        .join(lane)
+        .join("settings.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    v["env"]
+        .as_object()
+        .map(|env| {
+            env.iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn assert_session_telemetry(env: &BTreeMap<String, String>, issue: &str, run: &str, role: &str) {
+    let get = |k: &str| env.get(k).map(String::as_str);
+    assert_eq!(get("CLAUDE_CODE_ENABLE_TELEMETRY"), Some("1"));
+    for (signal, path) in [("METRICS", "metrics"), ("LOGS", "logs")] {
+        assert_eq!(get(&format!("OTEL_{signal}_EXPORTER")), Some("otlp"));
+        assert_eq!(
+            get(&format!("OTEL_EXPORTER_OTLP_{signal}_ENDPOINT")),
+            Some(format!("http://127.0.0.1:4318/v1/{path}").as_str())
+        );
+        assert_eq!(
+            get(&format!("OTEL_EXPORTER_OTLP_{signal}_PROTOCOL")),
+            Some("http/protobuf")
+        );
+    }
+    assert_eq!(get("OTEL_TRACES_EXPORTER"), Some("none"));
+    let attributes = get("OTEL_RESOURCE_ATTRIBUTES").unwrap();
+    let attributes: Vec<&str> = attributes.split(',').collect();
+    for expected in [
+        "deployment.environment=test".to_string(),
+        format!("klobuk.issue={issue}"),
+        format!("klobuk.run={run}"),
+        "klobuk.run.attempt=1".to_string(),
+        format!("klobuk.role={role}"),
+    ] {
+        assert!(attributes.contains(&expected.as_str()), "missing {expected}");
+    }
+    // no content, also with include_content on
+    for name in [
+        "OTEL_LOG_USER_PROMPTS",
+        "OTEL_LOG_ASSISTANT_RESPONSES",
+        "OTEL_LOG_TOOL_DETAILS",
+        "OTEL_LOG_TOOL_CONTENT",
+        "OTEL_LOG_RAW_API_BODIES",
+    ] {
+        assert_eq!(get(name), Some("0"), "{name}");
+    }
+    // every variable that can hold a key of the receiver is overridden with nothing
+    for signal in ["", "METRICS_", "LOGS_", "TRACES_"] {
+        for what in ["HEADERS", "CLIENT_KEY", "CLIENT_CERTIFICATE"] {
+            let name = format!("OTEL_EXPORTER_OTLP_{signal}{what}");
+            assert_eq!(get(&name), Some(""), "{name}");
+        }
+    }
+    assert!(!env.values().any(|v| v.contains("sekret")));
+}
+
+#[test]
+fn worker_and_reviewer_sessions_send_their_telemetry_without_a_key() {
+    let f = setup();
+    telemetry_on(&f, "true");
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        s.replacen("[review]\nrequired = false", "[review]\nrequired = true", 1),
+    )
+    .unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "config"]);
+
+    in_loop_env(&f, &["run", "start", &f.issue]);
+    let run = active_run(&f);
+    for env in [pane_env(&f, 0), settings_env(&f, &f.issue)] {
+        assert_session_telemetry(&env, &f.issue, &run.id, "worker");
+    }
+
+    commit_in(&wt(&f), "src/greet.rs", "pub fn hello() {}\n");
+    let report = wt(&f).join(".factory/runs").join(&f.issue).join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    let report = report.to_str().unwrap();
+    f.repo.ok(&[
+        "--lane", &f.issue, "issue", "finish", &f.issue, "--report", report,
+    ]);
+    f.repo.ok(&["run", "watch", "--once"]);
+    in_loop_env(&f, &["merge", "tick", "--once"]);
+
+    let review = store(&f)
+        .list_issues(&IssueFilter {
+            kind: Some(IssueType::Review),
+            ..IssueFilter::default()
+        })
+        .unwrap()
+        .pop()
+        .expect("a review issue");
+    let rrun = store(&f).runs(Some(&review.id), false).unwrap().pop().unwrap();
+    // the reviewer's cost belongs to the issue it reviews
+    for env in [pane_env(&f, 1), settings_env(&f, review.id.as_str())] {
+        assert_session_telemetry(&env, &f.issue, &rrun.id, "reviewer");
+    }
+    // what a reviewer's settings held before stays
+    assert_eq!(
+        settings_env(&f, review.id.as_str())["CLAUDE_CODE_ENABLE_TASKS"],
+        "1"
+    );
+}
+
+#[test]
+fn without_both_switches_the_environment_of_a_session_is_unchanged() {
+    let f = setup();
+    telemetry_on(&f, "false");
+    in_loop_env(&f, &["run", "start", &f.issue]);
+    let pane: Vec<String> = pane_env(&f, 0).into_keys().collect();
+    assert_eq!(pane, ["KLOBUK_ISSUE", "KLOBUK_RUN"]);
+    assert!(settings_env(&f, &f.issue).is_empty());
 }

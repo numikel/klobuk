@@ -182,6 +182,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "telemetry.include_content",
         "telemetry also carries the texts of events and messages, without home paths and watched words",
     ),
+    (
+        "telemetry.workers",
+        "with telemetry on, worker and reviewer sessions send Claude Code's metrics and events, without a key and without their texts",
+    ),
 ];
 
 /// The `gate.*` keys are not a section of `config.toml` but a field of one `[[gate]]` table. They
@@ -285,6 +289,8 @@ const APPLIES: &[(&str, Applies)] = &[
     // `serve::serve_loop` hands the refreshed section to the telemetry at the start of every tick
     ("telemetry.enabled", Applies::NextTick),
     ("telemetry.include_content", Applies::NextTick),
+    // every session start reads the refreshed `ctx.config`; a session that runs keeps what it had
+    ("telemetry.workers", Applies::NextTick),
 ];
 
 /// When a change of `key` takes effect. A key that is not classified counts as [`Applies::Restart`],
@@ -671,6 +677,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Notifications,
         kind: FieldKind::Bool,
         help: "also send texts, filtered",
+    },
+    ConfigField {
+        key: "telemetry.workers",
+        label: "Telemetry sessions",
+        group: ConfigGroup::Notifications,
+        kind: FieldKind::Bool,
+        help: "sessions send metrics and events",
     },
 ];
 
