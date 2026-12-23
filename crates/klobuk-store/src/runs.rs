@@ -129,17 +129,17 @@ pub(crate) fn update_run(store: &SqliteStore, id: &str, p: &RunPatch) -> Result<
         }
         if state != cur.state {
             // the run goes on: what stopped it is history. One that only left its prompt may have done
-            // so by itself, so what its own worker asked stays open
+            // so by itself, so what nobody has answered stays open
             match state {
                 RunState::Finishing | RunState::Verifying | RunState::Succeeded => {
-                    resolve_blockers_tx(tx, &cur.issue_id, false)?;
+                    resolve_blockers_tx(tx, &cur.issue_id, None)?;
                 }
                 RunState::Working => {
                     let same_session = matches!(
                         cur.state,
                         RunState::Blocked | RunState::Stalled | RunState::OverBudget
                     );
-                    resolve_blockers_tx(tx, &cur.issue_id, same_session)?;
+                    resolve_blockers_tx(tx, &cur.issue_id, same_session.then_some(id))?;
                 }
                 _ => {}
             }
@@ -205,7 +205,7 @@ impl SqliteStore {
                 ),
             )?;
             if back {
-                resolve_blockers_tx(tx, &before.issue_id, true)?;
+                resolve_blockers_tx(tx, &before.issue_id, Some(id))?;
                 append_event_tx(
                     tx,
                     &event(
@@ -319,7 +319,7 @@ pub(crate) fn enqueue_merge(
         )
         .map_err(backend)?;
         let id = tx.last_insert_rowid();
-        resolve_blockers_tx(tx, issue, false)?;
+        resolve_blockers_tx(tx, issue, None)?;
         append_event_tx(
             tx,
             &NewEvent {
@@ -368,7 +368,7 @@ pub(crate) fn update_merge(store: &SqliteStore, id: i64, p: &MergePatch) -> Resu
         .map_err(backend)?;
         if state != cur.state {
             if matches!(state, MergeState::Queued | MergeState::Merged) {
-                resolve_blockers_tx(tx, &cur.issue_id, false)?;
+                resolve_blockers_tx(tx, &cur.issue_id, None)?;
             }
             append_event_tx(
                 tx,

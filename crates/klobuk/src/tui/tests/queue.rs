@@ -753,3 +753,21 @@ fn gates_reused_from_the_verification_are_said_in_the_cell_under_the_row_and_in_
     let t = render_to_text(&queue_app(later), 120, 40);
     assert!(!t.contains("gates reused from verification"), "{t}");
 }
+
+#[test]
+fn a_failed_run_being_verified_again_offers_no_second_verification() {
+    let mut s = desk(vec![issue("asf-7", "Fix it", Status::InReview)]);
+    s.queue = vec![queue_item(1, "asf-7", MergeState::Failed, "2026-11-06T11:00:00Z")];
+    let failed = run_at("asf-7", RunState::Failed, "2026-11-06T10:00:00Z");
+    s.failed_runs.push(failed.clone());
+    s.reverifying.insert(failed.issue_id);
+    s.derive();
+    let mut a = queue_app(s);
+    let t = render_to_text(&a, 120, 30);
+    assert!(
+        t.contains("the verification is on its way") && !t.contains("verify the run again"),
+        "{t}"
+    );
+    let act = a.handle_key(key('v'));
+    assert!(matches!(act, Action::None | Action::Status(_)), "{act:?}");
+}

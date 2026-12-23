@@ -28,7 +28,7 @@ use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
 use crate::output::AppError;
 use crate::usage_probe::last_failure;
-use crate::worker::{answer_on_its_way, closed_dialog_ids, held_questions, PERMISSION_PROMPT};
+use crate::worker::{answer_on_its_way, closed_dialog_ids, held_questions, reverifying, PERMISSION_PROMPT};
 use crate::worker::{
     is_marked_silent, is_unfinished, open_dialog_questions, read_gate_live, restored_session, GateLive,
     FIX_SENT_BACK,
@@ -182,6 +182,8 @@ pub struct Snapshot {
     pub needs_you: Vec<Need>,
     /// Ids of the blocked runs whose owner has answered: the loop sends the answer by itself.
     pub answered: BTreeSet<String>,
+    /// Issues whose failed run `klobuk serve` verifies again by itself.
+    pub reverifying: BTreeSet<IssueId>,
     /// Comments and dependency status of the issue selected on the Board; loaded on demand
     /// (`Action::LoadDetail`), `None` until then.
     pub detail: Option<IssueDetail>,
@@ -829,6 +831,7 @@ pub fn compute_needs(snap: &Snapshot) -> Vec<Need> {
         news: &[],
         asking: &asking,
         answered: &snap.answered,
+        reverifying: &snap.reverifying,
         issues: &snap.issues,
         runs: &runs,
         queue: &snap.queue,
@@ -1413,6 +1416,7 @@ pub fn load_snapshot(
         restored_panes,
         open_dialogs,
         answered,
+        reverifying: reverifying(store)?,
         owner_asks,
         waiting_runs,
         repo_name: ctx

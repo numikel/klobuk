@@ -246,7 +246,13 @@ pub fn verifications_ahead(snap: &Snapshot, issue: &IssueId) -> usize {
 /// `verifying` (its gates run): who holds the gate slot, on which gate and for how long, how many jobs
 /// are ahead, or the gate in flight with a timer and the gates that are over. `None` for any other run.
 pub fn run_gate_text(snap: &Snapshot, run: &Run) -> Option<String> {
-    match run.state {
+    // a failed run whose worker finished again waits for the slot like a finishing one
+    let state = if snap.reverifying.contains(&run.issue_id) {
+        RunState::Finishing
+    } else {
+        run.state
+    };
+    match state {
         RunState::Finishing => {
             let mut text = String::from("waiting for the gate slot");
             match &snap.gate_live {

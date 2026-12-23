@@ -24,7 +24,7 @@ use crate::ctx::Ctx;
 use crate::output::AppError;
 use crate::tui::app::unanswered_questions;
 use crate::worker::{
-    answer_on_its_way, asked_in_dialog, open_dialog_questions, owner_wait_of, PERMISSION_PROMPT,
+    answer_on_its_way, asked_in_dialog, open_dialog_questions, owner_wait_of, reverifying, PERMISSION_PROMPT,
 };
 
 /// How long `[notify] command` may run before it is killed.
@@ -404,6 +404,7 @@ pub(crate) fn collect(ctx: &Ctx, index: &EventIndex, now: OffsetDateTime) -> Res
         news: &news,
         asking: &asking,
         answered: &answered,
+        reverifying: &reverifying(store)?,
         index,
     });
     let waits = one_wait_per_ask(waits, &owner_asks(store, &runs)?);

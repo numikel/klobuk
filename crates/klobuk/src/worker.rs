@@ -17,6 +17,7 @@ use klobuk_core::redact::redact_home_paths;
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::*;
 use klobuk_store::serve_pulse;
+use klobuk_store::ANSWER_UNSENT;
 use klobuk_vcs::gates::{infra_stop, run_gates_watched, stage_specs, GateEvent, InfraStop};
 use klobuk_vcs::{run_gates, GitCli};
 use serde::{Deserialize, Serialize};
@@ -616,8 +617,51 @@ pub(crate) fn dialog_ids(ctx: &Ctx, id: &IssueId) -> Result<BTreeSet<i64>, AppEr
 /// The merge queue's event for a round whose reviewer is still to be started (`commands/merge.rs`).
 const REVIEW_OWED: &str = "merge.review_held";
 
-/// Event: an answer posted as a comment could not be typed into the pane; payload `{comment_id}`.
-const ANSWER_UNSENT: &str = "run.answer_unsent";
+/// Failed runs whose worker has finished again: the issue's latest run is `failed`, the issue is
+/// `in-review` and a worker STATUS comment is newer than the run's `finished_at` (the latest
+/// STATUS counts). `klobuk issue finish` only touches active runs, so without this the operator
+/// would have to run `klobuk run verify` by hand. Timestamps have one-second resolution and the
+/// comparison is strict: the STATUS that triggered the failed verification is never newer than it.
+pub(crate) fn finished_again(store: &impl IssueStore) -> Result<Vec<(Run, Issue)>, AppError> {
+    // runs come back ordered by start, so the last one per issue is its latest
+    let mut latest: Vec<Run> = Vec::new();
+    for run in store.runs(None, false)? {
+        match latest.iter_mut().find(|r| r.issue_id == run.issue_id) {
+            Some(slot) => *slot = run,
+            None => latest.push(run),
+        }
+    }
+    let mut again = Vec::new();
+    for run in latest.into_iter().filter(|r| r.state == RunState::Failed) {
+        let Some(finished_at) = run.finished_at.clone() else {
+            continue;
+        };
+        let Some(issue) = store.get_issue(&run.issue_id)? else {
+            continue;
+        };
+        if issue.status != Status::InReview {
+            continue;
+        }
+        let status_at = store
+            .comments(&run.issue_id)?
+            .into_iter()
+            .filter(|c| c.kind == CommentType::Status && c.author.starts_with("agent:"))
+            .map(|c| c.created_at)
+            .max();
+        if status_at.is_some_and(|at| at > finished_at) {
+            again.push((run, issue));
+        }
+    }
+    Ok(again)
+}
+
+/// The issues of [`finished_again`]: the loop is on them, waiting for the gate slot.
+pub(crate) fn reverifying(store: &impl IssueStore) -> Result<BTreeSet<IssueId>, AppError> {
+    Ok(finished_again(store)?
+        .into_iter()
+        .map(|(run, _)| run.issue_id)
+        .collect())
+}
 
 /// The newest comment that answers the BLOCKER or QUESTION `id` a stopped worker waits with: an ANSWER
 /// to it, or (a BLOCKER) a later comment of the human.
@@ -2473,8 +2517,8 @@ impl<'a> Worker<'a> {
             .ok_or_else(|| AppError::not_found(format!("no run for {id}")))
     }
 
-    fn blocker(&self, run: &Run, body: String) -> Result<(), AppError> {
-        self.ctx.store.add_comment(&NewComment {
+    fn blocker(&self, run: &Run, body: String) -> Result<i64, AppError> {
+        let posted = self.ctx.store.add_comment(&NewComment {
             issue_id: run.issue_id.clone(),
             author: LANE_ORCHESTRATOR.to_string(),
             kind: CommentType::Blocker,
@@ -2482,7 +2526,7 @@ impl<'a> Worker<'a> {
             body,
             reply_to: None,
         })?;
-        Ok(())
+        Ok(posted.id)
     }
 
     fn set_state(&self, run: &Run, state: RunState, reason: Option<String>) -> Result<Run, AppError> {
@@ -3688,15 +3732,17 @@ impl<'a> Worker<'a> {
                     self.set_state(&run, RunState::Working, Some("reopened after a restart".into()))?;
                     transitions.push(transition(RunState::Working, "told to go on".into()));
                 }
-                Err(e) => self.blocker(
-                    &run,
-                    format!(
-                        "The session of {id} was reopened, but the prompt to go on could not be sent: {error}. \
-                         Send it with `klobuk run reply {id} \"<text>\"`.",
-                        id = run.issue_id,
-                        error = e.message
-                    ),
-                )?,
+                Err(e) => {
+                    self.blocker(
+                        &run,
+                        format!(
+                            "The session of {id} was reopened, but the prompt to go on could not be sent: \
+                             {error}. Send it with `klobuk run reply {id} \"<text>\"`.",
+                            id = run.issue_id,
+                            error = e.message
+                        ),
+                    )?;
+                }
             }
         }
         Ok(Some(transitions))
@@ -4849,7 +4895,7 @@ impl<'a> Worker<'a> {
             }
         }
         let again = if mode == GateMode::Inline {
-            self.finished_again()?
+            finished_again(&self.ctx.store)?
         } else {
             Vec::new()
         };
@@ -5133,10 +5179,7 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         if let Err(e) = self.deliver(run, &Self::handle(run)?, text) {
-            for id in ids {
-                self.run_event(ANSWER_UNSENT, run, json!({ "comment_id": id }))?;
-            }
-            self.blocker(
+            let blocker = self.blocker(
                 run,
                 format!(
                     "The answer on {id} could not be sent to the worker: {error}. Send it with \
@@ -5145,6 +5188,13 @@ impl<'a> Worker<'a> {
                     error = e.message
                 ),
             )?;
+            for id in ids {
+                self.run_event(
+                    ANSWER_UNSENT,
+                    run,
+                    json!({ "comment_id": id, "blocker": blocker }),
+                )?;
+            }
             return Ok(false);
         }
         for id in ids {
@@ -5474,7 +5524,7 @@ impl<'a> Worker<'a> {
                 return Ok(Some((run, issue)));
             }
         }
-        Ok(self.finished_again()?.into_iter().next())
+        Ok(finished_again(&self.ctx.store)?.into_iter().next())
     }
 
     /// Hands the next run that waits for verification to the gate slot (if it is free): the cheap checks
@@ -5517,45 +5567,6 @@ impl<'a> Worker<'a> {
             return Ok(None);
         }
         self.verify_conclude(job, results).map(Some)
-    }
-
-    /// Failed runs whose worker has finished again: the issue's latest run is `failed`, the issue is
-    /// `in-review` and a worker STATUS comment is newer than the run's `finished_at` (the latest
-    /// STATUS counts). `klobuk issue finish` only touches active runs, so without this the operator
-    /// would have to run `klobuk run verify` by hand. Timestamps have one-second resolution and the
-    /// comparison is strict: the STATUS that triggered the failed verification is never newer than it.
-    fn finished_again(&self) -> Result<Vec<(Run, Issue)>, AppError> {
-        let store = &self.ctx.store;
-        // runs come back ordered by start, so the last one per issue is its latest
-        let mut latest: Vec<Run> = Vec::new();
-        for run in store.runs(None, false)? {
-            match latest.iter_mut().find(|r| r.issue_id == run.issue_id) {
-                Some(slot) => *slot = run,
-                None => latest.push(run),
-            }
-        }
-        let mut again = Vec::new();
-        for run in latest.into_iter().filter(|r| r.state == RunState::Failed) {
-            let Some(finished_at) = run.finished_at.clone() else {
-                continue;
-            };
-            let Some(issue) = store.get_issue(&run.issue_id)? else {
-                continue;
-            };
-            if issue.status != Status::InReview {
-                continue;
-            }
-            let status_at = store
-                .comments(&run.issue_id)?
-                .into_iter()
-                .filter(|c| c.kind == CommentType::Status && c.author.starts_with("agent:"))
-                .map(|c| c.created_at)
-                .max();
-            if status_at.is_some_and(|at| at > finished_at) {
-                again.push((run, issue));
-            }
-        }
-        Ok(again)
     }
 
     /// Operator-triggered rerun of the verification `watch` performs. State checks come first and
@@ -7463,6 +7474,83 @@ mod tests {
             tick_watch(&fx);
             assert_eq!(now_run(&fx).state, RunState::Working, "{state}");
         }
+    }
+
+    #[test]
+    fn a_blocker_the_run_waits_on_survives_a_turn_that_starts_by_itself() {
+        use klobuk_core::remind::WaitKind;
+        let fx = fixture();
+        parked(&fx, "idle");
+        let asked = say(&fx, LANE_ORCHESTRATOR, CommentType::Blocker, "Which drink?");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Blocked);
+        agent_is(&fx, "working");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+        assert_eq!(comment_by_id(&fx, asked.id).resolved_at, None);
+        agent_is(&fx, "idle");
+        tick_watch(&fx);
+        assert!(listed(&fx).contains(&WaitKind::RunBlocked), "{:?}", listed(&fx));
+    }
+
+    #[test]
+    fn the_blocker_of_an_unsent_answer_stays_open_when_the_session_goes_on() {
+        let mut fx = fixture();
+        parked(&fx, "idle");
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+        tick_watch(&fx);
+        fx.ctx.config.worker.prompt_timeout_ms = 200;
+        owner_answers(&fx, asked.id);
+        FakeRuntime::new(fake_path(&fx))
+            .script(
+                json!({ "info": [{ "state": "idle" }], "prompt": [{ "unsent": true, "swallow_enter": 99 }] }),
+            )
+            .unwrap();
+        tick_watch(&fx);
+        let failed = |fx: &Fx| {
+            let all = fx.ctx.store.comments(&fx.issue.id).unwrap();
+            all.into_iter()
+                .find(|c| c.kind == CommentType::Blocker && c.body.contains("could not be sent"))
+                .expect("the send failed")
+        };
+        let blocker = failed(&fx);
+        agent_is(&fx, "working");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+        assert_eq!(comment_by_id(&fx, blocker.id).resolved_at, None);
+    }
+
+    #[test]
+    fn a_failed_run_whose_worker_finished_again_waits_for_the_gate_slot_not_for_the_owner() {
+        use klobuk_core::remind::WaitKind;
+        let fx = fixture();
+        run_in(&fx, RunState::Failed);
+        let patch = RunPatch {
+            finished_at: Some("2026-01-02T03:04:05Z".into()),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&fx.run.id, &patch).unwrap();
+        fx.ctx
+            .store
+            .set_status(&fx.issue.id, Status::Blocked, LANE_ORCHESTRATOR)
+            .unwrap();
+        say(
+            &fx,
+            LANE_ORCHESTRATOR,
+            CommentType::Blocker,
+            "Verification failed",
+        );
+        assert!(listed(&fx).contains(&WaitKind::RunFailed), "{:?}", listed(&fx));
+        // what `klobuk issue finish` writes for a run that is over
+        fx.ctx
+            .store
+            .set_status(&fx.issue.id, Status::InReview, LANE_ORCHESTRATOR)
+            .unwrap();
+        say(&fx, "agent:asf-1", CommentType::Status, "finished");
+        assert_eq!(listed(&fx), []);
+        let none = Default::default();
+        let snap = crate::tui::snapshot::load_snapshot(&fx.ctx, None, &none, &Default::default()).unwrap();
+        assert!(snap.needs_you.is_empty(), "{:?}", snap.needs_you);
     }
 
     #[test]

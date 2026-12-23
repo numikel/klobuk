@@ -210,6 +210,9 @@ pub struct WaitInput<'a> {
     pub asking: &'a BTreeSet<i64>,
     /// Ids of the runs whose owner has answered: the loop sends the answer by itself.
     pub answered: &'a BTreeSet<String>,
+    /// Issues whose failed run the loop verifies again by itself: the worker has finished once more and
+    /// the gates wait for their slot.
+    pub reverifying: &'a BTreeSet<IssueId>,
     /// Supplies the moment a thing entered its state.
     pub index: &'a EventIndex,
 }
@@ -458,6 +461,7 @@ fn attended<'a>(input: &WaitInput<'a>) -> BTreeSet<&'a IssueId> {
         MergeState::Merged | MergeState::Failed | MergeState::Blocked | MergeState::Skipped => false,
     };
     out.extend(input.queue.iter().filter(|m| in_flight(m)).map(|m| &m.issue_id));
+    out.extend(input.reverifying);
     out
 }
 

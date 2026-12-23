@@ -292,6 +292,42 @@ fn a_session_that_goes_on_by_itself_leaves_its_own_blocker_open() {
 }
 
 #[test]
+fn a_session_that_goes_on_by_itself_leaves_what_nobody_answered_open() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    let run = run_of(&s, &a.id);
+    let waited = blocker(&s, &a.id, "orchestrator");
+    let unsent = blocker(&s, &a.id, "orchestrator");
+    let other_agent = blocker(&s, &a.id, "agent:asf-9");
+    let prompt = blocker(&s, &a.id, "orchestrator");
+    to(&s, &run, RunState::Blocked);
+    for (kind, payload) in [
+        ("run.owner_wait", serde_json::json!({ "comment_id": waited })),
+        (
+            "run.answer_unsent",
+            serde_json::json!({ "comment_id": 99, "blocker": unsent }),
+        ),
+    ] {
+        s.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(a.id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: None,
+            payload,
+        })
+        .unwrap();
+    }
+    to(&s, &run, RunState::Working);
+    assert!(resolved(&s, &a.id, prompt), "the prompt is left");
+    assert!(
+        !resolved(&s, &a.id, waited),
+        "the run waited on it and nobody answered"
+    );
+    assert!(!resolved(&s, &a.id, unsent), "the answer never arrived");
+    assert!(!resolved(&s, &a.id, other_agent), "it is not about this session");
+}
+
+#[test]
 fn a_run_that_goes_on_past_the_worker_resolves_every_blocker() {
     for (from, on) in [
         (RunState::Starting, RunState::Working),

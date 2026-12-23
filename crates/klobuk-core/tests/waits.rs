@@ -103,6 +103,7 @@ struct World {
     news: Vec<Comment>,
     asking: std::collections::BTreeSet<i64>,
     answered: std::collections::BTreeSet<String>,
+    reverifying: std::collections::BTreeSet<IssueId>,
     index: EventIndex,
 }
 
@@ -118,6 +119,7 @@ impl World {
             news: &self.news,
             asking: &self.asking,
             answered: &self.answered,
+            reverifying: &self.reverifying,
             index: &self.index,
         })
     }
@@ -669,13 +671,17 @@ fn somebody_works(w: &mut World, how: &str) {
         review.parent_id = Some(id(1));
         w.issues.push(review);
         w.runs.push(run(2, 1, state, ""));
+    } else if how == "worker finished again, waits for the gate slot" {
+        w.runs = vec![run(1, 1, RunState::Failed, "")];
+        w.reverifying.insert(id(1));
     } else {
         // the same session goes on, or a new attempt of the issue
         w.runs = vec![run(1, 2, state, "")];
     }
 }
 
-const WORK: [&str; 11] = [
+const WORK: [&str; 12] = [
+    "worker finished again, waits for the gate slot",
     "worker starting",
     "worker working",
     "worker waits for the gate slot",

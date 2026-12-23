@@ -21,6 +21,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Schema version written by `schema.sql` and produced by the migration; `klobuk doctor` expects it.
 pub const SCHEMA_VERSION: i64 = 4;
+
+/// Event: an answer could not be typed into the pane; payload `{comment_id, blocker}`, the answer and
+/// the BLOCKER that says so.
+pub const ANSWER_UNSENT: &str = "run.answer_unsent";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct SqliteStore {
@@ -87,7 +91,7 @@ impl SqliteStore {
 
     /// Marks every open BLOCKER to the human on `issue` resolved: the owner has answered it.
     pub fn resolve_blockers(&self, issue: &IssueId) -> Result<(), StoreError> {
-        self.with_tx(|tx| resolve_blockers_tx(tx, issue, false))
+        self.with_tx(|tx| resolve_blockers_tx(tx, issue, None))
     }
 
     fn migrate(&self) -> Result<(), StoreError> {
@@ -497,7 +501,7 @@ impl IssueStore for SqliteStore {
             )
             .map_err(backend)?;
             if s.is_terminal() {
-                resolve_blockers_tx(tx, id, false)?;
+                resolve_blockers_tx(tx, id, None)?;
             }
             append_event_tx(
                 tx,
@@ -637,7 +641,7 @@ impl IssueStore for SqliteStore {
                     params![id.as_str(), now],
                 )
                 .map_err(backend)?;
-                resolve_blockers_tx(tx, id, false)?;
+                resolve_blockers_tx(tx, id, None)?;
                 append_event_tx(
                     tx,
                     &event(
@@ -951,27 +955,35 @@ impl IssueStore for SqliteStore {
     }
 }
 
-/// Marks the open BLOCKER comments to the human on `issue` resolved. With `spare_worker` the ones the
-/// issue's own worker wrote stay open: a session that goes on by itself has not been answered.
+/// Marks the open BLOCKER comments to the human on `issue` resolved.
+///
+/// `own_turn` is the id of a run whose session goes on by itself: nobody has answered anything, so only
+/// what was about its stop is over. Comments of agents stay open, and so do the one the run last waited
+/// on ([`klobuk_core::run::OWNER_WAIT`]) and the BLOCKER of an answer that never reached it
+/// ([`ANSWER_UNSENT`]).
 pub(crate) fn resolve_blockers_tx(
     tx: &Transaction<'_>,
     issue: &IssueId,
-    spare_worker: bool,
+    own_turn: Option<&str>,
 ) -> Result<(), StoreError> {
     tx.execute(
         "UPDATE comments SET resolved_at = ?1
-         WHERE issue_id = ?2 AND type = ?3 AND to_lane = ?4 AND resolved_at IS NULL AND author <> ?5",
+         WHERE issue_id = ?2 AND type = ?3 AND to_lane = ?4 AND resolved_at IS NULL
+           AND (?5 IS NULL OR (
+                author NOT LIKE 'agent:%'
+                AND id IS NOT (SELECT json_extract(payload, '$.comment_id') FROM events
+                               WHERE run_id = ?5 AND kind = ?6 ORDER BY seq DESC LIMIT 1)
+                AND id NOT IN (SELECT json_extract(payload, '$.blocker') FROM events
+                               WHERE run_id = ?5 AND kind = ?7
+                                 AND json_extract(payload, '$.blocker') IS NOT NULL)))",
         params![
             now_rfc3339(),
             issue.as_str(),
             CommentType::Blocker.as_str(),
             LANE_HUMAN,
-            // no author is empty, so that spares nobody
-            if spare_worker {
-                format!("agent:{issue}")
-            } else {
-                String::new()
-            }
+            own_turn,
+            klobuk_core::run::OWNER_WAIT,
+            ANSWER_UNSENT,
         ],
     )
     .map_err(backend)?;

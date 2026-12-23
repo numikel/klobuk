@@ -66,8 +66,9 @@ use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
 use crate::usage_probe::Probe;
-use crate::worker::answer_on_its_way;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
+use crate::worker::{answer_on_its_way, finished_again};
+use klobuk_core::remind::PARKED_ERROR;
 
 use super::merge::{self, tick_all, TickResult};
 use super::remind::{self, RemindState};
@@ -626,8 +627,16 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
     }
     let busy = gate_busy
         || sending
+        || !finished_again(&ctx.store)?.is_empty()
         || runs.iter().any(|r| run_is_busy(r.state))
-        || ctx.store.merge_queue()?.iter().any(|m| merge_is_busy(m.state));
+        || ctx.store.merge_queue()?.iter().any(|m| {
+            // after a failed reviewer start the next tick starts another one by itself
+            merge_is_busy(m.state)
+                || m.state == MergeState::Reviewing
+                    && m.last_error
+                        .as_deref()
+                        .is_some_and(|e| !e.starts_with(PARKED_ERROR))
+        });
     let paused = ctx.brake().pause().is_some();
     // The plan shells out to git, so only ask for it when its answer decides "stuck". A slot is not
     // enough: without a usage reading a waiting worker holds back the next start. A pause is left out,
@@ -1403,6 +1412,44 @@ mod tests {
         assert!(a.waits.is_empty(), "nothing waits for the owner");
         assert!(a.busy);
         assert_eq!(decide_waiting(&a, 1, None, true), None);
+    }
+
+    /// The next tick starts another reviewer by itself: the loop is not stuck.
+    #[test]
+    fn a_reviewer_that_did_not_start_keeps_the_loop_busy() {
+        use klobuk_core::{MergePatch, NewIssue, LANE_HUMAN};
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let issue = store
+            .create_issue(&NewIssue {
+                title: "add greeting".into(),
+                status: klobuk_core::Status::InReview,
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let item = store.enqueue_merge(&issue.id, None, "feat/asf-1").unwrap();
+        let patch = MergePatch {
+            state: Some(MergeState::Reviewing),
+            last_error: Some(Some("cannot start the reviewer: no pane".into())),
+            ..MergePatch::default()
+        };
+        store.update_merge(item.id, &patch).unwrap();
+        let ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            config: klobuk_core::Config::default(),
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        };
+        assert!(
+            assess(&ctx, false, &GateSlot::reporting_to(&ctx.root))
+                .unwrap()
+                .busy
+        );
     }
 
     /// `decide` as the loop runs by default (it waits for the owner).

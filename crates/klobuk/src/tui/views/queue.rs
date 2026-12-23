@@ -113,6 +113,9 @@ fn verification<'a>(snap: &'a Snapshot, run: &'a Run) -> Option<Verification<'a>
         last: None,
         attempt: verifies().count() as i64 + 1,
     };
+    if snap.reverifying.contains(&run.issue_id) {
+        return Some(in_flight(Phase::Waiting));
+    }
     let phase = match run.state {
         RunState::Finishing => return Some(in_flight(Phase::Waiting)),
         RunState::Verifying => return Some(in_flight(Phase::Running)),
@@ -839,6 +842,8 @@ enum Next {
     Owner(String),
     /// The review rounds are used up: `r` would be refused until the limit is raised.
     Raise(String),
+    /// Its worker has finished again: `klobuk serve` verifies the failed run by itself.
+    Verifying,
 }
 
 /// The dim lines under a parked item: why it waits and what to do about it.
@@ -867,6 +872,9 @@ fn next_step(snap: &Snapshot, item: &MergeItem) -> Option<Next> {
     // the two texts of the queue: changes asked, and no further reviewer at the round limit
     let spent = error.contains("[review] max_rounds is");
     let changes = spent || error.starts_with("review asks for changes");
+    if snap.reverifying.contains(&item.issue_id) {
+        return Some(Next::Verifying);
+    }
     match snap.run_for(&item.issue_id).map(|r| r.state) {
         Some(RunState::Starting | RunState::Working | RunState::Finishing | RunState::Verifying) => {
             Some(if loop_stopped(snap) {
@@ -899,6 +907,8 @@ fn loop_stopped(snap: &Snapshot) -> bool {
 }
 
 const LOOP_STOPPED: &str = "klobuk serve is not running; press S";
+
+const VERIFYING: &str = "the verification is on its way; you have nothing to do";
 
 const FIXING: &str = "the worker is fixing it; you have nothing to do";
 
@@ -993,13 +1003,17 @@ fn detail_lines(
             pad(),
             Span::styled(trunc(FIXING, room), theme.dim()),
         ])),
+        Some(Next::Verifying) => lines.push(Line::from(vec![
+            pad(),
+            Span::styled(trunc(VERIFYING, room), theme.dim()),
+        ])),
         Some(Next::Owner(why) | Next::Raise(why)) => lines.push(Line::from(vec![
             pad(),
             Span::styled(trunc(&format!("you must act: {why}"), room), theme.warn()),
         ])),
         None => {}
     }
-    let fixing = matches!(next, Some(Next::Fixing));
+    let fixing = matches!(next, Some(Next::Fixing | Next::Verifying));
     let raise = matches!(next, Some(Next::Raise(_)));
     let keys: Vec<(&str, &str)> = [
         ("r", " retry after a fix"),
@@ -1775,6 +1789,9 @@ fn act(snap: &Snapshot, row: Row, key: char) -> Action {
             }
         }
         ('r' | 'v', Row::Merged(_)) => Action::Status(format!("{id}: it is merged")),
+        ('r' | 'v', Row::Item(item)) if matches!(next_step(snap, item), Some(Next::Verifying)) => {
+            Action::Status(format!("{id}: the verification is on its way"))
+        }
         ('r' | 'v', Row::Item(item)) if matches!(next_step(snap, item), Some(Next::Fixing)) => {
             Action::Status(format!("{id}: the worker is fixing it; nothing to do"))
         }
