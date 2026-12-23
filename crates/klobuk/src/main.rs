@@ -2,6 +2,7 @@ mod cli;
 mod commands;
 mod ctx;
 mod git;
+mod keep_awake;
 mod output;
 mod tui;
 mod usage_probe;

@@ -33,6 +33,9 @@
 //! concludes it and records the reason. [`start_loop`] starts a loop in a Herdr workspace of its own for
 //! `klobuk tui --serve` and the TUI's start key.
 //!
+//! With `[serve] keep_awake` the loop holds off sleep (see `keep_awake`) while an agent, a gate or a review
+//! works, judged after every tick and around every worker start. `--once` holds nothing.
+//!
 //! The config is re-read at the start of every tick (see `ConfigWatch`), so edits take effect
 //! without restarting the loop. Tick reports and the summary carry `questions_waiting`: the
 //! unanswered QUESTIONs to the human plus the runs in `blocked`, i.e. what waits for the operator.
@@ -64,6 +67,7 @@ use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
+use crate::keep_awake::{self, agent_at_work, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
 use crate::usage_probe::Probe;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
@@ -209,6 +213,46 @@ fn owner_waits(ctx: &Ctx) -> Result<Vec<OwnerWait>, AppError> {
             reason: w.reason,
         })
         .collect())
+}
+
+/// The agents at work: the runs that keep the computer awake with `[serve] keep_awake`.
+fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
+    // a worker asks and waits inside its session, so its run stays `working`
+    let waiting: Vec<IssueId> = owner_waits(ctx)?
+        .into_iter()
+        .filter(|w| matches!(w.kind, WaitKind::Question | WaitKind::Permission))
+        .map(|w| w.issue)
+        .collect();
+    Ok(ctx
+        .store
+        .runs(None, true)?
+        .iter()
+        .filter(|r| agent_at_work(r.state, waiting.contains(&r.issue_id)))
+        .count())
+}
+
+/// Whether sleep is to be held off with `agents` at work and the gate slot as `gate_running` says.
+fn holds_sleep_off(ctx: &Ctx, gate_running: bool, agents: usize) -> bool {
+    should_hold(&Load {
+        enabled: ctx.config.serve.keep_awake,
+        on_battery: keep_awake::on_battery(),
+        gate_running,
+        agents_at_work: agents,
+    })
+}
+
+/// Takes or releases the request from what the store and the gate slot say now. A store that cannot be
+/// read leaves it as it is.
+fn follow_keep_awake(ctx: &Ctx, awake: &mut KeepAwake, gate_running: bool) {
+    let agents = if ctx.config.serve.keep_awake {
+        agents_at_work(ctx)
+    } else {
+        Ok(0)
+    };
+    match agents {
+        Ok(agents) => awake.set(holds_sleep_off(ctx, gate_running, agents)),
+        Err(e) => eprintln!("klobuk serve: keep_awake: {}", e.message),
+    }
 }
 
 /// The line that tells the operator something needs them; empty when nothing does.
@@ -1076,8 +1120,11 @@ fn stop_gracefully(
     hb: &mut Heartbeat,
     ticks: u64,
     reason: String,
+    awake: &mut KeepAwake,
 ) -> Result<Rendered, AppError> {
     hb.stopping(&reason);
+    // from here on only the gate run is work
+    awake.set(holds_sleep_off(ctx, gate.is_busy(), 0));
     if gate.is_busy() {
         eprintln!("klobuk serve: stop asked for; the gate run in flight finishes first");
         let mut beat = Instant::now();
@@ -1088,6 +1135,7 @@ fn stop_gracefully(
             std::thread::sleep(STOP_POLL);
             if beat.elapsed() >= Duration::from_secs(1) {
                 hb.touch();
+                awake.set(holds_sleep_off(ctx, true, 0));
                 beat = Instant::now();
             }
         };
@@ -1226,9 +1274,11 @@ fn serve_loop(
     let mut announced: Vec<(IssueId, WaitKind)> = Vec::new();
     let root = ctx.root.clone();
     let halted = || stop_asked(&root).is_some();
+    // released when the loop returns; the system releases it when the process ends in any other way
+    let mut awake = KeepAwake::default();
     loop {
         if let Some(reason) = stop_asked(&root) {
-            return stop_gracefully(ctx, gate, hb, ticks, reason);
+            return stop_gracefully(ctx, gate, hb, ticks, reason, &mut awake);
         }
         ticks += 1;
         if let Some(warning) = watch.refresh(ctx) {
@@ -1240,7 +1290,11 @@ fn serve_loop(
             a.dispatch,
             reminders,
             Some(&mut *gate),
-            &mut || hb.touch(),
+            &mut || {
+                hb.touch();
+                // a worker start: an agent's work, and it can block for the whole start window
+                awake.set(holds_sleep_off(ctx, false, 1));
+            },
             &halted,
         );
         let tick_ok = match ticked {
@@ -1276,6 +1330,7 @@ fn serve_loop(
             }
         };
         hb.beat(ticks);
+        follow_keep_awake(ctx, &mut awake, gate.is_busy());
         if a.until_done {
             let assessment = assess(ctx, a.dispatch, gate)?;
             if let Some(reason) = decide(
@@ -1412,6 +1467,73 @@ mod tests {
         assert!(a.waits.is_empty(), "nothing waits for the owner");
         assert!(a.busy);
         assert_eq!(decide_waiting(&a, 1, None, true), None);
+    }
+
+    /// A working agent counts, one that asked the owner and waits in its session does not.
+    #[test]
+    fn only_runs_that_do_not_wait_for_the_owner_are_agents_at_work() {
+        use klobuk_core::{NewComment, NewIssue, NewRun, RunPatch, LANE_HUMAN};
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let issue = store
+            .create_issue(&NewIssue {
+                title: "add greeting".into(),
+                status: klobuk_core::Status::InProgress,
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let run = store
+            .create_run(&NewRun {
+                issue_id: issue.id.clone(),
+                runtime: "fake".into(),
+                worktree: ".worktrees/asf-1".into(),
+                branch: "feat/asf-1".into(),
+                base_sha: "base".into(),
+                budget_usd: None,
+            })
+            .unwrap();
+        let working = RunPatch {
+            state: Some(RunState::Working),
+            ..RunPatch::default()
+        };
+        store.update_run(&run.id, &working).unwrap();
+        let ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            config: klobuk_core::Config::default(),
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        };
+        assert_eq!(agents_at_work(&ctx).unwrap(), 1);
+        let asked = ctx
+            .store
+            .add_comment(&NewComment {
+                issue_id: issue.id.clone(),
+                author: "agent:asf-1".into(),
+                kind: klobuk_core::CommentType::Question,
+                to_lane: LANE_HUMAN.into(),
+                body: "tea or coffee?".into(),
+                reply_to: None,
+            })
+            .unwrap();
+        // what the hook records when the worker's question dialog opens
+        ctx.store
+            .append_event(&klobuk_core::NewEvent {
+                kind: klobuk_core::run::DIALOG_ASKED.into(),
+                issue_id: Some(issue.id.clone()),
+                run_id: Some(run.id.clone()),
+                actor: Some("hook".into()),
+                payload: serde_json::json!({
+                    "tool_use_id": "t",
+                    "questions": [{ "id": asked.id, "text": asked.body }],
+                }),
+            })
+            .unwrap();
+        assert_eq!(agents_at_work(&ctx).unwrap(), 0);
     }
 
     /// The next tick starts another reviewer by itself: the loop is not stuck.

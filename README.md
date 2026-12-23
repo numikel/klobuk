@@ -436,6 +436,22 @@ ends with `stuck` (exit 3) as soon as nothing runs or can start, whether or not 
 you, and the summary names what it was. `--max-ticks N` ends the loop in both modes with `max_ticks`
 (exit 0).
 
+#### Keeping the computer awake
+
+A Windows computer that goes to sleep stops the factory, on a laptop with Modern Standby also when the
+screen turns off with the charger connected. With `[serve] keep_awake = true` (off by default;
+`klobuk config set serve.keep_awake true` or the Config view, no restart) the loop asks Windows not to
+sleep while an agent, a gate or a review works. The screen may turn off.
+
+It lets go when the loop has no work or only waits for you, when it stops, and when it is killed. On
+battery it holds nothing, so the computer sleeps as usual and does not run empty. It does not stop you
+from putting the computer to sleep: the lid and the power button work as before. `klobuk serve --once`
+holds nothing.
+
+On Linux and macOS the setting does nothing. `klobuk repo doctor` says whether it is on. The loop uses
+[`SetThreadExecutionState`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate);
+`powercfg /requests` in an elevated terminal lists what currently holds off sleep.
+
 #### Usage limits
 
 On a claude.ai subscription the account has a 5-hour and a weekly usage window, and a loop left
@@ -1034,6 +1050,10 @@ on_labels = []            # e.g. ["risky"]: labels that force a review worker be
 model = "opus"            # model the reviewer runs on
 max_rounds = 2            # `changes` verdicts allowed before the human decides
 max_parallel = 2          # reviewers running at once; the next verified item waits without failing
+
+[serve]                   # defaults of `klobuk serve`
+interval_s = 10           # seconds between ticks
+# keep_awake = true       # Windows only, see "Keeping the computer awake"
 
 [limits]                  # the account's subscription limits, see "Usage limits"
 five_hour_reserve_pct = 10 # percent of the 5-hour window left unused (0 to 50; 0: brake off)

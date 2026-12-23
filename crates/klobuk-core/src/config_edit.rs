@@ -135,6 +135,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "with --until-done: stop `klobuk serve` after this many ticks (unset: no limit; --max-ticks overrides it)",
     ),
     (
+        "serve.keep_awake",
+        "Windows only: `klobuk serve` holds off sleep while an agent, a gate or a review works, on AC power (the screen may turn off)",
+    ),
+    (
         "gate.slow_tests",
         "stop the `test` gate once this many tests print `has been running for over 60 seconds` (unset: never; set per [[gate]] in config.toml, here for the one named `test`)",
     ),
@@ -252,6 +256,8 @@ const APPLIES: &[(&str, Applies)] = &[
     // `serve::serve_loop` takes both from the refreshed config every tick, unless a flag sets them
     ("serve.interval_s", Applies::NextTick),
     ("serve.max_ticks", Applies::NextTick),
+    // `serve::serve_loop` asks the refreshed config after every tick
+    ("serve.keep_awake", Applies::NextTick),
     // `stage_specs` builds the gate specs from the refreshed config for every run
     ("gate.slow_tests", Applies::NextTick),
     ("gate.slow_after_s", Applies::NextTick),
@@ -564,6 +570,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Flow,
         kind: FieldKind::Number,
         help: "stop after this many ticks with --until-done",
+    },
+    ConfigField {
+        key: "serve.keep_awake",
+        label: "Keep awake",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Bool,
+        help: "Windows: no sleep while work runs (AC power)",
     },
     ConfigField {
         key: "gate.slow_tests",

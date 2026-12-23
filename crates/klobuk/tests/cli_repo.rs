@@ -470,6 +470,29 @@ fn doctor_loop(r: &Repo) -> serde_json::Value {
 }
 
 #[test]
+fn doctor_says_whether_keep_awake_is_on_and_where_it_works() {
+    let r = Repo::initialised();
+    for on in [false, true] {
+        let value = on.to_string();
+        r.klobuk()
+            .args(["config", "set", "serve.keep_awake", &value])
+            .assert()
+            .success();
+        let out = r.klobuk().args(["repo", "doctor", "--json"]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let c = check(&v["result"], "keep_awake").clone();
+        assert_eq!(
+            (c["ok"].clone(), c["required"].clone()),
+            (true.into(), false.into()),
+            "{c}"
+        );
+        let d = c["detail"].as_str().unwrap();
+        assert!(d.starts_with(if on { "on" } else { "off" }), "{d}");
+        assert_eq!(d.contains("does nothing on this system"), !cfg!(windows), "{d}");
+    }
+}
+
+#[test]
 fn doctor_reports_a_loop_that_never_ran() {
     let r = Repo::initialised();
     let c = doctor_loop(&r);

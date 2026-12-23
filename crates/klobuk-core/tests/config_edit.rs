@@ -234,6 +234,7 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
         ),
         ("serve.interval_s", "Loop interval (s)", ConfigGroup::Flow),
         ("serve.max_ticks", "Loop tick limit", ConfigGroup::Flow),
+        ("serve.keep_awake", "Keep awake", ConfigGroup::Flow),
         ("gate.slow_tests", "Slow tests to stop", ConfigGroup::Flow),
         ("gate.slow_after_s", "Slow test wait (s)", ConfigGroup::Flow),
         ("commits.max_subject_chars", "Subject limit", ConfigGroup::Flow),
@@ -294,6 +295,7 @@ fn field_kinds_are_choice_bool_number_or_text() {
         "merge.verify_main_after",
         "merge.reuse_verification",
         "worker.remote_control",
+        "serve.keep_awake",
         "notify.on_new",
     ] {
         assert_eq!(get(key).kind, FieldKind::Bool, "{key}");
@@ -357,6 +359,7 @@ fn field_defaults_are_read_from_config_default() {
         Some("60")
     );
     assert_eq!(get("serve.interval_s").default_value().as_deref(), Some("10"));
+    assert_eq!(get("serve.keep_awake").default_value().as_deref(), Some("false"));
     assert_eq!(get("gate.max_rounds").default_value().as_deref(), Some("2"));
     // an optional key that is absent by default has no default value to write
     assert_eq!(get("worker.model").default_value(), None);
@@ -925,4 +928,22 @@ fn what_happens_after_a_limit_reset_is_a_choice_of_two_values() {
         assert_eq!(serde_json::to_value(c.limits.after_reset).unwrap(), value);
     }
     assert!(set_key("", key, "never").is_err());
+}
+
+#[test]
+fn keep_awake_is_off_by_default_and_a_running_loop_picks_it_up() {
+    assert!(!Config::from_toml("").unwrap().serve.keep_awake);
+    assert!(
+        !Config::from_toml(Config::default_toml())
+            .unwrap()
+            .serve
+            .keep_awake
+    );
+    let out = set_key("", "serve.keep_awake", "true").unwrap();
+    assert!(Config::from_toml(&out).unwrap().serve.keep_awake);
+    assert_eq!(
+        klobuk_core::config_edit::applies("serve.keep_awake"),
+        klobuk_core::config_edit::Applies::NextTick
+    );
+    assert!(set_key("", "serve.keep_awake", "maybe").is_err());
 }

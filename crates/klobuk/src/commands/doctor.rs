@@ -343,6 +343,26 @@ fn loop_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// Whether `[serve] keep_awake` is on. Advisory (`required: false`) and never a warning: both values
+/// are a choice.
+fn keep_awake_check(ctx: &Ctx) -> Check {
+    let on = ctx.config.serve.keep_awake;
+    let detail = match (on, cfg!(windows)) {
+        (true, true) => "on: the loop holds off sleep while agents, gates or reviews work, on AC power",
+        (false, true) => {
+            "off: Windows may sleep while agents work (`klobuk config set serve.keep_awake true`)"
+        }
+        (true, false) => "on, but it does nothing on this system: only Windows is supported",
+        (false, false) => "off; it does nothing on this system: only Windows is supported",
+    };
+    Check {
+        name: "keep_awake",
+        ok: true,
+        required: false,
+        detail: detail.into(),
+    }
+}
+
 /// Whether `program` starts from `root` the way the gate runner starts it: a path is taken from the
 /// repository root, a bare name is looked up in `path`. Nothing is run. On Windows only `.exe` is
 /// implied, so a `.cmd` or `.bat` script is found under its full name only.
@@ -525,6 +545,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(worktrees_check(&ctx));
     checks.push(private_check());
     checks.push(loop_check(&ctx));
+    checks.push(keep_awake_check(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);
     let report = Report { ok, checks };
     let mut text = String::new();
