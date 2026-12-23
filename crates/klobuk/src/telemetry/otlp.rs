@@ -375,6 +375,8 @@ fn send(
                 meters.shutdown();
             }
         }
+        // shortcut: a page the receiver refuses for good (too old, too large) is sent again for ever
+        // and holds the later ones back; skip it when a receiver is seen to do that
         if let Some((follower, sender)) = &mut logs {
             let content = include_content.load(std::sync::atomic::Ordering::Relaxed);
             let filter = records::Filter::load(content);

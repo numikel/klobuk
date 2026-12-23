@@ -646,14 +646,13 @@ fn drain(events: &mut Option<EventLog>, ctx: &Ctx) {
     }
 }
 
-/// Hands the telemetry what the store shows now. A read that fails leaves the gauges out.
+/// Hands the telemetry what the store shows now. A read that fails leaves the gauges out, without a
+/// word at every tick: a store that cannot be read fails the tick, which says so.
 fn send_gauges(telemetry: &Telemetry, ctx: &Ctx) {
-    if !telemetry.is_sending() {
-        return;
-    }
-    match gauges(ctx) {
-        Ok(gauges) => telemetry.gauges(gauges),
-        Err(e) => telemetry::warn(&format!("klobuk serve: telemetry: {}", e.message)),
+    if telemetry.is_sending() {
+        if let Ok(gauges) = gauges(ctx) {
+            telemetry.gauges(gauges);
+        }
     }
 }
 

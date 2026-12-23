@@ -70,6 +70,7 @@ pub(super) struct Meters {
     waiting: Gauge<u64>,
     limit: Gauge<f64>,
     /// The cost of each run that the counter already holds: a run that is sent back ends again.
+    // shortcut: one entry per run, never pruned; prune when the file is rewritten slowly (>10k runs)
     counted: BTreeMap<String, f64>,
     counted_file: PathBuf,
 }
