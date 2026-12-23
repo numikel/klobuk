@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures_executor::block_on;
-use klobuk_core::run::{PERMISSION_ANSWERED, PERMISSION_ASKED, RUN_LOST};
+use klobuk_core::run::{PERMISSION_ASKED, RUN_LOST};
 use klobuk_core::{Event, IssueId, IssueStore, IssueType, Run, RunState, StoreError};
 use klobuk_store::SqliteStore;
 use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState};
@@ -99,12 +99,15 @@ impl Sender {
         let Ok(history) = history(store) else {
             return false;
         };
+        // kept only once the receiver took the spans: a cost that never arrived is not one that was sent,
+        // and a page that is sent again is built again under the same ids
+        let mut costs = self.costs.clone();
         let mut build = Build {
             store,
             history: &history,
             models,
             filter,
-            costs: &mut self.costs,
+            costs: &mut costs,
             repository: &self.repository,
             spans: Vec::new(),
         };
@@ -114,11 +117,16 @@ impl Sender {
             }
         }
         let spans = build.spans;
-        // before the send: a span that is sent again keeps the cost it was given
-        if let Ok(text) = serde_json::to_vec(&self.costs) {
-            let _ = std::fs::write(&self.costs_file, text);
+        if !self.export(&spans) {
+            return false;
         }
-        self.export(&spans)
+        if costs != self.costs {
+            if let Ok(text) = serde_json::to_vec(&costs) {
+                let _ = std::fs::write(&self.costs_file, text);
+            }
+            self.costs = costs;
+        }
+        true
     }
 
     /// Whether these spans are done with, as for the log records.
@@ -244,7 +252,7 @@ impl<'a> Build<'a> {
         }
         match e.kind.as_str() {
             "run.state" => {
-                self.sitting(e, &run);
+                self.sitting(e, &run)?;
                 if matches!(to(e), Some("failed" | "aborted")) {
                     self.root(e, &run)?;
                 }
@@ -321,7 +329,7 @@ impl<'a> Build<'a> {
     }
 
     /// The work and the waits of `run` since it last ended, up to `end`, which ends it again.
-    fn sitting(&mut self, end: &Event, run: &Run) {
+    fn sitting(&mut self, end: &Event, run: &Run) -> Result<(), StoreError> {
         let events: Vec<&Event> = self.of_run(&run.id).filter(|e| e.seq <= end.seq).collect();
         let began = events
             .iter()
@@ -367,12 +375,18 @@ impl<'a> Build<'a> {
             if asked.payload["state"] != "pending" {
                 continue;
             }
-            let until = events
-                .iter()
-                .find(|e| e.kind == PERMISSION_ANSWERED && e.payload["id"] == asked.payload["id"])
-                .map_or(&end.ts, |e| &e.ts);
+            // most ways a request is settled write no event: the store keeps the time of each
+            let request = match asked.payload["id"].as_i64() {
+                Some(id) => self.store.permission(id)?,
+                None => None,
+            };
+            // one that nothing settled is closed by the store as the run ends
+            let until = request
+                .and_then(|r| r.settled_at)
+                .filter(|settled| at(settled) < at(&end.ts))
+                .unwrap_or_else(|| end.ts.clone());
             let what = format!("permission/{}", asked.seq);
-            if let Some(mut span) = self.span(run, &what, "waiting for owner", &asked.ts, until) {
+            if let Some(mut span) = self.span(run, &what, "waiting for owner", &asked.ts, &until) {
                 span.attributes.push(KeyValue::new("klobuk.wait", "permission"));
                 self.add(span);
             }
@@ -390,6 +404,7 @@ impl<'a> Build<'a> {
         for span in work {
             self.add(span);
         }
+        Ok(())
     }
 
     /// The reviewer run `reviewer` that `end` ended, in the trace of the run of `task` it judged.

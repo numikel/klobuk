@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use common::Repo;
 use klobuk_core::{
     CommentType, GateResult, IssueStore, IssueType, MergePatch, MergeState, NewComment, NewEvent, NewIssue,
-    NewRun, NewValidation, RunPatch, RunState, Status, ValidationKind,
+    NewRun, NewValidation, PermissionAnswer, RunPatch, RunState, Status, ValidationKind,
 };
 use serde_json::{json, Value};
 
@@ -1501,4 +1501,109 @@ fn a_run_that_a_new_attempt_replaces_is_closed_too() {
     assert_eq!(minute_of(roots[0], "endTimeUnixNano"), 4);
     assert_ne!(roots[0]["traceId"], roots[1]["traceId"]);
     assert_eq!(attributes(roots[1])["klobuk.run.attempt"], "2");
+}
+
+#[test]
+fn a_wait_for_a_permission_ends_when_the_request_was_settled() {
+    let r = traced(false);
+    let receiver = Receiver::start(Answer::Accept);
+    once_traced(&r, &receiver);
+    let story = Story::new(&r, "Sweep the yard");
+    let run = story.run_of(1, &story.task);
+    story.state(2, &run, RunState::Working, None);
+    let ask = |n: i64, command: &str| {
+        let input = json!({ "command": command }).to_string();
+        let id = story.store.request_permission(&run, "Bash", &input).unwrap().id;
+        story.at(n);
+        id
+    };
+    let settled = |n: i64, id: i64| {
+        story
+            .sql()
+            .execute(
+                "UPDATE permissions SET settled_at = ?1 WHERE id = ?2",
+                rusqlite::params![minute(n), id],
+            )
+            .unwrap();
+        story.at(n);
+    };
+    // answered by the owner
+    let answered = ask(3, "ls");
+    story
+        .store
+        .answer_permission(answered, &PermissionAnswer::Once, "human")
+        .unwrap();
+    settled(5, answered);
+    // the hook gave up: no event says so
+    let given_up = ask(6, "make");
+    story.store.close_permission(given_up).unwrap();
+    settled(8, given_up);
+    // one answer for the run also settles the same call asked twice, with one event
+    let first = ask(9, "cargo test");
+    let twin = ask(10, "cargo test");
+    story
+        .store
+        .answer_permission(first, &PermissionAnswer::ForRun, "human")
+        .unwrap();
+    settled(12, first);
+    settled(12, twin);
+    // still open when the run ends
+    ask(14, "git log");
+    story.state(20, &run, RunState::Aborted, None);
+    once_traced(&r, &receiver);
+
+    let spans = spans(&receiver);
+    let waits: Vec<_> = timeline(&spans)
+        .into_iter()
+        .filter(|(name, ..)| name == "waiting for owner")
+        .map(|(_, from, to)| (from, to))
+        .collect();
+    assert_eq!(waits, [(3, 5), (6, 8), (9, 12), (10, 12), (14, 20)], "{spans:#?}");
+}
+
+#[test]
+fn switching_telemetry_off_and_on_does_not_count_a_cost_twice() {
+    let r = traced(false);
+    let receiver = Receiver::start(Answer::Accept);
+    once_traced(&r, &receiver);
+    let story = Story::new(&r, "Sweep the yard");
+    let run = story.run_of(1, &story.task);
+    story.state(2, &run, RunState::Succeeded, Some(1.0));
+    once_traced(&r, &receiver);
+
+    r.set_config("telemetry.enabled", "false");
+    once_traced(&r, &receiver);
+    r.set_config("telemetry.enabled", "true");
+    once_traced(&r, &receiver);
+
+    story.skip();
+    story.state(3, &run, RunState::Working, None);
+    story.state(4, &run, RunState::Succeeded, Some(2.5));
+    let after = Receiver::start(Answer::Accept);
+    once_traced(&r, &after);
+    assert_eq!(costs(&spans(&after)), [(3, 1.5)]);
+}
+
+#[test]
+fn a_cost_the_receiver_never_took_is_not_taken_for_sent() {
+    let r = traced(false);
+    let down = Receiver::start(Answer::Refuse(500));
+    once_traced(&r, &down);
+    let story = Story::new(&r, "Sweep the yard");
+    let run = story.run_of(1, &story.task);
+    story.state(2, &run, RunState::Succeeded, Some(1.0));
+    once_traced(&r, &down);
+
+    // switched off, what was not sent is given up: its cost is not
+    r.set_config("telemetry.enabled", "false");
+    once_traced(&r, &down);
+    r.set_config("telemetry.enabled", "true");
+    let up = Receiver::start(Answer::Accept);
+    once_traced(&r, &up);
+
+    story.skip();
+    story.state(3, &run, RunState::Working, None);
+    story.state(4, &run, RunState::Succeeded, Some(2.5));
+    once_traced(&r, &up);
+    assert_eq!(costs(&spans(&up)), [(3, 2.5)]);
 }

@@ -479,8 +479,9 @@ workers = false          # not used yet
 ```
 
 The receiver is named by the standard variables only, never in `config.toml`, which is committed:
-`OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._LOGS_ENDPOINT`, `..._METRICS_ENDPOINT` and `..._TRACES_ENDPOINT`), `..._HEADERS`,
-`..._PROTOCOL` (`http/protobuf`, the default, or `http/json`; gRPC is not spoken) and `..._TIMEOUT`.
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._LOGS_ENDPOINT`, `..._METRICS_ENDPOINT` and `..._TRACES_ENDPOINT`),
+`..._HEADERS`, `..._PROTOCOL` (`http/protobuf`, the default, or `http/json`; gRPC is not spoken) and
+`..._TIMEOUT`.
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 klobuk serve --dispatch
@@ -504,15 +505,15 @@ each goes to and when the receiver last took it.
   `klobuk.waiting_for_owner`, and `klobuk.limit.used` (%) by `window`. No metric carries an issue
   number. A run that is sent back and ends again is counted once in `klobuk.run.duration`, with the
   time to its first end; its later cost is added to `klobuk.run.cost`.
-- **Traces**: one for each worker run, with the run as the root span and under it `work`,
-  `waiting for owner`, `gate <name>`, `review` and `merge`, with the times of the stored events. Work
-  and waits are sent when the run succeeds, fails or is aborted; a gate, a review and a turn in the
-  merge queue when it is over. The root is sent when the run is merged, skipped, failed, aborted or
-  replaced by a new attempt (`klobuk.run.outcome`), so a run that is still going has none. The ids come
-  from the run and its events: a restarted loop adds to the same trace. Every span has `session.id`,
-  the name of the repository's directory and the issue (`my-project/asf-12`). `work` and `review` also have `gen_ai.request.model`, the model of the config at the time
-  of sending (none for `work` when `[worker] model` is unset), and `gen_ai.usage.cost` in USD; a
-  loop that reads two ends of a run at once puts its whole cost on the work before the first.
+- **Traces**: one for each worker run, with the run as the root span and under it `work`, `waiting for owner`,
+  `gate <name>`, `review` and `merge`, with the times of the stored events. Work and waits are sent when the
+  run succeeds, fails or is aborted; a gate, a review and a turn in the merge queue when it is over. The root
+  is sent when the run is merged, skipped, failed, aborted or replaced by a new attempt
+  (`klobuk.run.outcome`), so a run that is still going has none. The ids come from the run and its events: a
+  restarted loop adds to the same trace. Every span has `session.id`, the name of the repository's directory
+  and the issue (`my-project/asf-12`). `work` and `review` also have `gen_ai.request.model`, the model of the
+  config at the time of sending (none for `work` when `[worker] model` is unset), and `gen_ai.usage.cost` in
+  USD; a loop that reads two ends of a run at once puts its whole cost on the work before the first.
 - Every record has `service.name=klobuk`, `service.version`, `service.instance.id` (new at each start)
   and `vcs.repository.name`, the name of the repository's directory.
 

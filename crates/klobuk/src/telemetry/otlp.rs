@@ -240,29 +240,24 @@ impl Telemetry {
         if !cfg.enabled {
             self.abandon();
             // what happens while telemetry is off is not sent when it is switched on again
-            for file in [
-                LOGS_CURSOR,
-                METRICS_CURSOR,
-                COUNTED_FILE,
-                TRACES_CURSOR,
-                TRACED_COSTS_FILE,
-            ] {
+            for file in [LOGS_CURSOR, METRICS_CURSOR, COUNTED_FILE, TRACES_CURSOR] {
                 let _ = std::fs::remove_file(self.root.join(file));
             }
             return;
         }
+        let models = Models {
+            worker: config.worker.model.clone(),
+            reviewer: config.review.model.clone(),
+        };
         let running = self
             .on
-            .get_or_insert_with(|| start(&self.root, cfg.include_content));
+            .get_or_insert_with(|| start(&self.root, cfg.include_content, models.clone()));
         if let Some(running) = running {
             running
                 .include_content
                 .store(cfg.include_content, Ordering::Relaxed);
-            if let Ok(mut models) = running.models.lock() {
-                *models = Models {
-                    worker: config.worker.model.clone(),
-                    reviewer: config.review.model.clone(),
-                };
+            if let Ok(mut held) = running.models.lock() {
+                *held = models;
             }
         }
     }
@@ -311,7 +306,7 @@ impl Drop for Telemetry {
     }
 }
 
-fn start(root: &Path, include_content: bool) -> Option<Running> {
+fn start(root: &Path, include_content: bool, models: Models) -> Option<Running> {
     let targets = Targets::from_env(&process_env);
     for problem in &targets.problems {
         super::warn(&format!("klobuk serve: telemetry: {problem}"));
@@ -339,7 +334,7 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
         let log = EventLog::open_at(&store, root.join(TRACES_CURSOR), true);
         (log, host.clone())
     });
-    let models = Arc::new(Mutex::new(Models::default()));
+    let models = Arc::new(Mutex::new(models));
     let include_content = Arc::new(AtomicBool::new(include_content));
     let abandoned = Arc::new(AtomicBool::new(false));
     // one slot for every message that is kept, and the gauges of many ticks
