@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use assert_cmd::prelude::*;
+use klobuk_core::config_edit::{change_event, lookup, set_key};
+use klobuk_core::{
+    Acceptance, Config, ExportOpts, IssueStore, IssueType, NewIssue, Status, LANE_ORCHESTRATOR,
+};
+use klobuk_store::SqliteStore;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -11,6 +16,19 @@ use tempfile::TempDir;
 pub const ENV_PRIVATE_FILE: &str = "KLOBUK_PRIVATE_FILE";
 /// The variable that names the program of the usage probe, or `off`.
 pub const ENV_PROBE: &str = "KLOBUK_USAGE_PROBE";
+
+/// What `repo init` adds to `.gitignore` and `.git/info/exclude` (a copy: the program is a binary
+/// crate; `cli_fixture.rs` compares the two).
+const IGNORE_LINES: &[&str] = &[
+    ".factory/factory.db",
+    ".factory/factory.db-wal",
+    ".factory/factory.db-shm",
+    ".factory/runs/",
+    ".factory/plan/",
+    ".worktrees/",
+    "CLAUDE.local.md",
+    ".claude/settings.local.json",
+];
 
 /// A temporary git repository (no spaces in path) with `klobuk` available.
 pub struct Repo {
@@ -30,14 +48,31 @@ impl Repo {
         Repo { dir }
     }
 
-    /// Initialised with `klobuk repo init --prefix asf`: the fixtures name issues `asf-N`.
+    /// As `klobuk repo init --prefix asf` leaves it (the fixtures name issues `asf-N`), written
+    /// without starting the program. A test about `repo init` itself runs the command.
     pub fn initialised() -> Repo {
         let r = Repo::new();
-        r.klobuk()
-            .args(["repo", "init", "--prefix", "asf"])
-            .assert()
-            .success();
+        let root = git_output(
+            r.path(),
+            &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+        );
+        std::fs::create_dir_all(r.path().join(".factory")).unwrap();
+        let config = Config::default_toml_with_prefix("asf").replace("\r\n", "\n");
+        std::fs::write(r.path().join(".factory/config.toml"), config).unwrap();
+        r.store().init_repo(&root, "asf", "main").unwrap();
+        ignore(&r.path().join(".gitignore"));
+        ignore(&r.path().join(".git/info/exclude"));
         r
+    }
+
+    /// The store of this repository. Drop it before a step that expects nobody to hold the database.
+    pub fn store(&self) -> SqliteStore {
+        SqliteStore::open(&self.path().join(".factory/factory.db")).unwrap()
+    }
+
+    fn config(&self) -> Config {
+        let raw = std::fs::read_to_string(self.path().join(".factory/config.toml")).unwrap();
+        Config::from_toml(raw.trim_start_matches('\u{feff}')).unwrap()
     }
 
     pub fn path(&self) -> &Path {
@@ -95,10 +130,88 @@ impl Repo {
         )
     }
 
+    /// As `klobuk issue create --title <title> <extra>` run at the repository root leaves it (the
+    /// store and the automatic export), written without starting the program. `extra` takes the
+    /// flags of the command. A test about `issue create` itself runs the command.
     pub fn create_issue(&self, title: &str, extra: &[&str]) -> String {
-        let mut args = vec!["issue", "create", "--title", title];
-        args.extend_from_slice(extra);
-        self.ok(&args)["id"].as_str().unwrap().to_string()
+        let mut n = NewIssue {
+            title: title.to_string(),
+            body: String::new(),
+            kind: IssueType::Task,
+            status: Status::Backlog,
+            priority: 2,
+            parent_id: None,
+            file_scope: Vec::new(),
+            acceptance: Vec::new(),
+            estimate: None,
+            labels: Vec::new(),
+            source: None,
+            deps: Vec::new(),
+        };
+        let mut args = extra.iter();
+        while let Some(&flag) = args.next() {
+            if flag == "--ready" {
+                n.status = Status::Ready;
+                continue;
+            }
+            let value = args.next().expect("a flag without its value").to_string();
+            match flag {
+                "--body" => n.body = value,
+                "--body-file" => {
+                    let raw = std::fs::read_to_string(self.path().join(value)).unwrap();
+                    n.body = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+                }
+                "--type" => n.kind = value.parse().unwrap(),
+                "--priority" => n.priority = value.parse().unwrap(),
+                "--parent" => n.parent_id = Some(value.parse().unwrap()),
+                "--scope" => n.file_scope.push(value),
+                "--accept" => n.acceptance.push(Acceptance {
+                    text: value,
+                    verify: None,
+                    tick: None,
+                }),
+                "--estimate" => n.estimate = Some(value),
+                "--label" => n.labels.push(value),
+                "--source" => n.source = Some(value),
+                "--dep" => n.deps.push(value.parse().unwrap()),
+                other => panic!("the fixture does not know the flag {other}"),
+            }
+        }
+        assert!(
+            n.status == Status::Backlog || n.deps.is_empty(),
+            "`issue create` refuses --ready with --dep"
+        );
+        let store = self.store();
+        let id = store.create_issue(&n).unwrap().id.to_string();
+        let config = self.config();
+        if config.store.auto_export {
+            let mut out = Vec::new();
+            let opts = ExportOpts {
+                include_comments: config.store.export_comments,
+            };
+            store.export_jsonl(&mut out, &opts).unwrap();
+            std::fs::write(self.path().join(".factory/issues.jsonl"), out).unwrap();
+        }
+        id
+    }
+
+    /// As `klobuk config set <key> <value>` run at the repository root leaves it (the file and the
+    /// record of the change), written without starting the program.
+    pub fn set_config(&self, key: &str, value: &str) {
+        let path = self.path().join(".factory/config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let text = text.trim_start_matches('\u{feff}');
+        let value_of = |config: Config| {
+            let root = serde_json::to_value(config).unwrap();
+            lookup(&root, key).cloned().unwrap_or(Value::Null)
+        };
+        let old = value_of(Config::from_toml(text).unwrap());
+        let edited = set_key(text, key, value).unwrap();
+        let new = value_of(Config::from_toml(&edited).unwrap());
+        std::fs::write(&path, edited).unwrap();
+        if let Some(event) = change_event(key, &old, &new, LANE_ORCHESTRATOR) {
+            self.store().append_event(&event).unwrap();
+        }
     }
 
     pub fn worktree(&self, id: &str) -> PathBuf {
@@ -116,6 +229,39 @@ impl Repo {
         );
         wt
     }
+}
+
+/// Appends the lines of `IGNORE_LINES` that `path` lacks, as `repo init` does.
+fn ignore(path: &Path) {
+    let mut out = std::fs::read_to_string(path).unwrap_or_default();
+    let have: Vec<String> = out.lines().map(|l| l.trim().to_string()).collect();
+    let missing: Vec<&&str> = IGNORE_LINES
+        .iter()
+        .filter(|l| !have.iter().any(|h| h == **l))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("# klobuk\n");
+    }
+    for line in missing {
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, out.replace("\r\n", "\n")).unwrap();
+}
+
+/// The trimmed standard output of a `git` call that must succeed.
+#[track_caller]
+fn git_output(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+    assert!(out.status.success(), "a git call failed");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
 /// Sets `[worker] questions` of the repository at `root` to `mode` (`klobuk` or `dialog`).
