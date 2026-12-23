@@ -71,7 +71,7 @@ jobs:
           name="klobuk-v${version}-${{ matrix.target }}"
           cd package
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a -tzip "../dist/${name}.zip" "${{ matrix.exe }}" LICENSE README.md
+            pwsh -NoProfile -Command "Compress-Archive -Path ${{ matrix.exe }},LICENSE,README.md -DestinationPath ../dist/${name}.zip"
           else
             tar -czf "../dist/${name}.tar.gz" "${{ matrix.exe }}" LICENSE README.md
           fi
