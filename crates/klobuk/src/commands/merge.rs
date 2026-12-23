@@ -95,6 +95,7 @@ pub const UNPARKED: &str = "merge.unparked";
 
 /// What the `last_error` of a parked item starts with; the files follow. It is how a `reviewing` item
 /// is told apart from one whose review runs.
+use crate::keep_awake::goes_on_after_reset;
 pub use klobuk_core::remind::PARKED_ERROR;
 
 /// Label of the issues filed for tests that failed outside the branch and passed on the rerun.
@@ -1812,11 +1813,12 @@ fn waits_for_reviewer(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
 /// Not while a reviewer is at work (that is the run's), for an item parked behind a dirty main (the
 /// owner's) or for an open pull request (GitHub's).
 pub(crate) fn loop_owes(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
+    let pause = ctx.brake().pause();
+    let soon = goes_on_after_reset(pause);
     // during a pause `waits_for_reviewer` says yes because of the pause itself
-    let reviewer_free =
-        || Ok::<_, AppError>(ctx.brake().pause().is_some() || !waits_for_reviewer(ctx, item)?);
+    let reviewer_comes = || Ok::<_, AppError>(!waits_for_reviewer(ctx, item)? || soon);
     match item.state {
-        MergeState::Queued => reviewer_free(),
+        MergeState::Queued => reviewer_comes(),
         MergeState::Reviewing => {
             if item
                 .last_error
@@ -1827,10 +1829,20 @@ pub(crate) fn loop_owes(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
             }
             // what `poll_review` does next: read a verdict, or start the reviewer that is owed
             let round = review_round(ctx, &item.issue_id)?;
+            if round.skipped {
+                return Ok(true);
+            }
             let unread = verdicts(ctx, &item.issue_id)?
-                .iter()
-                .any(|(c, _)| c.id > round.boundary);
-            Ok(round.skipped || unread || round.start_failed && reviewer_free()?)
+                .into_iter()
+                .find(|(c, _)| c.id > round.boundary);
+            match unread {
+                // a pause holds the findings back, and nothing else
+                Some((_, Verdict::Changes(_))) => Ok(pause.is_none() || soon),
+                Some(_) => Ok(true),
+                // `enter_review` holds a reviewer back in any pause, wanted by the config or not
+                None if pause.is_some() => Ok(round.start_failed && soon),
+                None => Ok(round.start_failed && reviewer_comes()?),
+            }
         }
         _ => Ok(false),
     }
@@ -2988,6 +3000,27 @@ mod tests {
             review_event(&ctx, &item, kind);
             assert!(loop_owes(&ctx, &item).unwrap(), "{kind}");
         }
+    }
+
+    #[test]
+    fn the_loop_starts_no_reviewer_in_a_weekly_pause() {
+        let (dir, mut ctx, item) = queued_item(MergeState::Reviewing);
+        review_event(&ctx, &item, REVIEW_HELD);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let path = dir.path().join("limits.json");
+        let mut used_up = klobuk_core::limits::Reading::default();
+        used_up.set(
+            klobuk_core::limits::WindowKind::Weekly,
+            klobuk_core::limits::Window {
+                used_percentage: 100.0,
+                resets_at: now + 3600,
+                observed_at: now,
+                source: klobuk_core::limits::Source::Session,
+            },
+        );
+        crate::ctx::record_limits(&path, used_up).unwrap();
+        ctx.limits_file = Some(crate::ctx::LimitsFile { path, probe: None });
+        assert!(!loop_owes(&ctx, &item).unwrap());
     }
 
     #[test]

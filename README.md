@@ -451,7 +451,7 @@ So does a [pause for the 5-hour usage window](#usage-limits) while something wai
 the above, a worker or reviewer that the limit stopped or whose prompt is held, and a finished run
 still to be verified. The factory then goes on after the reset by itself. A pause for the weekly window,
 or one that `limits.after_reset = "wait"` leaves to you, lets the computer sleep unless an agent or a
-gate still works. A pull request that waits for its checks on GitHub does not keep it awake.
+gate still works, or the merge queue has a move that uses no account usage. A pull request that waits for its checks on GitHub does not keep it awake.
 
 It lets go when the loop has no work or only waits for you, when it stops, and when it is killed. On
 battery it holds nothing, so the computer sleeps as usual and does not run empty. It does not stop you

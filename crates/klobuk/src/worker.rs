@@ -5655,7 +5655,7 @@ impl<'a> Worker<'a> {
     /// The run that waits longest for its verification: an active run whose worker has finished
     /// (issue `in-review`, which includes a run a stopped `klobuk serve` left `verifying`), else a failed
     /// run whose worker has finished again.
-    fn next_to_verify(&self) -> Result<Option<(Run, Issue)>, AppError> {
+    pub(crate) fn next_to_verify(&self) -> Result<Option<(Run, Issue)>, AppError> {
         let store = &self.ctx.store;
         for run in store.runs(None, true)? {
             if run.state == RunState::Starting {
