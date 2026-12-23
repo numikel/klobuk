@@ -3459,3 +3459,83 @@ fn serve_records_an_unreachable_runtime_once_for_all_leftovers() {
     assert_eq!(new[0].payload["workspace_id"], "f:w3");
     assert_eq!(rt.open_workspaces(), ["f:w1", "f:w2", "f:w3"]);
 }
+
+// ---- a loop that ends too early, a wait that outlives its limit (asf-387) ----
+
+#[test]
+fn until_done_goes_on_until_no_reviewer_start_is_left() {
+    let repo = Repo::initialised();
+    let a = finished_for_review(&repo);
+    let cfg = repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    assert!(s.contains("auto_trust = true"));
+    let s = s.replace("auto_trust = true", "start_timeout_ms = 1\nauto_trust = true");
+    std::fs::write(&cfg, s).unwrap();
+    git(repo.path(), &["commit", "-q", "-am", "short start window"]);
+    fake_of(&repo)
+        .script(serde_json::json!({ "start_agent": vec![serde_json::json!({"error": "timeout"}); 2] }))
+        .unwrap();
+    let started = ops(&repo, "start_agent").len();
+
+    let live = LiveServe::start(
+        &repo,
+        &["serve", "--until-done", "--exit-when-waiting", "--interval", "1"],
+    );
+    let first = live.first.clone();
+    let (lines, err) = live.finish();
+    let summary = lines.last().unwrap_or(&first);
+    assert_eq!(summary["result"]["reason"], "stuck", "{first} {lines:?}\n{err}");
+    assert_eq!(
+        ops(&repo, "start_agent").len(),
+        started + 2,
+        "both tries: {lines:?}"
+    );
+    assert_eq!(queue(&repo)[0].state, MergeState::Failed, "{a}: {lines:?}");
+}
+
+#[test]
+fn a_session_stopped_on_a_limit_message_goes_on_after_a_manual_reset_only() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
+    usage_low(&repo);
+    repo.ok(&["run", "start", &a]);
+    fake_of(&repo)
+        .script(serde_json::json!({
+            "info": [{"state": "idle"}],
+            "screen": "> go\n\n  ⎿  You've hit your session limit · resets 3:45pm\n\n│ >  │\n  ? for shortcuts",
+        }))
+        .unwrap();
+    repo.ok(&["serve", "--once"]);
+    let sent = ops(&repo, "prompt").len();
+    let noted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(repo.path().join("limits.json")).unwrap()).unwrap();
+    let resets_at = noted["five_hour"]["resets_at"].as_i64().unwrap();
+    // what a response `later` seconds after the message was seen reports
+    let answered = |five_hour: f64, weekly: f64, later: i64| {
+        let at = time::OffsetDateTime::now_utc().unix_timestamp() + later;
+        let w = |used: f64| serde_json::json!({ "used_percentage": used, "resets_at": resets_at, "observed_at": at });
+        usage_file(
+            &repo,
+            &serde_json::json!({ "five_hour": w(five_hour), "seven_day": w(weekly) }).to_string(),
+        );
+    };
+
+    for (five_hour, weekly, later, why) in [
+        (100.0, 10.0, 90, "nothing changed"),
+        (95.0, 10.0, 90, "too small a drop for a reset"),
+        (5.0, 10.0, 30, "too close to the message to tell a reset"),
+        (5.0, 95.0, 90, "the other window holds"),
+    ] {
+        answered(five_hour, weekly, later);
+        repo.ok(&["serve", "--once"]);
+        assert_eq!(ops(&repo, "prompt").len(), sent, "{why}");
+    }
+
+    answered(5.0, 10.0, 90);
+    repo.ok(&["serve", "--once"]);
+    let prompts = ops(&repo, "prompt");
+    assert_eq!(prompts.len(), sent + 1, "the reset is seen");
+    let text = prompts[sent]["text"].as_str().unwrap();
+    assert!(text.starts_with("The usage limit has reset"), "{text}");
+}

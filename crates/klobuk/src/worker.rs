@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use klobuk_core::commits;
 use klobuk_core::config::{GateWhen, SelfTest};
-use klobuk_core::limits::{limit_window, local_time, resume_after, Reading, Source, Window, WindowKind};
+use klobuk_core::limits::{
+    limit_window, local_time, reset_since, resume_after, Reading, Source, Window, WindowKind,
+};
 use klobuk_core::redact::redact_home_paths;
 use klobuk_core::run::{owner_ask, ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, RUN_LOST};
 use klobuk_core::*;
@@ -5429,7 +5431,8 @@ impl<'a> Worker<'a> {
     }
 
     /// A run whose turn ended on the usage limit stays `working`: it is paused, neither failed nor
-    /// stalled. Once the limit has reset it gets one [`LIMIT_CONTINUE`], into an empty input box only.
+    /// stalled. Once the limit has reset, at its time or by hand (see [`Worker::reset_by_hand`]), it gets
+    /// one [`LIMIT_CONTINUE`], into an empty input box only.
     /// The state is in the run's events, like that of [`Worker::recover_api_error`], so a restarted
     /// `klobuk serve` goes on where it stopped. A pane that still shows the very same message
     /// [`LIMIT_GRACE_S`] after the continue message stalls the run with a BLOCKER.
@@ -5483,8 +5486,14 @@ impl<'a> Worker<'a> {
             )?;
             return Ok(Some(transition(RunState::Stalled, reason)));
         }
+        // asked before the wait is judged: while paused this is what brings the reading of a reset
+        if self.ctx.pause().is_some() {
+            return Ok(None);
+        }
         let due = last.payload["resume_at"].as_str().and_then(since);
-        if due.is_some_and(|d| now < d) || self.ctx.pause().is_some() {
+        if due.is_some_and(|d| now < d)
+            && !since(&last.ts).is_some_and(|at| self.reset_by_hand(end.window, at))
+        {
             return Ok(None);
         }
         let probe: String = dense(LIMIT_CONTINUE).chars().take(KICKOFF_PROBE_CHARS).collect();
@@ -5510,6 +5519,17 @@ impl<'a> Worker<'a> {
             run.state,
             format!("the usage limit has reset: the continue message was sent{result}"),
         )))
+    }
+
+    /// Whether the shared reading shows that the limits of `window` were reset by hand after `stopped`.
+    fn reset_by_hand(&self, window: WindowKind, stopped: OffsetDateTime) -> bool {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.ctx
+            .limits_file
+            .as_ref()
+            .and_then(|f| read_limits(&f.path))
+            .and_then(|r| r.valid(window, now))
+            .is_some_and(|w| reset_since(&w, stopped.unix_timestamp()))
     }
 
     /// Records the first sight of a limit message: the run's [`LIMIT_PAUSED`] event, and in the shared

@@ -229,6 +229,18 @@ fn reset_between(before: &Window, after: &Window) -> bool {
         && before.used_percentage - after.used_percentage >= RESET_DROP_PCT
 }
 
+/// Whether `w` shows that the limits were reset by hand since a session stopped at `stopped_at` on a
+/// usage-limit message of its window: the window was used up then, so the rule of [`reset_between`]
+/// applies against a full one.
+pub fn reset_since(w: &Window, stopped_at: i64) -> bool {
+    let full = Window {
+        used_percentage: 100.0,
+        observed_at: stopped_at,
+        ..*w
+    };
+    reset_between(&full, w)
+}
+
 /// Whether `new` says nothing next to `stored`, a response of the same window that came after it:
 /// either clearly after, or at all after with a use so much lower that the limits were reset between.
 fn outdated(new: &Window, stored: &Window) -> bool {

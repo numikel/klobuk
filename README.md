@@ -397,6 +397,9 @@ run use `klobuk serve --dispatch --until-done [--max-ticks N] [--exit-when-waiti
 on its own and prints a summary with the reason `all_done` (exit 0), `max_ticks` (exit 0) or `stuck`
 (exit 3). Errors exit 1, a wrong combination of flags 2.
 
+A reviewer that could not start is work in progress: the loop goes on and a later tick starts another
+one. After two failed starts in a row the merge item fails with a BLOCKER for you.
+
 **Waiting for you is the default.** When nothing runs and nothing can start, the loop looks at why.
 If something asks for you, it is *parked*: it stays alive, keeps ticking (reminders and
 notifications go on) and picks the work up as soon as you answer, with no restart. These wait for you:
@@ -460,9 +463,11 @@ The merge queue goes on, because rebases, gates and merges use no account usage:
 merges, and a gate failure or a conflict found meanwhile is held and sent to its worker when the
 pause ends. A new verification waits for the limits. Running sessions finish their turn. A session that stops on
 `You've hit your session limit` or `You've hit your weekly limit` stays `working` and gets one short
-continue message after the pause. After a reset by hand that one session is still waiting for the reset
-time its message named: send it on with `klobuk run reply <id> "continue"`. `serve` says which kind
-of pause it is,
+continue message once the pause is over and the reset time its message named has passed. It does not
+wait for that time when a reading shows that you reset the limits by hand: at least 10 points below
+full, from a response or probe at least 60 seconds after `serve` saw the message. Where no such
+reading comes (no session reports, and no probe brings one), send it on with
+`klobuk run reply <id> "continue"`. `serve` says which kind of pause it is,
 `paused for usage limits: 5-hour window 93% used, resumes at 19:10` or
 `paused for usage limits until you resume (5-hour window 93% used)`, with the age of the reading;
 the TUI shows the same on its second header line, `klobuk repo status` shows the latest reading, the
@@ -1155,7 +1160,7 @@ Global options: `--repo <path>`, `--lane <id|orchestrator|human>`, `--json`, `-q
 | Merge `failed` with `gate … failed after rebase` | Fix in `.worktrees/<id>` (or reply to the worker), then `klobuk merge retry <id>` |
 | Merge `blocked` with `rebase … conflicts in:` | Resolve in the worktree, then `klobuk merge retry <id>` |
 | Verification `failed` on a test that is flaky | `klobuk run verify <id>` reruns it; `klobuk merge enqueue <id> --force` is the last resort |
-| Worker hit a Claude usage limit mid-task | It leaves a BLOCKER; when the limit resets, `klobuk run reply <id> "continue"` |
+| Worker hit a Claude usage limit mid-task | `klobuk serve` sends it on when the limit resets, see [Usage limits](#usage-limits); if the run is `stalled`, `klobuk run reply <id> "continue"` |
 | `cargo install` fails with "Access is denied" on Windows | A running worker's status line is using `klobuk.exe`; stop the workers, or in a clone build with `cargo build --release -p klobuk` and copy the binary |
 
 ## Development
