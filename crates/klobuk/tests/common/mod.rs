@@ -214,6 +214,13 @@ impl Repo {
         }
     }
 
+    /// `klobuk issue create`, for a test about the command itself.
+    pub fn create_issue_by_program(&self, title: &str, extra: &[&str]) -> String {
+        let mut args = vec!["issue", "create", "--title", title];
+        args.extend_from_slice(extra);
+        self.ok(&args)["id"].as_str().unwrap().to_string()
+    }
+
     pub fn worktree(&self, id: &str) -> PathBuf {
         let wt = self.path().join(".worktrees").join(id);
         git(

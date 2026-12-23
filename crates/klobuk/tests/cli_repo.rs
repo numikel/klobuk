@@ -405,7 +405,8 @@ fn doctor_gitignore(r: &Repo) -> serde_json::Value {
 
 #[test]
 fn doctor_gitignore_is_ok_after_init() {
-    let r = Repo::initialised();
+    let r = Repo::new();
+    r.ok(&["repo", "init", "--prefix", "asf"]);
     let c = doctor_gitignore(&r);
     assert_eq!(c["ok"], true, "{c}");
     assert_eq!(c["required"], false, "{c}");
@@ -413,7 +414,8 @@ fn doctor_gitignore_is_ok_after_init() {
 
 #[test]
 fn doctor_gitignore_accepts_lines_split_across_gitignore_and_exclude() {
-    let r = Repo::initialised();
+    let r = Repo::new();
+    r.ok(&["repo", "init", "--prefix", "asf"]);
     let drop_plan = |f: &str| {
         let p = r.path().join(f);
         let s = std::fs::read_to_string(&p).unwrap();
@@ -787,7 +789,7 @@ fn doctor_warns_about_uncommitted_factory_files_and_not_about_the_owners_work() 
     std::fs::write(r.path().join("README.txt"), "the owner's work\n").unwrap();
     assert_eq!(check(&r.ok(&["repo", "doctor"]), "checkout")["ok"], true);
 
-    r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    r.set_config("scheduler.max_parallel", "4");
     let report = r.ok(&["repo", "doctor"]);
     let found = check(&report, "checkout");
     assert_eq!(
@@ -995,7 +997,7 @@ fn a_github_target_warns_that_the_owners_file_blocks_every_branch() {
 fn a_github_target_says_a_factory_file_stops_the_pull_not_the_merge() {
     let r = committed_github_repo();
     let id = r.create_issue("factory", &["--ready", "--scope", ".factory/**"]);
-    r.ok(&["config", "set", "scheduler.max_parallel", "4"]);
+    r.set_config("scheduler.max_parallel", "4");
 
     let (report, code) = doctor_with_fake_gh(&r, true);
     assert_eq!(code, 0, "{report}");

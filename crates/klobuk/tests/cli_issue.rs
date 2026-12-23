@@ -62,7 +62,7 @@ fn create_body_from_file_keeps_utf8() {
     let r = Repo::initialised();
     let body = r.path().join("body.md");
     std::fs::write(&body, "Zażółć gęślą jaźń\nline 2\n").unwrap();
-    let id = r.create_issue("utf", &["--body-file", body.to_str().unwrap()]);
+    let id = r.create_issue_by_program("utf", &["--body-file", body.to_str().unwrap()]);
     let shown = r.ok(&["issue", "show", &id]);
     assert_eq!(shown["issue"]["body"], "Zażółć gęślą jaźń\nline 2\n");
 }
@@ -99,9 +99,9 @@ fn create_validations() {
 #[test]
 fn list_filters_and_ready_flag() {
     let r = Repo::initialised();
-    r.create_issue("a", &["--ready"]);
-    r.create_issue("b", &["--label", "risky"]);
-    r.create_issue("c", &["--type", "review", "--ready"]);
+    r.create_issue_by_program("a", &["--ready"]);
+    r.create_issue_by_program("b", &["--label", "risky"]);
+    r.create_issue_by_program("c", &["--type", "review", "--ready"]);
     let all = r.ok(&["issue", "list"]);
     assert_eq!(all.as_array().unwrap().len(), 3);
     assert_eq!(r.ok(&["issue", "list", "--ready"]).as_array().unwrap().len(), 2);
@@ -387,7 +387,7 @@ fn finish_is_refused_while_a_question_to_human_is_unanswered() {
 #[test]
 fn finish_by_hand_of_an_issue_without_a_run_ignores_the_commit_rules() {
     let r = Repo::initialised();
-    r.ok(&["config", "set", "commits.conventional_subject", "true"]);
+    r.set_config("commits.conventional_subject", "true");
     let a = r.create_issue("a", &["--ready"]);
     let report = report_file(&r, "report.md");
     let done = r.ok(&["issue", "finish", &a, "--report", &report]);

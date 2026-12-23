@@ -1612,7 +1612,7 @@ fn start_blocks_when_the_pane_never_becomes_a_shell() {
 /// allows it (tested in `cli_merge.rs`). The tests that call this are about the BLOCKER and the failed
 /// run that follow when the worker is not sent back, so they switch the send-back off.
 fn no_send_back(f: &F) {
-    f.repo.ok(&["config", "set", "gate.max_rounds", "0"]);
+    f.repo.set_config("gate.max_rounds", "0");
 }
 
 /// Adds a gate that passes only once `src/fixed.rs` exists in the worktree.
@@ -3564,7 +3564,7 @@ fn turn_commit_rules_on(f: &F) {
         ("commits.conventional_subject", "true"),
         ("commits.forbidden_trailers", "[\"Made-with:*\"]"),
     ] {
-        f.repo.ok(&["config", "set", key, value]);
+        f.repo.set_config(key, value);
     }
 }
 
@@ -3654,7 +3654,7 @@ fn a_broken_commit_rule_goes_back_to_the_worker_like_a_failed_gate() {
 fn a_failed_gate_and_a_broken_commit_rule_go_back_together() {
     let f = setup();
     add_fixed_file_gate(&f);
-    f.repo.ok(&["config", "set", "gate.max_rounds", "2"]);
+    f.repo.set_config("gate.max_rounds", "2");
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
     // on only now, or `issue finish` itself would refuse
@@ -3860,7 +3860,7 @@ fn finish_refuses_a_broken_commit_rule_and_goes_through_after_the_reword() {
 fn finish_after_a_failed_verification_still_refuses_a_broken_commit_rule() {
     let f = setup();
     add_fixed_file_gate(&f);
-    f.repo.ok(&["config", "set", "commits.max_subject_chars", "30"]);
+    f.repo.set_config("commits.max_subject_chars", "30");
     f.repo.ok(&["run", "start", &f.issue]);
     worker_finishes(&f);
     let res = f.repo.ok(&["run", "watch", "--once"]);

@@ -88,7 +88,7 @@ fn auto_export_rewrites_file_after_mutations_and_can_be_disabled() {
     let r = Repo::initialised();
     let path = r.path().join(".factory/issues.jsonl");
     assert!(!path.exists());
-    let a = r.create_issue("a", &["--ready"]);
+    let a = r.create_issue_by_program("a", &["--ready"]);
     assert!(path.exists(), "auto_export after create");
     let after_create = std::fs::read_to_string(&path).unwrap();
     assert!(after_create.contains(r#""title":"a""#));
@@ -110,7 +110,7 @@ fn auto_export_rewrites_file_after_mutations_and_can_be_disabled() {
         .unwrap()
         .replace("auto_export = true", "auto_export = false");
     std::fs::write(&cfg, s).unwrap();
-    r.create_issue("b", &[]);
+    r.create_issue_by_program("b", &[]);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         before,

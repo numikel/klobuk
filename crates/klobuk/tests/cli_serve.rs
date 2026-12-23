@@ -2379,7 +2379,7 @@ fn serve_dispatch_follows_the_reading_paused_open_or_one_session_at_a_time() {
 fn with_after_reset_wait_the_loop_stays_paused_until_serve_is_started_again() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
-    repo.ok(&["config", "set", "limits.after_reset", "wait"]);
+    repo.set_config("limits.after_reset", "wait");
     let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
     let none = serde_json::json!([]);
     let until_you = "paused for usage limits until you resume (5-hour window 93% used)";
@@ -3097,7 +3097,7 @@ fn a_manual_reset_ends_the_pause_unless_after_reset_is_wait() {
     ] {
         let repo = Repo::initialised();
         use_fake_runtime(&repo);
-        repo.ok(&["config", "set", "limits.after_reset", after_reset]);
+        repo.set_config("limits.after_reset", after_reset);
         let a = repo.create_issue("a", &["--ready", "--scope", "src/a.rs"]);
         let resets_at = usage_read_ago(&repo, window, 92.0, 120);
         let pulse = || -> serde_json::Value {
@@ -3161,7 +3161,7 @@ fn a_paused_loop_asks_the_probe_once_its_reading_is_old() {
 fn starting_serve_again_in_wait_mode_asks_the_probe_before_it_holds_the_pause() {
     let repo = Repo::initialised();
     use_fake_runtime(&repo);
-    repo.ok(&["config", "set", "limits.after_reset", "wait"]);
+    repo.set_config("limits.after_reset", "wait");
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let window = |used: f64| serde_json::json!({ "used_percentage": used, "resets_at": now + 3_600, "observed_at": now - 1_800 });
     usage_file(
