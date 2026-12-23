@@ -412,7 +412,9 @@ notifications go on) and picks the work up as soon as you answer, with no restar
 - a failed or blocked merge item.
 
 It is the list behind the [NEEDS YOU rows](#5-watch-and-answer) of the TUI, where a blocked issue has
-no row of its own. While workers wait for you, each reminder
+no row of its own. The row of an approved branch parked because the main checkout has uncommitted
+changes is shown only in the TUI: this list does not hold it, so no reminder or notification is sent
+for it. While workers wait for you, each reminder
 ends with how many, such as `(2 workers wait for you)`. When nothing asks for you, the loop is at a
 true dead end and ends with `stuck` (exit 3): an open issue that depends on a cancelled issue (or on
 a cycle), or a `ready` issue when the loop runs without `--dispatch`, because no answer can change
@@ -880,6 +882,7 @@ An approved branch can also meet a main checkout with uncommitted changes to tra
 with its approval, no reviewer runs, and nothing moves until the checkout is clean. The Queue view
 shows it as approved and waiting, with the first files; Now and Inbox list it under NEEDS YOU; the Log
 view has one line when it parks (another when the list of files changes) and one when it goes on.
+That NEEDS YOU row is shown only in the TUI: `klobuk serve` sends no reminder or notification for it.
 Commit or stash the files and the next tick takes it up again: it merges, or, when your commit moved
 `main`, it is rebased and gated again first. This is the `local` merge target after an approval;
 without a review the item fails, and you retry it once the checkout is clean.
@@ -1297,7 +1300,7 @@ gh run download <run-id> --name release-files --dir trial
    crates.io with [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks):
 
    ```bash
-   cargo install cargo-semver-checks --locked   # once
+   cargo install cargo-semver-checks --version 0.52.0 --locked   # once; as in release.yml
    cargo semver-checks --workspace
    ```
 
