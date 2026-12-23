@@ -1478,3 +1478,26 @@ fn the_text_of_a_trace_goes_out_only_with_include_content_and_filtered() {
     assert_eq!(named(&spans, "run").len(), 1, "{spans:?}");
     assert!(!format!("{spans:?}").contains("yard"), "{spans:?}");
 }
+
+#[test]
+fn a_run_that_a_new_attempt_replaces_is_closed_too() {
+    let r = traced(false);
+    let receiver = Receiver::start(Answer::Accept);
+    once_traced(&r, &receiver);
+    let story = Story::new(&r, "Sweep the yard");
+    let first = story.run_of(1, &story.task);
+    story.state(2, &first, RunState::Working, None);
+    story.state(4, &first, RunState::Succeeded, None);
+    let second = story.run_of(9, &story.task);
+    story.state(10, &second, RunState::Aborted, None);
+    once_traced(&r, &receiver);
+
+    let spans = spans(&receiver);
+    let roots = named(&spans, "run");
+    assert_eq!(roots.len(), 2, "{spans:#?}");
+    assert_eq!(attributes(roots[0])["klobuk.run"], first);
+    assert_eq!(attributes(roots[0])["klobuk.run.outcome"], "superseded");
+    assert_eq!(minute_of(roots[0], "endTimeUnixNano"), 4);
+    assert_ne!(roots[0]["traceId"], roots[1]["traceId"]);
+    assert_eq!(attributes(roots[1])["klobuk.run.attempt"], "2");
+}

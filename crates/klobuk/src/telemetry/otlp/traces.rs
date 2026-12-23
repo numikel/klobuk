@@ -6,8 +6,8 @@
 //!
 //! A span goes out once it has ended. The work of the worker and its waits go out when the run does
 //! (`succeeded`, `failed`, `aborted`), when its cost is known; a gate, a review and a turn in the
-//! merge queue when each is over; and the root when the run is merged, skipped, failed or aborted. A
-//! run that is still going has no root.
+//! merge queue when each is over; and the root when the run is merged, skipped, failed or aborted, or
+//! when a new attempt replaces it. A run that is still going has no root.
 //!
 //! The store keeps the cost of a run as it is now, not as it was at each end. A loop that reads two
 //! ends of a run at once therefore puts its whole cost on the work before the first.
@@ -154,7 +154,8 @@ fn leaves_the_queue(e: &Event) -> bool {
 }
 
 fn ends_something(e: &Event) -> bool {
-    run_ends(e) || leaves_the_queue(e) || e.kind == RUN_LOST || e.kind == "validation.recorded"
+    let kinds = [RUN_LOST, "validation.recorded", "run.created"];
+    run_ends(e) || leaves_the_queue(e) || kinds.contains(&e.kind.as_str())
 }
 
 fn history(store: &SqliteStore) -> Result<Vec<Event>, StoreError> {
@@ -239,6 +240,7 @@ impl<'a> Build<'a> {
                 }
             }
             "validation.recorded" => self.gates(e, &run)?,
+            "run.created" => self.superseded(e, &run)?,
             "merge.state" => {
                 self.queue_turn(e, &run);
                 if matches!(to(e), Some("merged" | "skipped")) {
@@ -492,17 +494,46 @@ impl<'a> Build<'a> {
             ("merge.state", Some(merge)) => merge,
             _ if lost => "lost",
             (_, state) => state.unwrap_or_default(),
-        }
-        .to_string();
-        let Some(mut span) = self.span(run, "run", "run", &created.ts, &end.ts) else {
+        };
+        self.close(run, &created.ts, &end.ts, outcome)
+    }
+
+    /// An attempt that succeeded and never left the merge queue ends when the next one is made: nothing
+    /// else will be written of it.
+    fn superseded(&mut self, next: &Event, run: &Run) -> Result<(), StoreError> {
+        let earlier = self
+            .history
+            .iter()
+            .rfind(|e| e.seq < next.seq && e.issue_id == next.issue_id && e.kind == "run.created");
+        let Some(old) = earlier.and_then(|e| e.run_id.as_deref()) else {
             return Ok(());
         };
-        match outcome.as_str() {
-            "merged" => span.status = Status::Ok,
-            "skipped" => {}
-            _ => span.status = Status::error(outcome.clone()),
+        let Some(old) = self.store.get_run(old)? else {
+            return Ok(());
+        };
+        let merged = |e: &&Event| leaves_the_queue(e) && matches!(to(e), Some("merged" | "skipped"));
+        let events: Vec<&Event> = self.of_run(&old.id).filter(|e| e.seq < next.seq).collect();
+        let (Some(first), Some(last)) = (events.first(), events.last()) else {
+            return Ok(());
+        };
+        if old.id == run.id || old.state != RunState::Succeeded || events.iter().any(merged) {
+            return Ok(());
         }
-        span.attributes.push(KeyValue::new("klobuk.run.outcome", outcome));
+        self.close(&old, &first.ts, &last.ts, "superseded")
+    }
+
+    /// The root span of `run`.
+    fn close(&mut self, run: &Run, from: &str, until: &str, outcome: &str) -> Result<(), StoreError> {
+        let Some(mut span) = self.span(run, "run", "run", from, until) else {
+            return Ok(());
+        };
+        match outcome {
+            "merged" => span.status = Status::Ok,
+            "skipped" | "superseded" => {}
+            _ => span.status = Status::error(outcome.to_string()),
+        }
+        span.attributes
+            .push(KeyValue::new("klobuk.run.outcome", outcome.to_string()));
         if let Some(filter) = self.filter {
             if let Some(issue) = self.store.get_issue(&run.issue_id)? {
                 span.attributes
