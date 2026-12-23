@@ -177,6 +177,8 @@ pub struct Snapshot {
     pub merged_today: Vec<MergeItem>,
     /// Review issue id to the issue it reviews and the round the merge queue started for it.
     pub review_of: BTreeMap<IssueId, ReviewLink>,
+    /// Review issue id to the round it was started for ([`review_rounds`]).
+    pub review_rounds: BTreeMap<IssueId, i64>,
     /// Everything that needs the human, oldest first: the one list behind the header count, the banner,
     /// the Now view and the Inbox. Derived from the fields above by [`Snapshot::derive`].
     pub needs_you: Vec<Need>,
@@ -431,6 +433,9 @@ impl Snapshot {
     pub fn derive(&mut self) {
         self.needs_you = compute_needs(self);
         self.fill_review_links();
+        for (review, round) in review_rounds(&self.issues, &self.events) {
+            self.review_rounds.entry(review).or_insert(round);
+        }
     }
 
     /// Adds the link of every review issue with a parent and the round of the newest
@@ -560,12 +565,34 @@ pub struct ReviewLink {
     pub round: Option<i64>,
 }
 
+/// The round of every review issue: the one of the newest `merge.review_started` event of its task
+/// that is not later than the review issue itself. [`ReviewLink::round`] is the task's newest round
+/// instead, whichever review issue is asked for.
+fn review_rounds(issues: &[Issue], events: &[Event]) -> BTreeMap<IssueId, i64> {
+    issues
+        .iter()
+        .filter(|i| i.kind == IssueType::Review)
+        .filter_map(|review| {
+            let task = review.parent_id.as_ref()?;
+            let created = parse_time(&review.created_at)?;
+            let started = events
+                .iter()
+                .filter(|e| e.kind == REVIEW_STARTED && e.issue_id.as_ref() == Some(task))
+                .filter(|e| parse_time(&e.ts).is_some_and(|t| t <= created))
+                .max_by_key(|e| e.seq)?;
+            Some((review.id.clone(), started.payload["round"].as_i64()?))
+        })
+        .collect()
+}
+
 /// Comments and dependency status of one issue.
 #[allow(dead_code)] // read by the view tasks that follow
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueDetail {
     pub issue: IssueId,
     pub comments: Vec<Comment>,
+    /// The comments on the review issues of this one: a verdict may be posted there.
+    pub review_comments: Vec<Comment>,
     /// What the issue depends on, with the status of each.
     pub deps: Vec<(IssueId, Status)>,
 }
@@ -1245,6 +1272,8 @@ pub fn load_snapshot(
         .filter(|e| e.kind == REVIEW_STARTED)
         .filter_map(|e| Some((e.issue_id.clone()?, e.payload["round"].as_i64()?)))
         .collect(); // ordered by seq: the last (newest) round of an issue wins
+    let issues = store.list_issues(&IssueFilter::default())?;
+    let review_rounds = review_rounds(&issues, &events);
     let mut older: Vec<Event> = Vec::new();
     if events.len() > LOG_LIMIT {
         let newest = events.split_off(events.len() - LOG_LIMIT);
@@ -1262,7 +1291,6 @@ pub fn load_snapshot(
     events.reverse();
     older.reverse();
     events.append(&mut older);
-    let issues = store.list_issues(&IssueFilter::default())?;
     // Unanswered questions are read from all comments, not the inbox: marking the inbox read must
     // not hide a question that still blocks `klobuk issue finish`. The newest BLOCKER of each live
     // issue rides along: it quotes the screen of a blocked worker.
@@ -1457,6 +1485,7 @@ pub fn load_snapshot(
         last_runs,
         merged_today: Vec::new(),
         review_of,
+        review_rounds,
         needs_you: Vec::new(),
         detail: None,
         pane_preview: None,
@@ -1540,8 +1569,18 @@ pub fn load_detail(ctx: &Ctx, id: &IssueId) -> Result<IssueDetail, AppError> {
             deps.push((issue.id, issue.status));
         }
     }
+    let mut review_comments = Vec::new();
+    let reviews = IssueFilter {
+        kind: Some(IssueType::Review),
+        parent: Some(id.clone()),
+        ..IssueFilter::default()
+    };
+    for review in store.list_issues(&reviews)? {
+        review_comments.extend(store.comments(&review.id)?);
+    }
     Ok(IssueDetail {
         issue: id.clone(),
+        review_comments,
         comments: store.comments(id)?,
         deps,
     })

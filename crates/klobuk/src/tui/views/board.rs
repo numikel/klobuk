@@ -9,11 +9,13 @@
 //!
 //! A review has no row or card of its own: it belongs to the task it reviews. Only one whose task the
 //! Board does not list keeps them, so it never vanishes. The review of a listed task is opened over the
-//! selection (full screen); every action key then acts on the review, Esc goes back to the task.
+//! selection (`v`, full screen); every action key then acts on the review, Esc goes back to the task.
+//! The detail of a task lists its review rounds, and its row or card names the round that runs.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use klobuk_core::brief::{parse_verdict, Verdict};
 use klobuk_core::cost::{rollup, Costs};
 use klobuk_core::*;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -27,7 +29,7 @@ use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::snapshot::{
     abort_run, age, answer_blocked, first_line, fit, issue_mark, money, move_selection, offset_of,
-    parse_time, reply_input, text_width, trunc, wrap_text, Snapshot,
+    parse_time, reply_input, run_needs_you, text_width, trunc, wrap_text, Snapshot,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -87,8 +89,8 @@ pub struct State {
     pub detail: bool,
     /// The detail fills the whole area (Enter); Esc comes back.
     full: bool,
-    /// The review opened over its task, and whether the detail was full before it was.
-    review: Option<(IssueId, bool)>,
+    /// The review opened over its task.
+    review: Option<Opened>,
     /// Lines of the full detail scrolled out of sight; drawing it keeps the value in range.
     scroll: Cell<u16>,
     filter: String,
@@ -96,6 +98,15 @@ pub struct State {
     typing: bool,
     /// Group (`None` = No epic) to whether the user folded it; absent = the default.
     folds: BTreeMap<Option<IssueId>, bool>,
+}
+
+/// A review shown over the selection, and what Esc goes back to.
+#[derive(Debug, Clone)]
+struct Opened {
+    review: IssueId,
+    task: IssueId,
+    /// Whether the detail was full screen before the review was.
+    full: bool,
 }
 
 impl Default for State {
@@ -178,6 +189,15 @@ pub const BINDINGS: &[Binding] = &[
         BOARD,
         NORMAL,
         Slot::Hint,
+    ),
+    b(
+        "v",
+        "review",
+        "the newest review round of the selected task,\nagain for the older one (Esc comes back);\nthe action keys then act on the review",
+        Group::Board,
+        BOARD,
+        NORMAL,
+        Slot::None,
     ),
     b(
         "Enter",
@@ -556,34 +576,111 @@ pub fn selected(snap: &Snapshot, state: &State) -> usize {
 /// The issue the selection points at; in the epic list a header stands for its epic and `No epic` for
 /// nothing, in the kanban only a card is selected.
 pub fn selected_issue(snap: &Snapshot, state: &State) -> Option<IssueId> {
-    if let Some(review) = opened(snap, state) {
-        return Some(review.clone());
+    if let Some(o) = opened(snap, state) {
+        return Some(o.review.clone());
     }
     selected_row(snap, state)
 }
 
 /// The review that is open over the selection, while the store has it.
-fn opened<'a>(snap: &Snapshot, state: &'a State) -> Option<&'a IssueId> {
-    state
-        .review
-        .as_ref()
-        .map(|(id, _)| id)
-        .filter(|id| snap.issue(id).is_some())
+fn opened<'a>(snap: &Snapshot, state: &'a State) -> Option<&'a Opened> {
+    state.review.as_ref().filter(|o| snap.issue(&o.review).is_some())
 }
 
-/// Shows `review` full screen; the selection underneath stays where it is.
-fn open_review(state: &mut State, review: IssueId) {
-    let was = state.review.take().map_or(state.full, |(_, full)| full);
-    state.review = Some((review, was));
+/// Shows `review` of `task` full screen; the selection underneath stays where it is.
+fn open_review(state: &mut State, task: IssueId, review: IssueId) {
+    let full = state.review.take().map_or(state.full, |o| o.full);
+    state.review = Some(Opened { review, task, full });
     state.full = true;
     state.scroll.set(0);
 }
 
-/// Back from an opened review to what was shown before it.
-fn close_review(state: &mut State) {
-    if let Some((_, full)) = state.review.take() {
+/// Drops an opened review and shows what was shown before it.
+fn drop_review(state: &mut State) -> Option<IssueId> {
+    let o = state.review.take()?;
+    state.full = o.full;
+    Some(o.task)
+}
+
+/// Back from an opened review to its task, also when a refresh moved the rows meanwhile.
+fn close_review(snap: &Snapshot, state: &mut State) {
+    let Some(task) = drop_review(state) else {
+        return;
+    };
+    if selected_row(snap, state).as_ref() != Some(&task) {
+        let full = state.full;
+        select(state, snap, &task);
         state.full = full;
     }
+}
+
+/// The review issues of `task`, oldest first.
+fn reviews_of<'a>(snap: &'a Snapshot, task: &IssueId) -> Vec<&'a Issue> {
+    let mut reviews: Vec<&Issue> = snap
+        .issues
+        .iter()
+        .filter(|i| i.kind == IssueType::Review && i.parent_id.as_ref() == Some(task))
+        .collect();
+    reviews.sort_by(|a, b| a.id.cmp(&b.id));
+    reviews
+}
+
+/// `v`: the newest review of the selected task, then the one before it, round and round.
+fn next_review(snap: &Snapshot, state: &mut State) -> Action {
+    let open = opened(snap, state).map(|o| (o.task.clone(), o.review.clone()));
+    let Some(task) = open
+        .as_ref()
+        .map(|(task, _)| task.clone())
+        .or_else(|| selected_row(snap, state))
+    else {
+        return Action::None;
+    };
+    let reviews = reviews_of(snap, &task);
+    let at = open
+        .and_then(|(_, review)| reviews.iter().position(|r| r.id == review))
+        .filter(|at| *at > 0)
+        .unwrap_or(reviews.len());
+    match at.checked_sub(1).and_then(|at| reviews.get(at)) {
+        Some(review) => {
+            open_review(state, task, review.id.clone());
+            Action::None
+        }
+        None => Action::Status(format!("{task} has no review")),
+    }
+}
+
+/// The review of `task` whose reviewer runs now: `review r2`, and whether it waits for the human.
+fn running_review(snap: &Snapshot, task: &IssueId) -> Option<(String, bool)> {
+    let (review, run) = reviews_of(snap, task)
+        .into_iter()
+        .rev()
+        .find_map(|r| snap.run_for(&r.id).map(|run| (r, run)))?;
+    let label = match snap.review_rounds.get(&review.id) {
+        Some(round) => format!("review r{round}"),
+        None => "review".to_string(),
+    };
+    let needs = run_needs_you(run.state) || snap.needs_you.iter().any(|n| n.issue == review.id);
+    Some((label, needs))
+}
+
+/// The hints of the footer where they differ from the table: an opened review, and a task that has
+/// one. `None` = as usual.
+pub fn footer(snap: &Snapshot, state: &State) -> Option<Vec<&'static Binding>> {
+    if state.typing {
+        return None;
+    }
+    let keys: &[&str] = if opened(snap, state).is_some() {
+        &["v", "a", "f", "r", "x", "Esc"]
+    } else if selected_row(snap, state).is_some_and(|id| !reviews_of(snap, &id).is_empty()) {
+        &["v", "s", "a", "Enter", "b"]
+    } else {
+        return None;
+    };
+    Some(
+        keys.iter()
+            .filter_map(|key| BINDINGS.iter().find(|x| x.key == *key))
+            .collect(),
+    )
 }
 
 /// The issue of the row or card under the cursor.
@@ -624,7 +721,7 @@ pub fn select(state: &mut State, snap: &Snapshot, id: &IssueId) {
     state.review = None;
     if let Some(task) = snap.issue(id).and_then(|i| task_of(snap, i)) {
         select(state, snap, &task.id);
-        open_review(state, id.clone());
+        open_review(state, task.id.clone(), id.clone());
         return;
     }
     for g in groups(snap) {
@@ -713,7 +810,7 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         BoardLayout::Kanban => kanban_move(&key, snap, state),
     };
     if moved {
-        close_review(state);
+        drop_review(state);
         return Action::None;
     }
     if state.full {
@@ -735,7 +832,7 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
     match (key.code, sel) {
         (KeyCode::Esc, _) => {
             if opened(snap, state).is_some() {
-                close_review(state);
+                close_review(snap, state);
             } else if state.full {
                 state.full = false;
             } else if !state.filter.is_empty() {
@@ -758,12 +855,13 @@ fn list_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
             Action::None
         }
         // in the kanban `kanban_move` took h and l above
+        (KeyCode::Char('v'), _) => next_review(snap, state),
         (KeyCode::Char('h'), _) => {
-            close_review(state);
+            close_review(snap, state);
             fold(snap, state, true)
         }
         (KeyCode::Char('l'), _) => {
-            close_review(state);
+            close_review(snap, state);
             fold(snap, state, false)
         }
         (KeyCode::Char('b'), _) => {
@@ -834,7 +932,7 @@ fn kanban_move(key: &KeyEvent, snap: &Snapshot, state: &mut State) -> bool {
 /// `b`: the other layout, with the selected issue still selected. In the epic list an epic header
 /// stands for its first card.
 fn toggle_layout(snap: &Snapshot, state: &mut State) {
-    close_review(state);
+    close_review(snap, state);
     let keep = selected_issue(snap, state);
     state.done_open = false;
     match state.layout {
@@ -1005,8 +1103,8 @@ fn render_kanban(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, 
 /// The detail of the selection, or of the review opened over it, over the whole view.
 fn render_full(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let id = selected_issue(snap, state);
-    let back = match opened(snap, state).and(selected_row(snap, state)) {
-        Some(task) => format!(" back to {task}"),
+    let back = match opened(snap, state) {
+        Some(o) => format!(" back to {}", o.task),
         None => " back to the list".to_string(),
     };
     render_detail(frame, area, snap, id.as_ref(), Some((&state.scroll, back)), theme);
@@ -1162,7 +1260,11 @@ fn card_lines(
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let mark = issue_mark(snap, issue);
+    let running = running_review(snap, &issue.id);
+    let mark = match &running {
+        Some((_, true)) => Mark::Needs,
+        _ => issue_mark(snap, issue),
+    };
     let text = width.saturating_sub(1).max(1);
     // a review issue names what it reviews: after the id when the column holds both, else in front
     // of the title, where it wraps
@@ -1198,6 +1300,16 @@ fn card_lines(
         ),
         Line::styled(format!(" {second}"), title_style),
     ];
+    // the round that runs takes the second title line; the first is then cut with `…`
+    if let Some((label, needs)) = running {
+        let style = if needs {
+            theme.mark(Mark::Needs)
+        } else {
+            title_style
+        };
+        lines[1] = Line::styled(format!(" {}", trunc(&title, text)), title_style);
+        lines[2] = Line::from(vec![Span::raw(" "), Span::styled(trunc(&label, text), style)]);
+    }
     if selected {
         lines = lines.into_iter().map(|l| l.style(theme.selected())).collect();
     }
@@ -1495,16 +1607,26 @@ fn issue_line(
     dep: Option<&str>,
     theme: &Theme,
 ) -> Line<'static> {
-    let mark = issue_mark(snap, i);
-    let label = state_label(snap, i);
-    let label_style =
-        if mark == Mark::Needs && matches!(label.as_str(), "asking" | "needs reply" | "merge failed") {
-            theme.mark(Mark::Needs)
-        } else if i.status == Status::Done {
-            theme.dim()
-        } else {
-            Style::default()
-        };
+    let mut mark = issue_mark(snap, i);
+    let mut label = state_label(snap, i);
+    let mut needy = matches!(label.as_str(), "asking" | "needs reply" | "merge failed");
+    if let Some((review, needs)) = running_review(snap, &i.id) {
+        // what the task itself asks for stays in front of its review
+        if !needy {
+            label = review;
+            needy = needs;
+        }
+        if needs {
+            mark = Mark::Needs;
+        }
+    }
+    let label_style = if mark == Mark::Needs && needy {
+        theme.mark(Mark::Needs)
+    } else if i.status == Status::Done {
+        theme.dim()
+    } else {
+        Style::default()
+    };
     // a review issue names what it reviews; the title of its row gives up the columns
     let name = snap.id_label(&i.id);
     let name_w = id_w.max(text_width(&name));
@@ -1628,6 +1750,8 @@ fn detail_lines(snap: &Snapshot, id: &IssueId, width: usize, theme: &Theme) -> V
         )));
     }
 
+    out.extend(round_lines(snap, &i.id, width, theme));
+
     out.push(Line::raw(""));
     let deps: Vec<String> = snap
         .deps
@@ -1716,6 +1840,64 @@ fn detail_lines(snap: &Snapshot, id: &IssueId, width: usize, theme: &Theme) -> V
         }
     }
     out
+}
+
+/// The review rounds of `task`, oldest first: round, review issue, result, cost and time. Nothing for
+/// an issue without a review.
+fn round_lines(snap: &Snapshot, task: &IssueId, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let reviews = reviews_of(snap, task);
+    if reviews.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Line::raw(""), Line::styled("Review rounds", theme.bold())];
+    for review in reviews {
+        let round = snap
+            .review_rounds
+            .get(&review.id)
+            .map_or_else(|| "r?".to_string(), |n| format!("r{n}"));
+        let runs: Vec<&Run> = snap.all_runs.iter().filter(|r| r.issue_id == review.id).collect();
+        let cost: f64 = runs.iter().map(|r| r.cost_usd).sum();
+        let time = runs.iter().map(|r| &r.started_at).min().map_or_else(
+            || "-".to_string(),
+            |from| {
+                let to = runs.iter().filter_map(|r| r.finished_at.as_ref()).max();
+                let to = to.filter(|_| snap.run_for(&review.id).is_none());
+                age(to.unwrap_or(&snap.now), from)
+            },
+        );
+        let line = format!(
+            "{round} {} · {} · ${cost:.2} · {time}",
+            review.id,
+            result_of(snap, task, &review.id)
+        );
+        out.extend(
+            wrap_text(&line, width.saturating_sub(1))
+                .into_iter()
+                .map(|l| Line::from(format!(" {l}"))),
+        );
+    }
+    out
+}
+
+/// How `review` of `task` ended: its newest verdict, else whether its reviewer still runs. `…` until
+/// the comments of the task are loaded.
+fn result_of(snap: &Snapshot, task: &IssueId, review: &IssueId) -> &'static str {
+    let lanes = [review.to_string(), format!("agent:{review}")];
+    let verdict = snap.detail_of(task).and_then(|d| {
+        d.comments
+            .iter()
+            .chain(&d.review_comments)
+            .filter(|c| c.kind == CommentType::Decision && lanes.contains(&c.author))
+            .filter_map(|c| Some((c.id, parse_verdict(&c.body)?)))
+            .max_by_key(|(id, _)| *id)
+    });
+    match verdict {
+        Some((_, Verdict::Approve)) => "approve",
+        Some((_, Verdict::Changes(_))) => "changes",
+        None if snap.run_for(review).is_some() => "still running",
+        None if snap.detail_of(task).is_none() => "…",
+        None => "no verdict",
+    }
 }
 
 /// The cost breakdown of epic `id`: what its tasks cost, what the reviews of those tasks cost, the sum.

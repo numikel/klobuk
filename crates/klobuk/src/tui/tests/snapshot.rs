@@ -488,6 +488,7 @@ fn a_refresh_asks_again_for_the_detail_of_the_issue_the_board_has_open() {
                 )
             })
             .collect(),
+        review_comments: Vec::new(),
         deps: vec![],
     };
     a.set_detail(detail(0));

@@ -984,6 +984,7 @@ fn the_event_loop_keeps_asking_until_the_detail_of_the_selection_is_there() {
     a.snap.detail = Some(IssueDetail {
         issue: id("asf-27"),
         comments: vec![],
+        review_comments: Vec::new(),
         deps: vec![],
     });
     assert_eq!(a.detail_wanted(), None);
@@ -1182,6 +1183,7 @@ fn detailed() -> App {
     s.detail = Some(IssueDetail {
         issue: id("asf-27"),
         comments: vec![old, ask],
+        review_comments: Vec::new(),
         deps: vec![(id("asf-24"), Status::Done)],
     });
     a
@@ -2117,4 +2119,250 @@ fn the_detail_of_a_finished_review_shows_its_ticks_as_the_reviewed_issue_does() 
         acceptance_of("asf-95", &ticked, &open),
         ["Acceptance", "[ ] exports notes"]
     );
+}
+
+// ---- the review rounds of a task -----------------------------------------------------------------
+
+/// A task under review with three rounds: asked for changes (asf-21), ended without a verdict
+/// (asf-22), and one that runs now (asf-23, round 2). asf-4 has no review.
+fn rounds() -> Snapshot {
+    let mut s = desk(vec![
+        epic("asf-1", "Round", Status::InProgress),
+        kid("asf-2", "Export notes", Status::InReview, "asf-1"),
+        kid("asf-4", "Plain work", Status::InProgress, "asf-1"),
+    ]);
+    s.runs.clear();
+    for (n, at, status) in [
+        (21, "2026-11-06T10:00:00Z", Status::Done),
+        (22, "2026-11-06T11:00:00Z", Status::Cancelled),
+        (23, "2026-11-06T11:56:00Z", Status::InProgress),
+    ] {
+        let mut r = review_of(&format!("asf-{n}"), status, "asf-2");
+        r.created_at = at.into();
+        s.issues.push(r);
+    }
+    for (seq, at, round) in [
+        (3, "2026-11-06T11:56:00Z", 2),
+        (2, "2026-11-06T11:00:00Z", 2),
+        (1, "2026-11-06T10:00:00Z", 1),
+    ] {
+        let mut e = state_event(seq, "asf-2", "reviewing", at);
+        e.kind = "merge.review_started".into();
+        e.run_id = None;
+        e.payload = serde_json::json!({ "after_comment": 0, "round": round });
+        s.events.push(e);
+    }
+    let finished = |i: &str, cost: f64, from: &str, to: &str| {
+        let mut r = run_at(i, RunState::Succeeded, from);
+        r.cost_usd = cost;
+        r.finished_at = Some(to.into());
+        r
+    };
+    let mut running = run_at("asf-23", RunState::Working, "2026-11-06T11:56:00Z");
+    running.cost_usd = 0.1;
+    s.all_runs = vec![
+        finished("asf-21", 0.42, "2026-11-06T10:00:00Z", "2026-11-06T10:04:00Z"),
+        finished("asf-22", 0.05, "2026-11-06T11:00:00Z", "2026-11-06T11:01:00Z"),
+        running.clone(),
+    ];
+    s.runs = vec![running];
+    s.derive();
+    s
+}
+
+/// The verdict of the reviewer `by` on the task asf-2.
+fn verdict(n: i64, by: &str, body: &str) -> Comment {
+    let mut c = comment("asf-2", CommentType::Decision, body);
+    c.id = n;
+    c.author = format!("agent:{by}");
+    c
+}
+
+fn with_verdicts(snap: Snapshot, comments: Vec<Comment>) -> App {
+    let mut a = board_app(snap);
+    board::select(&mut a.board, &a.snap, &id("asf-2"));
+    a.set_detail(IssueDetail {
+        issue: id("asf-2"),
+        comments,
+        review_comments: Vec::new(),
+        deps: Vec::new(),
+    });
+    a
+}
+
+/// The lines of the `Reviews` section of the full detail.
+fn review_section(a: &mut App) -> Vec<String> {
+    a.handle_key(code(KeyCode::Enter));
+    render_to_text(a, 100, 40)
+        .lines()
+        .map(|l| l.trim_matches(['│', ' ']).to_string())
+        .skip_while(|l| l != "Review rounds")
+        .take_while(|l| !l.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_detail_of_a_task_lists_every_review_round() {
+    let mut a = with_verdicts(
+        rounds(),
+        vec![verdict(7, "asf-21", "changes:\n- tests are missing")],
+    );
+    assert_eq!(
+        review_section(&mut a),
+        [
+            "Review rounds",
+            "r1 asf-21 · changes · $0.42 · 4 min",
+            "r2 asf-22 · no verdict · $0.05 · 1 min",
+            "r2 asf-23 · still running · $0.10 · 4 min",
+        ]
+    );
+    let mut s = rounds();
+    s.runs.clear();
+    let mut a = with_verdicts(s, vec![verdict(8, "asf-23", "approve")]);
+    assert_eq!(review_section(&mut a)[3], "r2 asf-23 · approve · $0.10 · 4 min");
+}
+
+#[test]
+fn a_task_without_a_review_has_no_reviews_section() {
+    let mut a = board_app(rounds());
+    board::select(&mut a.board, &a.snap, &id("asf-4"));
+    assert_eq!(review_section(&mut a), Vec::<String>::new());
+}
+
+#[test]
+fn v_opens_the_rounds_from_the_newest_and_escape_returns_to_the_task() {
+    for layout in [&[][..], &['b'][..]] {
+        for full in [false, true] {
+            let mut a = board_app(rounds());
+            board::select(&mut a.board, &a.snap, &id("asf-2"));
+            press(&mut a, layout);
+            if full {
+                a.handle_key(code(KeyCode::Enter));
+            }
+            let before = render_to_text(&a, 100, 40);
+            for review in ["asf-23", "asf-22", "asf-21", "asf-23"] {
+                a.handle_key(key('v'));
+                assert_eq!(a.selected_issue(), Some(id(review)));
+                let t = render_to_text(&a, 100, 40);
+                line_with(&t, &format!("{review} · review · P2"));
+                line_with(&t, "Esc back to asf-2");
+            }
+            a.handle_key(code(KeyCode::Esc));
+            assert_eq!(a.selected_issue(), Some(id("asf-2")));
+            assert_eq!(render_to_text(&a, 100, 40), before);
+        }
+    }
+}
+
+#[test]
+fn escape_returns_to_the_task_even_when_the_rows_moved_meanwhile() {
+    let mut a = board_app(rounds());
+    board::select(&mut a.board, &a.snap, &id("asf-4"));
+    board::select(&mut a.board, &a.snap, &id("asf-2"));
+    a.handle_key(key('v'));
+    let mut next = rounds();
+    next.issues
+        .push(kid("asf-3", "Came in front", Status::InProgress, "asf-1"));
+    next.issues
+        .iter_mut()
+        .find(|i| i.id == id("asf-2"))
+        .unwrap()
+        .status = Status::Ready;
+    a.replace(next);
+    a.handle_key(code(KeyCode::Esc));
+    assert_eq!(a.selected_issue(), Some(id("asf-2")));
+}
+
+#[test]
+fn v_on_an_issue_without_a_review_says_so() {
+    let mut a = board_app(rounds());
+    board::select(&mut a.board, &a.snap, &id("asf-4"));
+    assert_eq!(a.handle_key(key('v')), Action::None);
+    assert!(render_to_text(&a, 100, 30).contains("asf-4 has no review"));
+    assert_eq!(a.selected_issue(), Some(id("asf-4")));
+}
+
+#[test]
+fn the_action_keys_act_on_the_opened_review() {
+    let opened = || {
+        let mut a = board_app(rounds());
+        board::select(&mut a.board, &a.snap, &id("asf-2"));
+        a.handle_key(key('v'));
+        a
+    };
+    assert_eq!(opened().handle_key(key('f')), Action::Focus(id("asf-23")));
+    assert_eq!(opened().handle_key(key('m')), Action::Enqueue(id("asf-23")));
+    let mut a = opened();
+    a.handle_key(key('x'));
+    assert!(
+        matches!(a.mode(), Mode::Confirm { what, .. } if what == "abort asf-23?"),
+        "{:?}",
+        a.mode()
+    );
+    let mut a = opened();
+    a.handle_key(key('r'));
+    assert!(
+        matches!(a.mode(), Mode::Input { target: InputTarget::Reply(i), .. } if *i == id("asf-23")),
+        "{:?}",
+        a.mode()
+    );
+    let mut a = opened();
+    a.handle_key(key('s'));
+    assert!(render_to_text(&a, 100, 30).contains("asf-23 is in-progress; only ready"));
+    // the answer window of a blocked reviewer
+    let mut s = rounds();
+    s.runs[0].state = RunState::Blocked;
+    let mut a = board_app(s);
+    board::select(&mut a.board, &a.snap, &id("asf-2"));
+    a.handle_key(key('v'));
+    assert_eq!(a.handle_key(key('a')), Action::Peek(id("asf-23")));
+}
+
+#[test]
+fn the_footer_and_the_help_name_the_keys_of_a_review() {
+    let mut a = board_app(rounds());
+    board::select(&mut a.board, &a.snap, &id("asf-2"));
+    let last = |a: &App| {
+        render_to_text(a, 80, 30)
+            .lines()
+            .last()
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        last(&a),
+        "v review  s start  a answer  Enter full details  b layout  ? help  q quit"
+    );
+    a.handle_key(key('v'));
+    assert_eq!(
+        last(&a),
+        "v review  a answer  f focus  r reply  x abort  Esc back  ? help  q quit"
+    );
+    board::select(&mut a.board, &a.snap, &id("asf-4"));
+    assert!(last(&a).starts_with("h / l fold or column"), "{}", last(&a));
+    a.handle_key(key('?'));
+    let help = render_to_text(&a, 120, 80);
+    line_with(&help, "review round of the selected task");
+}
+
+#[test]
+fn a_task_under_review_shows_the_review_and_its_round() {
+    for (state, red) in [(RunState::Working, false), (RunState::Blocked, true)] {
+        let mut s = rounds();
+        s.runs[0].state = state;
+        let mut a = board_app(s);
+        for width in [80, 120] {
+            let t = render_to_text(&a, width, 30);
+            assert!(row(&t, "asf-2").contains("review r2"), "{width}:\n{t}");
+            assert!(!row(&t, "asf-4").contains("review"), "{width}:\n{t}");
+        }
+        a.handle_key(key('b'));
+        for width in [80, 120] {
+            let t = render_to_text(&a, width, 30);
+            assert!(t.contains("review r2"), "{width}:\n{t}");
+        }
+        let colour = cell_style(&a, "review r2", "review r2").0;
+        assert_eq!(colour == Color::Red, red, "{colour:?}");
+    }
 }

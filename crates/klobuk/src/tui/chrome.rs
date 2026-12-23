@@ -18,10 +18,11 @@ use ratatui::widgets::{Paragraph, Tabs};
 use ratatui::{Frame, Terminal};
 
 use super::app::{App, View};
-use super::bindings::{footer_hints, Binding};
+use super::bindings::{footer_hints, Binding, ModeKind, Slot};
 use super::overlays::{self, Mode, Screen};
 use super::snapshot::{trunc, LoopInfo, Need, NeedSource, Snapshot};
 use super::theme::{Mark, Theme};
+use super::views::board;
 use crate::commands::repo::{listed_first, Blocks, Uncommitted};
 use crate::ctx::{CONFIG_FILE, FACTORY_DIR};
 
@@ -254,7 +255,14 @@ fn hint_spans(hints: &[&Binding], theme: &Theme, gap: &'static str) -> Vec<Span<
 /// The last row: the prompt of a text input or a question, the status message, or the key hints.
 fn footer(app: &App) -> Paragraph<'static> {
     let kind = app.mode().kind();
-    let hints = footer_hints(app.view, kind);
+    let mut hints = footer_hints(app.view, kind);
+    let own = (app.view == View::Board && kind == ModeKind::Normal)
+        .then(|| board::footer(&app.snap, &app.board))
+        .flatten();
+    if let Some(mut own) = own {
+        own.extend(hints.into_iter().filter(|x| x.slot == Slot::Tail));
+        hints = own;
+    }
     let lead = |text: String| {
         let mut spans = vec![Span::raw(text)];
         spans.extend(hint_spans(&hints, &app.theme, "  "));
