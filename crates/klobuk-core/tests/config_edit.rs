@@ -947,3 +947,23 @@ fn keep_awake_is_off_by_default_and_a_running_loop_picks_it_up() {
     );
     assert!(set_key("", "serve.keep_awake", "maybe").is_err());
 }
+
+#[test]
+fn the_update_check_is_on_by_default_and_can_be_turned_off() {
+    assert!(Config::from_toml("").unwrap().updates.check);
+    let out = set_key("", "updates.check", "false").unwrap();
+    assert!(!Config::from_toml(&out).unwrap().updates.check);
+    let field = fields().iter().find(|f| f.key == "updates.check").unwrap();
+    assert_eq!(
+        (field.label, field.group),
+        ("Update check", ConfigGroup::Notifications)
+    );
+    assert_eq!(field.kind, FieldKind::Bool);
+    assert_eq!(field.default_value().as_deref(), Some("true"));
+    assert_eq!(
+        klobuk_core::config_edit::applies("updates.check"),
+        klobuk_core::config_edit::Applies::NextTick
+    );
+    assert!(set_key("", "updates.check", "maybe").is_err());
+    assert!(Config::default_toml().contains("[updates]"));
+}

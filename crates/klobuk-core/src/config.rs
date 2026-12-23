@@ -489,6 +489,20 @@ pub struct CommitCfg {
     pub forbidden_trailers: Vec<String>,
 }
 
+/// `[updates]`: the daily look for a newer release of klobuk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesCfg {
+    /// Ask the public GitHub API, at most once a day, for the latest release. Nothing is downloaded.
+    pub check: bool,
+}
+
+impl Default for UpdatesCfg {
+    fn default() -> Self {
+        UpdatesCfg { check: true }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -507,6 +521,7 @@ pub struct Config {
     pub serve: ServeCfg,
     pub limits: LimitsCfg,
     pub commits: CommitCfg,
+    pub updates: UpdatesCfg,
 }
 
 const TEMPLATE: &str = r#"# Klobuk configuration (committed). Unknown sections are ignored.
@@ -612,6 +627,9 @@ after_reset = "resume"      # resume | wait: after the reset of a window the loo
 # max_subject_chars = 72  # longest subject in characters; >= 1
 # conventional_subject = true # require `type(scope): text` or `type: text` (Conventional Commits)
 # forbidden_trailers = ["Co-Authored-By:*Claude*"] # globs no trailer line may match, case ignored
+
+[updates]
+check = true              # at most once a day ask GitHub for the latest release of klobuk and say when it is newer; the request carries only "klobuk/<version>"; nothing is downloaded
 "#;
 
 impl Config {

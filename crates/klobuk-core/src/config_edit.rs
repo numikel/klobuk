@@ -170,6 +170,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "notify.every_minutes",
         "minutes between repeated reminders (0: remind once)",
     ),
+    (
+        "updates.check",
+        "ask GitHub at most once a day for the latest release of klobuk and say when it is newer (nothing is downloaded)",
+    ),
 ];
 
 /// The `gate.*` keys are not a section of `config.toml` but a field of one `[[gate]]` table. They
@@ -268,6 +272,8 @@ const APPLIES: &[(&str, Applies)] = &[
     ("notify.on_new", Applies::NextTick),
     ("notify.after_minutes", Applies::NextTick),
     ("notify.every_minutes", Applies::NextTick),
+    // the loop asks the refreshed config before every look
+    ("updates.check", Applies::NextTick),
 ];
 
 /// When a change of `key` takes effect. A key that is not classified counts as [`Applies::Restart`],
@@ -633,6 +639,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Notifications,
         kind: FieldKind::Number,
         help: "minutes between reminders (0: remind once)",
+    },
+    ConfigField {
+        key: "updates.check",
+        label: "Update check",
+        group: ConfigGroup::Notifications,
+        kind: FieldKind::Bool,
+        help: "ask GitHub once a day for a new release",
     },
 ];
 
