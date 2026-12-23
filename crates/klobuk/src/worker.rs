@@ -4894,8 +4894,7 @@ impl<'a> Worker<'a> {
             let issue = self.auto_finish(run, &issue, info.as_ref())?.unwrap_or(issue);
             if issue.status == Status::InReview {
                 if mode == GateMode::Inline {
-                    let t = self.verify(run, &issue)?;
-                    transitions.push(t);
+                    transitions.extend(self.verify(run, &issue)?);
                 }
                 continue;
             }
@@ -4947,7 +4946,7 @@ impl<'a> Worker<'a> {
             Vec::new()
         };
         for (run, issue) in &again {
-            transitions.push(self.verify(run, issue)?);
+            transitions.extend(self.verify(run, issue)?);
         }
         Ok(WatchResult {
             checked: active.len() + again.len(),
@@ -5595,8 +5594,9 @@ impl<'a> Worker<'a> {
         Ok(ended)
     }
 
-    /// The end of a verification that ran on the gate slot. `None` when the run is no longer
-    /// `verifying` (the operator aborted it while the gates ran): its result belongs to nobody.
+    /// The end of a verification whose gates have run, on the gate slot or inline. `None` when the run
+    /// is no longer `verifying` (the operator aborted it while the gates ran): its result belongs to
+    /// nobody.
     pub fn conclude_verification(
         &self,
         job: VerifyJob,
@@ -5637,7 +5637,19 @@ impl<'a> Worker<'a> {
                 "worker still active; wait for `klobuk issue finish` or `klobuk run abort`",
             )),
             RunState::Aborted => Err(AppError::conflict("run was aborted; dispatch again")),
-            RunState::Failed | RunState::Finishing | RunState::Verifying => self.verify(&run, &issue),
+            RunState::Failed | RunState::Finishing | RunState::Verifying => {
+                match self.verify(&run, &issue)? {
+                    Some(t) => Ok(t),
+                    None => {
+                        let now = store.get_run(&run.id)?.map_or(run.state, |r| r.state);
+                        Err(AppError::conflict(format!(
+                            "run {} changed while it was verified: it is now `{now}`; the result of the \
+                         verification was not applied",
+                            run.id
+                        )))
+                    }
+                }
+            }
         }
     }
 
@@ -5658,14 +5670,15 @@ impl<'a> Worker<'a> {
     }
 
     /// Independent verification after the worker's finish ritual, gates included, in this thread.
-    fn verify(&self, run: &Run, issue: &Issue) -> Result<Transition, AppError> {
+    /// `None` as in [`Worker::conclude_verification`].
+    fn verify(&self, run: &Run, issue: &Issue) -> Result<Option<Transition>, AppError> {
         // a verification stopped by the infrastructure comes back as `verifying` and runs once more
         // (`verify_conclude` allows that once per commit, so the loop ends after at most two runs)
         loop {
             let job = self.verify_prepare(run, issue)?;
             let results = run_gates(&self.verify_specs(), &job.wt);
-            let t = self.verify_conclude(job, results)?;
-            if t.to != RunState::Verifying {
+            let t = self.conclude_verification(job, results)?;
+            if t.as_ref().is_none_or(|t| t.to != RunState::Verifying) {
                 return Ok(t);
             }
         }

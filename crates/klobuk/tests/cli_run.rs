@@ -3747,3 +3747,171 @@ fn the_reword_advice_works_for_several_commits_in_one_go() {
     let res = f.repo.ok(&["run", "watch", "--once"]);
     assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
 }
+
+// ---- a run changed while its gates run (asf-354) ----
+
+/// A gate that logs its run and then waits for the returned release file before it exits with `code`.
+/// Without a release it lasts until its `timeout_s`.
+fn held_gate(f: &F, code: i32, timeout_s: u64) -> (PathBuf, PathBuf) {
+    let dir = f.repo.path().join(".factory");
+    let script = dir.join("held_gate.py");
+    std::fs::write(
+        &script,
+        "import os, sys, time\nlog, release, code = sys.argv[1:4]\nopen(log, 'a').write('run\\n')\n\
+         end = time.time() + 120\nwhile not os.path.exists(release) and time.time() < end:\n    time.sleep(0.05)\n\
+         sys.exit(int(code))\n",
+    )
+    .unwrap();
+    let (log, release) = (dir.join("held_gate.log"), dir.join("held_gate.release"));
+    let fwd = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    s.push_str(&format!(
+        "\n[[gate]]\nname = \"held\"\ncmd = ['python', '{}', '{}', '{}', '{code}']\ntimeout_s = {timeout_s}\n",
+        fwd(&script),
+        fwd(&log),
+        fwd(&release)
+    ));
+    std::fs::write(&cfg, s).unwrap();
+    (log, release)
+}
+
+/// Runs `klobuk <args>` over a finished worker, does `meanwhile` once the gate is running, then
+/// releases the gate (unless `release` is `None`) and returns what the command printed.
+fn during_gates(
+    f: &F,
+    args: &[&str],
+    log: &Path,
+    release: Option<&Path>,
+    meanwhile: impl FnOnce(),
+) -> std::process::Output {
+    let child = common::klobuk_at(f.repo.path(), f.repo.path())
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while gate_runs(log) == 0 {
+        assert!(std::time::Instant::now() < deadline, "the gate never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    meanwhile();
+    if let Some(release) = release {
+        std::fs::write(release, "").unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// The issue as `issue show` prints it: status and claim.
+fn issue_json(f: &F) -> serde_json::Value {
+    f.repo.ok(&["issue", "show", &f.issue])["issue"].clone()
+}
+
+fn fix_events(f: &F) -> usize {
+    store(f)
+        .events_since(0, 10_000)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind.starts_with("fix."))
+        .count()
+}
+
+/// `run verify` over a gate that ends with `code` (never, when `release` is false), aborted meanwhile.
+fn abort_during_verify(code: i32, timeout_s: u64, release: bool) {
+    let f = setup();
+    let (log, release_file) = held_gate(&f, code, timeout_s);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    let mut left = serde_json::Value::Null;
+    let out = during_gates(
+        &f,
+        &["run", "verify", &f.issue, "--json"],
+        &log,
+        release.then_some(release_file.as_path()),
+        || {
+            f.repo.ok(&["run", "abort", &f.issue]);
+            left = issue_json(&f);
+        },
+    );
+    let res: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{res}");
+    assert_eq!(res["error"]["code"], "conflict", "{res}");
+    let msg = res["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("changed while it was verified"), "{msg}");
+    assert!(msg.contains("aborted"), "{msg}");
+    assert_eq!(active_run(&f).state, RunState::Aborted);
+    assert!(store(&f).merge_queue().unwrap().is_empty());
+    assert_eq!(gate_runs(&log), 1, "no second gate run");
+    assert_eq!(rerun_events(&f), 0);
+    assert_eq!(fix_events(&f), 0, "not sent back");
+    assert_eq!(blockers(&f), 0);
+    assert_eq!(issue_json(&f), left);
+}
+
+#[test]
+fn an_abort_during_verify_wins_over_passing_gates() {
+    abort_during_verify(0, 120, true);
+}
+
+#[test]
+fn an_abort_during_verify_wins_over_a_failed_gate() {
+    abort_during_verify(2, 120, true);
+}
+
+#[test]
+fn an_abort_during_verify_wins_over_a_timed_out_gate() {
+    abort_during_verify(0, 20, false);
+}
+
+#[test]
+fn a_new_run_started_during_verify_is_left_alone() {
+    let f = setup();
+    let (log, release) = held_gate(&f, 0, 120);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    let old = active_run(&f).id;
+    let out = during_gates(&f, &["run", "verify", &f.issue], &log, Some(&release), || {
+        f.repo.ok(&["run", "abort", &f.issue]);
+        // the abort of a finished run leaves the issue `in-review`: the owner makes it ready first
+        store(&f)
+            .set_status(&f.issue.parse().unwrap(), Status::Ready, "human")
+            .unwrap();
+        f.repo.ok(&["run", "start", &f.issue]);
+    });
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{text}");
+    assert!(text.contains("changed while it was verified"), "{text}");
+    assert!(text.contains("`aborted`"), "{text}");
+    let new = active_run(&f);
+    assert_ne!(new.id, old);
+    assert_eq!(new.state, RunState::Working);
+    assert_eq!(store(&f).get_run(&old).unwrap().unwrap().state, RunState::Aborted);
+    assert!(store(&f).merge_queue().unwrap().is_empty());
+    assert_eq!(issue_status(&f), "in-progress");
+}
+
+#[test]
+fn an_abort_during_the_gates_of_watch_once_is_not_overwritten() {
+    let f = setup();
+    let (log, release) = held_gate(&f, 0, 120);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    let out = during_gates(
+        &f,
+        &["run", "watch", "--once", "--json"],
+        &log,
+        Some(&release),
+        || {
+            f.repo.ok(&["run", "abort", &f.issue]);
+        },
+    );
+    let res: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{res}");
+    assert!(
+        res["result"]["transitions"].as_array().unwrap().is_empty(),
+        "{res}"
+    );
+    assert_eq!(active_run(&f).state, RunState::Aborted);
+    assert!(store(&f).merge_queue().unwrap().is_empty());
+}
