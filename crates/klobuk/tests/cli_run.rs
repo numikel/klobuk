@@ -3857,6 +3857,40 @@ fn finish_refuses_a_broken_commit_rule_and_goes_through_after_the_reword() {
 }
 
 #[test]
+fn finish_after_a_failed_verification_still_refuses_a_broken_commit_rule() {
+    let f = setup();
+    add_fixed_file_gate(&f);
+    f.repo.ok(&["config", "set", "commits.max_subject_chars", "30"]);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "failed", "{res}");
+    commit_in(&wt(&f), "src/fixed.rs", "");
+    reword_head(&f, "feat: add the file the failed gate asks for");
+    let args = finish_args(&f);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let state = || {
+        (
+            issue_json(&f),
+            active_run(&f).state,
+            store(&f).comments(&f.issue.parse().unwrap()).unwrap().len(),
+        )
+    };
+    let before = state();
+    assert_eq!(before.1, RunState::Failed);
+
+    let (code, ecode, msg) = f.repo.err(&args);
+    assert_eq!((code, ecode.as_str()), (3, "conflict"), "{msg}");
+    assert!(msg.contains("max_subject_chars allows 30"), "{msg}");
+    assert_eq!(state(), before, "a refused finish changes nothing");
+
+    reword_head(&f, "feat: add the fix");
+    let done = f.repo.ok(&args);
+    assert_eq!(done["issue"]["status"], "in-review", "{done}");
+    assert_eq!(active_run(&f).state, RunState::Failed);
+}
+
+#[test]
 fn finish_with_commit_rules_on_goes_through_when_the_runs_worktree_is_gone() {
     let f = setup();
     turn_commit_rules_on(&f);

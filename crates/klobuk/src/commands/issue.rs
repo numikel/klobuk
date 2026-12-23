@@ -470,11 +470,12 @@ fn finish(ctx: &Ctx, id: &IssueId, report: &Path) -> Result<Rendered, AppError> 
             "cannot finish {id}: a QUESTION to human is unanswered on the lane ({ids}); wait for the ANSWER (`klobuk issue inbox`) and finish again"
         )));
     }
-    let run = ctx.store.runs(Some(id), true)?.into_iter().last();
-    // verification checks the rules again; refusing here spares it a round of gates. Without the run's
+    // the newest run whatever its state: a `failed` one is verified again after this finish.
+    // Verification checks the rules again; refusing here spares it a round of gates. Without the run's
     // worktree (finished by hand, lane cleaned) there are no commits to read: a leftover directory with
     // no `.git` would make git answer for the repository around it
-    if let Some(wt) = run.as_ref().map(|r| ctx.root.join(&r.worktree)) {
+    if let Some(run) = ctx.store.runs(Some(id), false)?.last() {
+        let wt = ctx.root.join(&run.worktree);
         if wt.join(".git").exists() {
             let breaches = worker::commit_breaches(ctx, &wt)?;
             if !breaches.is_empty() {
@@ -496,7 +497,7 @@ fn finish(ctx: &Ctx, id: &IssueId, report: &Path) -> Result<Rendered, AppError> 
         body: format!("finished; report: {report_str}"),
         reply_to: None,
     })?;
-    if let Some(run) = run {
+    if let Some(run) = ctx.store.runs(Some(id), true)?.into_iter().last() {
         ctx.store.update_run(
             &run.id,
             &RunPatch {

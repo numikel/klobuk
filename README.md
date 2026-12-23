@@ -638,10 +638,11 @@ forbidden_trailers = ["Co-Authored-By:*Claude*"] # globs over a `Token: value` l
 
 A trailer here is a `Token: value` line in the last paragraph of the message.
 
-`klobuk issue finish` checks the same rules first, on the worktree of the issue's newest run. While
-a commit breaks one, it exits with a conflict (code 3) and changes nothing; the message names every
-broken commit with its rule and how to reword them without an editor, and it is not a send-back. An
-issue with no run, or whose worktree is gone, is finished without the check. A breach found later,
+`klobuk issue finish` checks the same rules first, on the worktree of the issue's newest run,
+whatever its state. While a commit breaks one, it exits with a conflict (code 3) and changes nothing;
+the message names every broken commit with its rule and how to reword them without an editor, and it
+is not a send-back. An issue with no run, or whose worktree is gone, is finished without the check.
+A breach found later,
 by the verification (a commit made after the finish, or a rule turned on in between), fails the
 verification like a failed gate: the worker is sent back to reword the commit, within
 `gate.max_rounds`, with its short hash, subject, the rule and the limit. The worker's brief states
