@@ -586,12 +586,22 @@ A worker finishes by committing, writing `.factory/runs/<id>/report.md` and runn
 that the worktree is clean, that there are commits since the base, that every changed file is
 inside `file_scope`, that the report has no "open questions" section (questions belong in comments,
 see below), and it runs the gates whose `when` includes `verify` in the worktree. The report is
-copied to `.factory/runs/<id>/report.md` in the repository root so it survives `lane clean`. Only
+copied to `.factory/runs/<run-id>/report.md` in the repository root so it survives `lane clean`;
+`klobuk run report <id>` prints it (see [Reading reports](#reading-reports)). Only
 then is the run `succeeded`, the issue becomes `validating` and the branch `feat/<id>` is enqueued.
 A failed verification sets the issue to `blocked` with a BLOCKER; after a fix in the worktree,
 `klobuk run verify <id>` reruns it. What happens to the run while its gates run wins: if its state
 changes meanwhile (an abort, for example), the result of the gates is not applied, nothing is queued
 or sent back, and `run verify` exits with a conflict that names the new state.
+
+#### Reading reports
+
+`klobuk run report <id>` prints the archived report of the newest attempt of the issue that has one,
+`--attempt <n>` an earlier one, and `--path` only the path of the file. `--list` shows every archived
+file of the issue, oldest first, with the time it was last written, the attempt and the kind:
+`report`, `checklist` (the reviewer's ticks) and `review-brief` (its attempt is the one of the
+reviewer's run). A worker that is sent back keeps its run, so its next verified report replaces the
+previous one of that attempt.
 
 #### Gate runs that are run again
 
@@ -983,6 +993,7 @@ reported and never fatal.
 | `klobuk run plan` | Allocation plan: slots and deferred issues with reasons |
 | `klobuk run start <id> [--approve hash]` | Claim, create the worktree, launch the worker |
 | `klobuk run list` / `klobuk run show <id>` | Runs with state, cost and tool calls |
+| `klobuk run report <id> [--attempt n] [--path]` / `klobuk run report <id> --list` | The archived report, or every archived file of the issue |
 | `klobuk run reply <id> <text>` / `klobuk run keys <id> <keys>…` / `klobuk run nudge <id>` | Talk to a worker |
 | `klobuk run permit [<nr> once\|run\|deny ["<reason>"]]` | List or answer [permission requests](#permission-requests) |
 | `klobuk run abort <id>` | Stop the worker, release the claim, keep the worktree |
