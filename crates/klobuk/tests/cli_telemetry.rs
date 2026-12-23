@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::Repo;
 use klobuk_core::{
-    CommentType, GateResult, IssueStore, IssueType, NewComment, NewEvent, NewIssue, NewRun, NewValidation,
-    RunPatch, RunState, Status, ValidationKind,
+    CommentType, GateResult, IssueStore, IssueType, MergePatch, MergeState, NewComment, NewEvent, NewIssue,
+    NewRun, NewValidation, RunPatch, RunState, Status, ValidationKind,
 };
 use serde_json::{json, Value};
 
@@ -977,4 +977,504 @@ fn a_run_that_is_sent_back_counts_as_one_run() {
         second.points("klobuk.run.duration")
     );
     assert_eq!(number(&point(&second, "klobuk.run.cost", &labels)), 2.5);
+}
+
+// ---- traces ----
+
+/// Minute `n` of the invented day the stories happen on.
+fn minute(n: i64) -> String {
+    format!("2026-01-15T{:02}:{:02}:00Z", 10 + n / 60, n % 60)
+}
+
+/// Every span received, oldest request first.
+fn spans(receiver: &Receiver) -> Vec<Value> {
+    receiver
+        .bodies("/v1/traces")
+        .iter()
+        .flat_map(|body| list(&body["resourceSpans"]))
+        .flat_map(|resource| list(&resource["scopeSpans"]))
+        .flat_map(|scope| list(&scope["spans"]))
+        .collect()
+}
+
+/// The minute of the story a time of a span stands for.
+fn minute_of(span: &Value, field: &str) -> i64 {
+    let nanos: i128 = span[field].as_str().unwrap().parse().unwrap();
+    let start =
+        time::OffsetDateTime::parse(&minute(0), &time::format_description::well_known::Rfc3339).unwrap();
+    ((nanos - start.unix_timestamp_nanos()) / 60_000_000_000) as i64
+}
+
+/// Name, first and last minute of every span, in the order they started, the longer one first.
+fn timeline(spans: &[Value]) -> Vec<(String, i64, i64)> {
+    let mut all: Vec<_> = spans
+        .iter()
+        .map(|s| {
+            (
+                minute_of(s, "startTimeUnixNano"),
+                minute_of(s, "endTimeUnixNano"),
+                s["name"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    all.sort_by_key(|(from, to, name)| (*from, std::cmp::Reverse(*to), name.clone()));
+    all.into_iter().map(|(from, to, name)| (name, from, to)).collect()
+}
+
+fn named<'a>(spans: &'a [Value], name: &str) -> Vec<&'a Value> {
+    let mut found: Vec<_> = spans.iter().filter(|s| s["name"] == name).collect();
+    found.sort_by_key(|s| minute_of(s, "startTimeUnixNano"));
+    found
+}
+
+/// What the loop, the worker and the reviewer write of one task, with times of its own.
+struct Story<'a> {
+    r: &'a Repo,
+    store: klobuk_store::SqliteStore,
+    task: klobuk_core::IssueId,
+    /// The newest event that has its time.
+    stamped: std::cell::Cell<i64>,
+}
+
+impl<'a> Story<'a> {
+    fn new(r: &'a Repo, title: &str) -> Story<'a> {
+        let mut story = Story {
+            r,
+            store: r.store(),
+            task: "asf-1".parse().unwrap(),
+            stamped: Default::default(),
+        };
+        story.skip();
+        story.task = r.create_issue(title, &[]).parse().unwrap();
+        story.at(0);
+        story
+    }
+
+    fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.r.path().join(".factory/factory.db")).unwrap()
+    }
+
+    /// What is there now keeps its time: a loop knows its position by it.
+    fn skip(&self) {
+        let newest = self
+            .sql()
+            .query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| row.get(0))
+            .unwrap();
+        self.stamped.set(newest);
+    }
+
+    /// Gives what was written since the last call the time of minute `n`.
+    fn at(&self, n: i64) {
+        let sql = self.sql();
+        sql.execute(
+            "UPDATE events SET ts = ?1 WHERE seq > ?2",
+            rusqlite::params![minute(n), self.stamped.get()],
+        )
+        .unwrap();
+        self.skip();
+    }
+
+    fn run_of(&self, n: i64, issue: &klobuk_core::IssueId) -> String {
+        let run = self
+            .store
+            .create_run(&NewRun {
+                issue_id: issue.clone(),
+                runtime: "herdr".into(),
+                worktree: "wt".into(),
+                branch: "feat/x".into(),
+                base_sha: "abc".into(),
+                budget_usd: None,
+            })
+            .unwrap();
+        self.at(n);
+        run.id
+    }
+
+    fn state(&self, n: i64, run: &str, state: RunState, cost: Option<f64>) {
+        self.store
+            .update_run(
+                run,
+                &RunPatch {
+                    state: Some(state),
+                    cost_usd: cost,
+                    exit_reason: (state == RunState::Succeeded).then(|| "SECRET REASON".into()),
+                    ..RunPatch::default()
+                },
+            )
+            .unwrap();
+        self.at(n);
+    }
+
+    fn event(&self, n: i64, kind: &str, run: &str, payload: Value) {
+        self.store
+            .append_event(&NewEvent {
+                kind: kind.into(),
+                issue_id: Some(self.task.clone()),
+                run_id: Some(run.into()),
+                actor: Some("orchestrator".into()),
+                payload,
+            })
+            .unwrap();
+        self.at(n);
+    }
+
+    fn gates(&self, from: i64, to: i64, run: &str, kind: ValidationKind, gates: &[(&str, u64, bool)]) {
+        let gates: Vec<GateResult> = gates
+            .iter()
+            .map(|(name, minutes, ok)| GateResult {
+                name: (*name).into(),
+                ok: *ok,
+                exit_code: Some(i32::from(!ok)),
+                duration_ms: minutes * 60_000,
+                tail: "SECRET TAIL".into(),
+                attempts: 1,
+            })
+            .collect();
+        let v = self
+            .store
+            .record_validation(&NewValidation {
+                issue_id: self.task.clone(),
+                run_id: Some(run.into()),
+                kind,
+                attempt: None,
+                head: None,
+                started_at: minute(from),
+                ok: gates.iter().all(|g| g.ok),
+                note: None,
+                gates,
+            })
+            .unwrap();
+        self.sql()
+            .execute(
+                "UPDATE validations SET finished_at = ?1 WHERE id = ?2",
+                rusqlite::params![minute(to), v.id],
+            )
+            .unwrap();
+        self.at(to);
+    }
+
+    fn merge_to(&self, n: i64, item: i64, state: MergeState) {
+        self.store
+            .update_merge(
+                item,
+                &MergePatch {
+                    state: Some(state),
+                    ..MergePatch::default()
+                },
+            )
+            .unwrap();
+        self.at(n);
+    }
+
+    /// A reviewer's own issue and run, from minute `from` to minute `to`.
+    fn review(&self, run: &str, round: i64, from: i64, to: i64, cost: f64) {
+        self.event(
+            from,
+            "merge.review_started",
+            run,
+            json!({ "after_comment": 0, "round": round }),
+        );
+        let review = self
+            .store
+            .create_issue(&NewIssue {
+                title: format!("Review {} round {round}", self.task),
+                kind: IssueType::Review,
+                parent_id: Some(self.task.clone()),
+                status: Status::Backlog,
+                ..NewIssue::default()
+            })
+            .unwrap();
+        self.at(from);
+        let reviewer = self.run_of(from, &review.id);
+        self.state(from, &reviewer, RunState::Working, None);
+        self.state(to, &reviewer, RunState::Succeeded, Some(cost));
+    }
+
+    /// The first half of a task that is sent back once: minutes 1 to 20. Returns the run and the
+    /// queue item, which is left `failed`.
+    fn sent_back(&self) -> (String, i64) {
+        let run = self.run_of(1, &self.task);
+        self.state(2, &run, RunState::Working, None);
+        self.state(3, &run, RunState::Blocked, None);
+        self.state(5, &run, RunState::Working, None);
+        self.state(8, &run, RunState::Verifying, Some(1.0));
+        self.gates(
+            8,
+            10,
+            &run,
+            ValidationKind::Verify,
+            &[("fmt", 1, true), ("test", 1, true)],
+        );
+        self.state(10, &run, RunState::Succeeded, None);
+        let item = self
+            .store
+            .enqueue_merge(&self.task, Some(&run), "feat/x")
+            .unwrap()
+            .id;
+        self.at(11);
+        self.merge_to(12, item, MergeState::Gating);
+        self.gates(12, 13, &run, ValidationKind::Merge, &[("test", 1, true)]);
+        self.merge_to(13, item, MergeState::Reviewing);
+        self.review(&run, 1, 14, 18, 0.25);
+        self.merge_to(19, item, MergeState::Failed);
+        (run, item)
+    }
+
+    /// The second half: minutes 21 to 40, ending merged.
+    fn merged(&self, run: &str, item: i64) {
+        self.skip();
+        self.state(20, run, RunState::Working, None);
+        self.state(25, run, RunState::Verifying, Some(2.5));
+        self.gates(25, 26, run, ValidationKind::Verify, &[("test", 1, true)]);
+        self.state(26, run, RunState::Succeeded, None);
+        self.merge_to(27, item, MergeState::Queued);
+        self.merge_to(28, item, MergeState::Reviewing);
+        self.review(run, 2, 29, 33, 0.5);
+        self.event(
+            34,
+            "merge.review_approved",
+            run,
+            json!({ "patch_id": "p", "branch": "feat/x" }),
+        );
+        self.merge_to(35, item, MergeState::Merging);
+        self.merge_to(36, item, MergeState::Merged);
+    }
+}
+
+fn story_timeline() -> Vec<(String, i64, i64)> {
+    [
+        ("run", 1, 36),
+        ("work", 1, 3),
+        ("waiting for owner", 3, 5),
+        ("work", 5, 8),
+        ("gate fmt", 8, 9),
+        ("gate test", 9, 10),
+        ("merge", 11, 19),
+        ("gate test", 12, 13),
+        ("review", 14, 18),
+        ("work", 20, 25),
+        ("gate test", 25, 26),
+        ("merge", 27, 36),
+        ("review", 29, 33),
+    ]
+    .map(|(name, from, to)| (name.to_string(), from, to))
+    .to_vec()
+}
+
+fn traced(content: bool) -> Repo {
+    let r = Repo::initialised();
+    telemetry_on(&r, content);
+    r.set_config("worker.model", "sonnet");
+    r.set_config("review.model", "opus");
+    r
+}
+
+/// Traces only, as a receiver that takes nothing else.
+fn traces_to(receiver: &Receiver) -> (&'static str, String) {
+    (
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        format!("{}/v1/traces", receiver.url),
+    )
+}
+
+fn once_traced(r: &Repo, receiver: &Receiver) -> Output {
+    let (name, url) = traces_to(receiver);
+    once(r, &[(name, &url)])
+}
+
+/// The costs of `spans`, with the minute each span started.
+fn costs(spans: &[Value]) -> Vec<(i64, f64)> {
+    let mut costs: Vec<(i64, f64)> = spans
+        .iter()
+        .filter_map(|s| {
+            let cost = attributes(s).get("gen_ai.usage.cost")?.parse().unwrap();
+            Some((minute_of(s, "startTimeUnixNano"), cost))
+        })
+        .collect();
+    costs.sort_by_key(|(at, _)| *at);
+    costs
+}
+
+fn ids(spans: &[Value]) -> BTreeMap<(String, i64), String> {
+    spans
+        .iter()
+        .map(|s| {
+            let key = (
+                s["name"].as_str().unwrap().into(),
+                minute_of(s, "startTimeUnixNano"),
+            );
+            (key, s["spanId"].as_str().unwrap().into())
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_that_is_sent_back_and_reviewed_twice_is_one_trace_in_order() {
+    let r = traced(false);
+    let receiver = Receiver::start(Answer::Accept);
+    once_traced(&r, &receiver);
+    let story = Story::new(&r, "Sweep the SECRET yard");
+    let (run, item) = story.sent_back();
+    story.merged(&run, item);
+    once_traced(&r, &receiver);
+
+    let spans = spans(&receiver);
+    assert_eq!(timeline(&spans), story_timeline(), "{spans:#?}");
+    let root = named(&spans, "run")[0];
+    for s in &spans {
+        assert_eq!(s["traceId"], root["traceId"], "{s}");
+        let a = attributes(s);
+        assert_eq!(a["session.id"], story.task.as_str(), "{s}");
+        assert_eq!(a["klobuk.issue"], story.task.as_str(), "{s}");
+        assert_eq!(a["klobuk.run"], run, "{s}");
+        assert_eq!(a["klobuk.run.attempt"], "1", "{s}");
+        if s["name"] != "run" {
+            assert_eq!(s["parentSpanId"], root["spanId"], "{s}");
+        }
+        assert!(!s.to_string().contains("SECRET"), "{s}");
+    }
+    assert_eq!(ids(&spans).len(), spans.len());
+    let distinct: std::collections::BTreeSet<_> = ids(&spans).into_values().collect();
+    assert_eq!(distinct.len(), spans.len(), "{spans:#?}");
+    assert_eq!(attributes(root)["klobuk.run.outcome"], "merged");
+    let merges = named(&spans, "merge");
+    assert_eq!(attributes(merges[0])["klobuk.merge.outcome"], "failed");
+    assert_eq!(attributes(merges[1])["klobuk.merge.outcome"], "merged");
+
+    // model and cost: on work and review only
+    for s in &spans {
+        let a = attributes(s);
+        let model = match s["name"].as_str().unwrap() {
+            "work" => Some("sonnet"),
+            "review" => Some("opus"),
+            _ => None,
+        };
+        assert_eq!(a.get("gen_ai.request.model").map(String::as_str), model, "{s}");
+        if model.is_some() {
+            assert_eq!(a["langfuse.observation.type"], "generation", "{s}");
+        }
+    }
+    // read in one go, the run has its whole cost already when its first end is read: each dollar once
+    assert_eq!(costs(&spans), [(5, 2.5), (14, 0.25), (29, 0.5)]);
+}
+
+#[test]
+fn a_restart_in_the_middle_of_a_run_keeps_the_trace_and_the_ids() {
+    // the same story, told to one loop at once and to two loops in halves
+    let r = traced(false);
+    let receiver = Receiver::start(Answer::Accept);
+    once_traced(&r, &receiver);
+    let story = Story::new(&r, "Sweep the yard");
+    let (run, item) = story.sent_back();
+    once_traced(&r, &receiver);
+    let half = spans(&receiver);
+    assert!(named(&half, "run").is_empty(), "not finished: {half:#?}");
+    assert_eq!(half.len(), 8, "{half:#?}");
+
+    story.merged(&run, item);
+    let second = Receiver::start(Answer::Accept);
+    once_traced(&r, &second);
+    let rest = spans(&second);
+    let mut all = half.clone();
+    all.extend(rest.clone());
+    assert_eq!(timeline(&all), story_timeline(), "{all:#?}");
+    // each part of the run's cost on the work it was spent on
+    assert_eq!(costs(&all), [(5, 1.0), (14, 0.25), (20, 1.5), (29, 0.5)]);
+    assert!(all.iter().all(|s| s["traceId"] == all[0]["traceId"]));
+
+    // a loop that lost its position says the same again, under the same ids
+    let db = story.sql();
+    let first: i64 = db
+        .query_row("SELECT min(seq) FROM events", [], |row| row.get(0))
+        .unwrap();
+    let ts: String = db
+        .query_row("SELECT ts FROM events WHERE seq = ?1", [first], |row| row.get(0))
+        .unwrap();
+    std::fs::write(
+        r.path().join(".factory/runs/otlp-traces.cursor"),
+        format!("{first} {ts}\n"),
+    )
+    .unwrap();
+    let again = Receiver::start(Answer::Accept);
+    once_traced(&r, &again);
+    let repeated = spans(&again);
+    assert_eq!(ids(&repeated), ids(&all));
+    assert_eq!(costs(&repeated), costs(&all));
+}
+
+#[test]
+fn a_run_that_ends_badly_has_closed_spans_and_says_how() {
+    for (state, lost, outcome) in [
+        (RunState::Aborted, false, "aborted"),
+        (RunState::Failed, false, "failed"),
+        (RunState::Failed, true, "lost"),
+    ] {
+        let r = traced(false);
+        let receiver = Receiver::start(Answer::Accept);
+        once_traced(&r, &receiver);
+        let story = Story::new(&r, "Sweep the yard");
+        let run = story.run_of(1, &story.task);
+        story.state(2, &run, RunState::Working, None);
+        story.state(3, &run, RunState::Blocked, None);
+        story.state(7, &run, state, Some(0.5));
+        if lost {
+            story.event(7, "run.lost", &run, json!({ "reason": "SECRET REASON" }));
+        }
+        once_traced(&r, &receiver);
+
+        let spans = spans(&receiver);
+        assert_eq!(
+            timeline(&spans),
+            [("run", 1, 7), ("work", 1, 3), ("waiting for owner", 3, 7)].map(|(n, a, b)| (
+                n.to_string(),
+                a,
+                b
+            )),
+            "{outcome}: {spans:#?}"
+        );
+        let root = named(&spans, "run")[0];
+        assert_eq!(attributes(root)["klobuk.run.outcome"], outcome);
+        assert_eq!(root["status"]["code"], 2, "{root}");
+        assert_eq!(attributes(named(&spans, "work")[0])["gen_ai.usage.cost"], "0.5");
+        assert!(!format!("{spans:?}").contains("SECRET"), "{spans:?}");
+    }
+}
+
+#[test]
+fn the_text_of_a_trace_goes_out_only_with_include_content_and_filtered() {
+    let r = traced(true);
+    let receiver = Receiver::start(Answer::Accept);
+    let private = r.path().join("private.toml");
+    std::fs::write(&private, "watch = [\"zelda\"]\n").unwrap();
+    let (name, url) = traces_to(&receiver);
+    let env = [
+        (name, url.as_str()),
+        (common::ENV_PRIVATE_FILE, private.to_str().unwrap()),
+    ];
+    once(&r, &env);
+    let story = Story::new(&r, "Ask Zelda about the yard");
+    let run = story.run_of(1, &story.task);
+    story.state(2, &run, RunState::Aborted, None);
+    once(&r, &env);
+    let root = spans(&receiver);
+    let a = attributes(named(&root, "run")[0]);
+    assert_eq!(a["klobuk.content.title"], "Ask [redacted] about the yard");
+    assert!(!format!("{root:?}").to_lowercase().contains("zelda"), "{root:?}");
+
+    std::fs::write(&private, "watch = [").unwrap();
+    story.skip();
+    let run = story.run_of(3, &story.task);
+    story.state(4, &run, RunState::Aborted, None);
+    let broken = Receiver::start(Answer::Accept);
+    let (name, url) = traces_to(&broken);
+    once(
+        &r,
+        &[
+            (name, url.as_str()),
+            (common::ENV_PRIVATE_FILE, private.to_str().unwrap()),
+        ],
+    );
+    let spans = spans(&broken);
+    assert_eq!(named(&spans, "run").len(), 1, "{spans:?}");
+    assert!(!format!("{spans:?}").contains("yard"), "{spans:?}");
 }

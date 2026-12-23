@@ -1,4 +1,4 @@
-//! Logs and metrics of the loop over OTLP/HTTP.
+//! Logs, metrics and traces of the loop over OTLP/HTTP.
 //!
 //! Everything that talks to the receiver runs on a thread of its own with its own connection to the
 //! store: the loop only hands it the gauges of a tick and its messages through a bounded channel, so
@@ -14,6 +14,7 @@
 
 mod metrics;
 mod records;
+mod traces;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use klobuk_core::config::TelemetryCfg;
+use klobuk_core::config::Config;
 use klobuk_core::IssueId;
 use klobuk_store::SqliteStore;
 use opentelemetry_otlp::Protocol;
@@ -32,10 +33,14 @@ use super::events::EventLog;
 use super::Level;
 
 pub use metrics::Gauges;
+use traces::Models;
 
 /// The position of each output in the `events` table, and what the counters have already counted.
 const LOGS_CURSOR: &str = ".factory/runs/otlp-logs.cursor";
 const METRICS_CURSOR: &str = ".factory/runs/otlp-metrics.cursor";
+const TRACES_CURSOR: &str = ".factory/runs/otlp-traces.cursor";
+/// Which span of a run carries which part of its cost.
+const TRACED_COSTS_FILE: &str = ".factory/runs/otlp-traced-costs.json";
 const COUNTED_FILE: &str = ".factory/runs/otlp-counted.json";
 /// When each kind of data was last taken by the receiver.
 const STATUS_FILE: &str = ".factory/runs/telemetry.json";
@@ -53,6 +58,7 @@ const KEPT_MESSAGES: usize = 1000;
 pub struct Targets {
     pub logs: Option<String>,
     pub metrics: Option<String>,
+    pub traces: Option<String>,
     /// Why a kind with an address is not sent.
     pub problems: Vec<String>,
 }
@@ -62,10 +68,14 @@ impl Targets {
     /// default address of the protocol is never used.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Targets {
         let mut targets = Targets::default();
-        for (kind, name) in [("logs", "LOGS"), ("metrics", "METRICS")] {
+        let kinds = [
+            ("logs", "LOGS", &mut targets.logs),
+            ("metrics", "METRICS", &mut targets.metrics),
+            ("traces", "TRACES", &mut targets.traces),
+        ];
+        for (kind, name, to) in kinds {
             match target(env, name) {
-                Ok(host) if kind == "logs" => targets.logs = host,
-                Ok(host) => targets.metrics = host,
+                Ok(host) => *to = host,
                 Err(why) => targets.problems.push(format!("{kind} are not sent: {why}")),
             }
         }
@@ -203,6 +213,8 @@ struct Running {
     tx: SyncSender<Msg>,
     done: Receiver<()>,
     include_content: Arc<AtomicBool>,
+    /// The models of the config in force, which the spans of the sessions name.
+    models: Arc<Mutex<Models>>,
     /// Set when telemetry is switched off: the sender sends nothing more and ends.
     abandoned: Arc<AtomicBool>,
 }
@@ -223,11 +235,18 @@ impl Telemetry {
     }
 
     /// Starts or stops the sender as `[telemetry]` says.
-    pub fn follow(&mut self, cfg: &TelemetryCfg) {
+    pub fn follow(&mut self, config: &Config) {
+        let cfg = &config.telemetry;
         if !cfg.enabled {
             self.abandon();
             // what happens while telemetry is off is not sent when it is switched on again
-            for file in [LOGS_CURSOR, METRICS_CURSOR, COUNTED_FILE] {
+            for file in [
+                LOGS_CURSOR,
+                METRICS_CURSOR,
+                COUNTED_FILE,
+                TRACES_CURSOR,
+                TRACED_COSTS_FILE,
+            ] {
                 let _ = std::fs::remove_file(self.root.join(file));
             }
             return;
@@ -239,6 +258,12 @@ impl Telemetry {
             running
                 .include_content
                 .store(cfg.include_content, Ordering::Relaxed);
+            if let Ok(mut models) = running.models.lock() {
+                *models = Models {
+                    worker: config.worker.model.clone(),
+                    reviewer: config.review.model.clone(),
+                };
+            }
         }
     }
 
@@ -291,7 +316,7 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
     for problem in &targets.problems {
         super::warn(&format!("klobuk serve: telemetry: {problem}"));
     }
-    if targets.logs.is_none() && targets.metrics.is_none() {
+    if targets.logs.is_none() && targets.metrics.is_none() && targets.traces.is_none() {
         return None;
     }
     let store = match SqliteStore::open(&root.join(".factory/factory.db")) {
@@ -310,6 +335,11 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
         let log = EventLog::open_at(&store, root.join(METRICS_CURSOR), true);
         (log, host.clone())
     });
+    let traces = targets.traces.as_ref().map(|host| {
+        let log = EventLog::open_at(&store, root.join(TRACES_CURSOR), true);
+        (log, host.clone())
+    });
+    let models = Arc::new(Mutex::new(Models::default()));
     let include_content = Arc::new(AtomicBool::new(include_content));
     let abandoned = Arc::new(AtomicBool::new(false));
     // one slot for every message that is kept, and the gauges of many ticks
@@ -317,10 +347,20 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
     let (finished, done) = sync_channel(1);
     let root = root.to_path_buf();
     let (content, off) = (include_content.clone(), abandoned.clone());
+    let named = models.clone();
     let spawned = std::thread::Builder::new()
         .name("telemetry".into())
         .spawn(move || {
-            send(&root, &store, logs, metrics, &content, &off, &rx);
+            let outputs = Outputs {
+                logs,
+                metrics,
+                traces,
+            };
+            let settings = Settings {
+                include_content: &content,
+                models: &named,
+            };
+            send(&root, &store, outputs, &settings, &off, &rx);
             let _ = finished.send(());
         });
     if let Err(e) = spawned {
@@ -334,20 +374,38 @@ fn start(root: &Path, include_content: bool) -> Option<Running> {
         tx,
         done,
         include_content,
+        models,
         abandoned,
     })
+}
+
+/// The position and the receiver of each kind that goes out.
+struct Outputs {
+    logs: Option<(EventLog, String)>,
+    metrics: Option<(EventLog, String)>,
+    traces: Option<(EventLog, String)>,
+}
+
+/// What the loop may change while the sender runs.
+struct Settings<'a> {
+    include_content: &'a AtomicBool,
+    models: &'a Mutex<Models>,
 }
 
 /// The work of the sender's thread, until the loop drops its end of the channel.
 fn send(
     root: &Path,
     store: &SqliteStore,
-    logs: Option<(EventLog, String)>,
-    metrics: Option<(EventLog, String)>,
-    include_content: &AtomicBool,
+    outputs: Outputs,
+    settings: &Settings,
     abandoned: &Arc<AtomicBool>,
     rx: &Receiver<Msg>,
 ) {
+    let Outputs {
+        logs,
+        metrics,
+        traces,
+    } = outputs;
     let status = Arc::new(Mutex::new(root.join(STATUS_FILE)));
     let resource = records::resource(root);
     let mut metrics = metrics.and_then(|(follower, host)| {
@@ -367,6 +425,17 @@ fn send(
             Ok(sender) => Some((follower, sender)),
             Err(()) => {
                 super::warn("klobuk serve: telemetry: cannot set up the export of logs");
+                None
+            }
+        }
+    });
+    let mut traces = traces.and_then(|(follower, host)| {
+        let outcome = Outcome::new("traces", &host, &status);
+        let costs = root.join(TRACED_COSTS_FILE);
+        match traces::Sender::new(&resource, outcome, costs, abandoned.clone()) {
+            Ok(sender) => Some((follower, sender)),
+            Err(()) => {
+                super::warn("klobuk serve: telemetry: cannot set up the export of traces");
                 None
             }
         }
@@ -413,8 +482,18 @@ fn send(
                 meters.shutdown();
             }
         }
+        let content = settings.include_content.load(Ordering::Relaxed);
+        // traces before logs, like the metrics: stopping waits a few seconds for all of them
+        if let Some((follower, sender)) = &mut traces {
+            let filter = records::Filter::load(content);
+            let models = settings.models.lock().map(|m| m.clone()).unwrap_or_default();
+            if !follower.drain_pages(store, &mut |events| {
+                sender.events(store, events, &models, filter.as_ref())
+            }) {
+                next = Instant::now() + RETRY;
+            }
+        }
         if let Some((follower, sender)) = &mut logs {
-            let content = include_content.load(Ordering::Relaxed);
             let filter = records::Filter::load(content);
             let sent = follower.drain_pages(store, &mut |events| sender.events(events, filter.as_ref()))
                 && (messages.is_empty() || sender.messages(messages.make_contiguous(), filter.as_ref()));
@@ -449,11 +528,12 @@ mod tests {
             tx,
             done,
             include_content: Arc::default(),
+            models: Arc::default(),
             abandoned: Arc::default(),
         }));
 
         let started = Instant::now();
-        telemetry.follow(&TelemetryCfg::default());
+        telemetry.follow(&Config::default());
         assert!(started.elapsed() < STOP_WAIT, "{:?}", started.elapsed());
         assert!(!telemetry.is_sending());
     }
@@ -462,13 +542,17 @@ mod tests {
     fn a_kind_needs_an_address_of_its_own_or_the_general_one() {
         assert_eq!(targets(&[]), Targets::default());
         let traces = targets(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://a:1/v1/traces")]);
-        assert_eq!(traces, Targets::default());
+        assert_eq!(
+            (traces.logs, traces.metrics, traces.traces.as_deref()),
+            (None, None, Some("a:1"))
+        );
         let both = targets(&[(
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             "http://user:key@a:4318/x?token=key",
         )]);
         assert_eq!(both.logs.as_deref(), Some("a:4318"));
         assert_eq!(both.metrics.as_deref(), Some("a:4318"));
+        assert_eq!(both.traces.as_deref(), Some("a:4318"));
         let one = targets(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://b/v1/logs")]);
         assert_eq!((one.logs.as_deref(), one.metrics), (Some("b:443"), None));
     }
@@ -480,6 +564,8 @@ mod tests {
         assert_eq!((no_logs.logs, no_logs.metrics.is_some()), (None, true));
         let no_metrics = targets(&[address, ("OTEL_METRICS_EXPORTER", "None")]);
         assert_eq!((no_metrics.logs.is_some(), no_metrics.metrics), (true, None));
+        let no_traces = targets(&[address, ("OTEL_TRACES_EXPORTER", "none")]);
+        assert_eq!((no_traces.logs.is_some(), no_traces.traces), (true, None));
         assert_eq!(
             targets(&[address, ("OTEL_SDK_DISABLED", "TRUE")]),
             Targets::default()
@@ -492,7 +578,7 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4317"),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
         ]);
-        assert_eq!((grpc.logs.as_deref(), grpc.problems.len()), (None, 2));
+        assert_eq!((grpc.logs.as_deref(), grpc.problems.len()), (None, 3));
         let broken = targets(&[("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "secret-key")]);
         assert_eq!(broken.problems.len(), 1);
         assert!(!broken.problems[0].contains("secret"), "{broken:?}");

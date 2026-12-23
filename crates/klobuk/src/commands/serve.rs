@@ -1020,7 +1020,7 @@ struct Heartbeat {
     warned: bool,
     /// The events the loop writes out; `None` unless the output is JSON.
     events: Option<EventLog>,
-    /// Logs and metrics over OTLP, as `[telemetry]` says.
+    /// Logs, metrics and traces over OTLP, as `[telemetry]` says.
     telemetry: Telemetry,
 }
 
@@ -1352,7 +1352,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         let mut events = follow_events(&ctx, a, alone);
         let mut otlp = Telemetry::new(&ctx.root);
         if alone {
-            otlp.follow(&ctx.config.telemetry);
+            otlp.follow(&ctx.config);
         }
         worker::close_leftover_workspaces(&ctx, &mut || {})?;
         let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false);
@@ -1399,7 +1399,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // Our own pulse goes first: until it is on disk the pulse is the previous loop's, and a stop asked
     // now would be addressed to a dead pid and never read.
     let mut hb = Heartbeat::start(&ctx.root, mode, &ctx.config, a);
-    hb.telemetry.follow(&ctx.config.telemetry);
+    hb.telemetry.follow(&ctx.config);
     // starting the loop is how the owner resumes a pause that `limits.after_reset = "wait"` held; here,
     // so that a refused second loop and a single `--once` tick leave it in place
     ctx.release_hold();
@@ -1490,7 +1490,7 @@ fn serve_loop(
             telemetry::warn(&format!("klobuk serve: {warning}"));
         }
         hb.set_limits(&ctx.config, a);
-        hb.telemetry.follow(&ctx.config.telemetry);
+        hb.telemetry.follow(&ctx.config);
         // on a thread of its own: GitHub never holds up a tick
         update_check::look_in_background(ctx.config.updates.check);
         let ticked = tick(

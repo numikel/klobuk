@@ -93,7 +93,7 @@ impl Filter {
         Some(Filter { homes, private })
     }
 
-    fn text(&self, text: &str) -> String {
+    pub(super) fn text(&self, text: &str) -> String {
         let homes: Vec<&str> = self.homes.iter().map(String::as_str).collect();
         let text = redact_home_paths(text, &homes);
         redact_watched_words(&text, &self.private.words()).into_owned()
@@ -137,7 +137,7 @@ fn severity(level: &str) -> (Severity, &'static str) {
 /// Why the receiver will not take these records, however often it is asked: it refuses what they
 /// hold or their size. Every other failure can pass, also a wrong key or address. The exporter gives
 /// its errors as text only.
-fn refused_for_good(error: &str) -> Option<&'static str> {
+pub(super) fn refused_for_good(error: &str) -> Option<&'static str> {
     [
         ("status code: 400", "HTTP 400"),
         ("status code: 413", "HTTP 413"),
