@@ -198,6 +198,8 @@ impl Repo {
     }
 
     /// The export the program rewrites after a command that changed an issue.
+    /// Without the program's redaction of home paths and watched words: a test that reads the file
+    /// for those lets a `klobuk` command write it.
     fn auto_export(&self, store: &SqliteStore) {
         let config = self.config();
         if !config.store.auto_export {
