@@ -22,7 +22,8 @@ use crate::tui::snapshot::unanswered_questions;
 use crate::worker::{
     answer_of, delivered_answers, dialog_call, dialog_grant, dialog_ids, dialog_ids_asking, dialog_record,
     grant_scope, held_ids_asking, held_questions, hold_mark, hold_release, klobuk_cmd, mark_waiting,
-    note_alive, open_dialog_questions, DialogRecord, COST_OFFSET, DIALOG_RETURNED, HELD, REOPENING,
+    note_alive, open_dialog_questions, DialogRecord, COST_OFFSET, DIALOG_RETURNED, HELD, REOPENING, RUN_STOP,
+    WAITS_FOR_OWN_WORK,
 };
 
 pub const ENV_RUN: &str = "KLOBUK_RUN";
@@ -809,11 +810,15 @@ fn stop(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         .and_then(Value::as_str)
         .unwrap_or("");
     ctx.store.append_event(&NewEvent {
-        kind: "run.stop".into(),
+        kind: RUN_STOP.into(),
         issue_id: Some(run.issue_id.clone()),
         run_id: Some(run.id.clone()),
         actor: Some("hook".into()),
-        payload: json!({ "stop_hook_active": active, "last_assistant_message": last }),
+        payload: json!({
+            "stop_hook_active": active,
+            "last_assistant_message": last,
+            WAITS_FOR_OWN_WORK: waits_for_own_work(input),
+        }),
     })?;
     ctx.store.update_run(
         &run.id,
@@ -848,6 +853,15 @@ fn stop(ctx: &Ctx, run: &Run, input: &Value) -> Result<String, AppError> {
         ),
     };
     Ok(block(&reason))
+}
+
+/// Whether the input names a background task or a scheduled wake-up of the session still to come.
+/// A Claude Code that sends neither field names none: its worker counts as having left the work, which
+/// costs one wrong `stalled` that the next turn takes back, rather than a queue that waits for ever.
+fn waits_for_own_work(input: &Value) -> bool {
+    ["background_tasks", "session_crons"]
+        .iter()
+        .any(|key| input[*key].as_array().is_some_and(|a| !a.is_empty()))
 }
 
 /// The first few of the input's `background_tasks` (what the session started and still runs), `None`

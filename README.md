@@ -354,6 +354,14 @@ true dead end and ends with `stuck` (exit 3): an open issue that depends on a ca
 a cycle), or a `ready` issue when the loop runs without `--dispatch`, because no answer can change
 that.
 
+A worker counts as **stalled** when it ended its turn without `klobuk issue finish`, with no question
+to you and no BLOCKER open. A turn that ended to wait for the session's own background task or
+scheduled wake-up does not count, as far as its `Stop` hook names one (a Claude Code that names none
+is taken at its word), and neither does a worker that has not finished its first turn yet, or one that
+waits for a turn to be sent again (API error, usage limit) or for your answer to reach it. Nothing is
+closed: `a` answers it, and it is `working` again once it takes a turn. A run is also stalled when
+resending a turn after an API error or continuing after a usage limit did not get it going.
+
 While it waits, the loop says so: it prints one notice (`serve is alive and waiting for you`) with
 what it waits for, writes it to the pulse (`.factory/runs/serve.json`, field `waiting`), and the TUI
 header reads `loop waiting for you: mp-3 question (+1)`. The summary lists the same under `waiting`.

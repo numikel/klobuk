@@ -165,7 +165,12 @@ const AUTO_FINISHED: &str = "run.auto_finished";
 /// Event for a finished run that a reply of the owner reopened; its payload has the branch `head`.
 const REPLY_REOPENED: &str = "run.reply_reopened";
 
-/// Why a reopened run is `stalled` after its worker ended the turn without `klobuk issue finish`.
+/// Event the `Stop` hook records when a turn of the worker ends.
+pub(crate) const RUN_STOP: &str = "run.stop";
+/// In a [`RUN_STOP`] payload: the session ended the turn while a background task or a scheduled wake-up
+/// of its own was still to come, so the worker waits for it and has not left its task.
+pub(crate) const WAITS_FOR_OWN_WORK: &str = "waits_for_own_work";
+/// Why a run is `stalled` after its worker ended the turn without `klobuk issue finish`.
 const LEFT_UNFINISHED: &str = "the worker ended its turn without finishing";
 
 /// What a worker is sent back to fix beyond a reviewer's findings. Both count against `gate.max_rounds`.
@@ -369,7 +374,7 @@ pub(crate) fn dialog_record(store: &impl IssueStore, run: &Run) -> Result<Dialog
         .last_run_event(&run.id, DIALOG_RETURNED)?
         .is_some_and(|e| e.seq > asked.seq && e.payload["tool_use_id"] == asked.payload["tool_use_id"])
         || store
-            .last_run_event(&run.id, "run.stop")?
+            .last_run_event(&run.id, RUN_STOP)?
             .is_some_and(|e| e.seq > asked.seq)
     {
         return Ok(DialogRecord::Ended);
@@ -3959,7 +3964,10 @@ impl<'a> Worker<'a> {
     }
 
     /// A worker whose turn has ended and that nothing else claims. Something open to the owner on its
-    /// issue makes the run wait for it; a worker that was sent back and left the work is `stalled`.
+    /// issue makes the run wait for it; one that left the work is `stalled`, unless its last turn ended
+    /// to wait for work of its own ([`WAITS_FOR_OWN_WORK`]). A first attempt has left it only once its
+    /// `Stop` hook has said that a turn ended: before that it has not begun. A sent-back worker had its
+    /// turns before. A reviewer is never `stalled` here.
     fn stall_if_left(
         &self,
         run: &Run,
@@ -3989,17 +3997,26 @@ impl<'a> Worker<'a> {
             let changed = mark_waiting(store, run, open.id)?;
             return Ok(changed.then(|| waiting_transition(run, &open.body)));
         }
-        // every reopened run has an exit reason: one without costs no event scan
-        let reopened = run.exit_reason.is_some()
-            && events_of(
-                self.ctx,
-                &run.issue_id,
-                &[SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED],
-            )?
-            .iter()
-            .any(|e| e.run_id.as_ref() == Some(&run.id));
-        if !reopened {
+        if issue.kind == IssueType::Review {
             return Ok(None);
+        }
+        match store.last_run_event(&run.id, RUN_STOP)? {
+            Some(stop) if stop.payload[WAITS_FOR_OWN_WORK] == true => return Ok(None),
+            Some(_) => {}
+            None => {
+                // every reopened run has an exit reason: one without costs no event scan
+                let reopened = run.exit_reason.is_some()
+                    && events_of(
+                        self.ctx,
+                        &run.issue_id,
+                        &[SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED],
+                    )?
+                    .iter()
+                    .any(|e| e.run_id.as_ref() == Some(&run.id));
+                if !reopened {
+                    return Ok(None);
+                }
+            }
         }
         self.set_state(run, RunState::Stalled, Some(LEFT_UNFINISHED.into()))?;
         Ok(Some(Transition {
@@ -7373,10 +7390,124 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_worker_that_was_never_sent_back_is_not_stalled_by_its_idle_pane() {
+    fn a_worker_that_has_not_ended_a_turn_is_not_stalled_by_its_idle_pane() {
         let fx = fixture();
         parked(&fx, "idle");
         tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+    }
+
+    // ---- a worker that ends its turn without finishing ----
+
+    /// What the Stop hook records when a turn ends; `waits` when work of the session is still to come.
+    fn turn_ended(fx: &Fx, waits: bool) {
+        signal(fx, RUN_STOP, json!({ WAITS_FOR_OWN_WORK: waits }));
+    }
+
+    #[test]
+    fn a_first_attempt_worker_that_ended_its_turn_is_stalled_and_listed() {
+        use klobuk_core::remind::WaitKind;
+        let fx = fixture();
+        parked(&fx, "idle");
+        turn_ended(&fx, false);
+
+        let seen = tick_watch(&fx);
+
+        let run = now_run(&fx);
+        assert_eq!(run.state, RunState::Stalled);
+        assert_eq!(
+            run.exit_reason.as_deref(),
+            Some("the worker ended its turn without finishing")
+        );
+        assert_eq!(seen.transitions[0].to, RunState::Stalled);
+        assert_eq!(listed(&fx), [WaitKind::RunStalled]);
+        let issue = fx.ctx.store.get_issue(&fx.issue.id).unwrap().unwrap();
+        assert_eq!(issue.status, Status::InProgress, "nothing is closed");
+
+        // said once; it goes on by itself; and `a` reaches it
+        agent_is(&fx, "idle");
+        assert!(tick_watch(&fx).transitions.is_empty());
+        agent_is(&fx, "working");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working);
+        assert_eq!(listed(&fx), []);
+        agent_is(&fx, "idle");
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Stalled);
+        let run = worker(&fx).reply(&fx.issue.id, "finish it").unwrap();
+        assert_eq!(run.state, RunState::Working);
+    }
+
+    #[test]
+    fn a_worker_that_waits_for_its_own_work_stalls_only_after_a_turn_that_waits_for_nothing() {
+        for sent_back in [false, true] {
+            let fx = fixture();
+            if sent_back {
+                over(&fx, RunState::Succeeded);
+                worker(&fx).reply(&fx.issue.id, "go on").unwrap();
+                agent_is(&fx, "idle");
+            } else {
+                parked(&fx, "idle");
+            }
+            turn_ended(&fx, true);
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, RunState::Working, "sent back: {sent_back}");
+            assert_eq!(listed(&fx), [], "sent back: {sent_back}");
+
+            turn_ended(&fx, false);
+            agent_is(&fx, "idle");
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, RunState::Stalled, "sent back: {sent_back}");
+        }
+    }
+
+    #[test]
+    fn a_worker_that_waits_for_the_api_the_usage_limit_or_an_answer_is_not_stalled() {
+        for line in [
+            "API Error: Request timed out.",
+            "You've hit your session limit · resets 3:45pm",
+        ] {
+            let fx = fixture();
+            parked(&fx, "idle");
+            turn_ended(&fx, false);
+            shows(&fx, "idle", &pane_after(line, ""));
+            tick_watch(&fx);
+            assert_eq!(now_run(&fx).state, RunState::Working, "{line}");
+        }
+        let mut fx = fixture();
+        parked(&fx, "idle");
+        turn_ended(&fx, false);
+        let asked = say(&fx, "agent:asf-1", CommentType::Question, "Which drink?");
+        owner_answers(&fx, asked.id);
+        pause(&mut fx);
+        tick_watch(&fx);
+        assert_eq!(now_run(&fx).state, RunState::Working, "the answer is on its way");
+    }
+
+    #[test]
+    fn a_reviewer_that_ended_its_turn_is_not_stalled() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        turn_ended(&fx, false);
+        let review = fx
+            .ctx
+            .store
+            .create_issue(&NewIssue {
+                title: "review".into(),
+                kind: IssueType::Review,
+                status: Status::Ready,
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let review = fx
+            .ctx
+            .store
+            .set_status(&review.id, Status::InProgress, LANE_ORCHESTRATOR)
+            .unwrap();
+        let w = worker(&fx);
+        let run = now_run(&fx);
+        let handle = Worker::handle(&run).unwrap();
+        assert!(w.stall_if_left(&run, &review, &handle).unwrap().is_none());
         assert_eq!(now_run(&fx).state, RunState::Working);
     }
 

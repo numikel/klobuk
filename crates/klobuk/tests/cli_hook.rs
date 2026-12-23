@@ -1957,3 +1957,35 @@ fn a_worktrees_dir_written_another_way_is_still_the_workers_place() {
         );
     }
 }
+
+/// What the loop reads to tell a worker that waits for its own work from one that left its task.
+#[test]
+fn stop_records_whether_the_session_waits_for_work_of_its_own() {
+    let f = fixture(None);
+    let env = [("KLOBUK_RUN", f.run_id.as_str())];
+    let shell = serde_json::json!([{ "id": "b1", "type": "shell", "status": "running",
+        "description": "tests", "command": "cargo test" }]);
+    let wakeup = serde_json::json!([{ "id": "c1", "schedule": "30 9 * * *", "recurring": false,
+        "prompt": "look at the tests again" }]);
+    let none = serde_json::json!([]);
+    for (tasks, crons, waits) in [
+        (Some(&shell), Some(&none), true),
+        (Some(&none), Some(&wakeup), true),
+        (Some(&none), Some(&none), false),
+        // a Claude Code that sends neither field says of nothing that it is still to come
+        (None, None, false),
+    ] {
+        let mut input = serde_json::json!({
+            "session_id": "sess-1", "transcript_path": "C:/x.jsonl", "hook_event_name": "Stop",
+            "stop_hook_active": true, "last_assistant_message": "waiting"
+        });
+        if let (Some(tasks), Some(crons)) = (tasks, crons) {
+            input["background_tasks"] = tasks.clone();
+            input["session_crons"] = crons.clone();
+        }
+        let (code, out, _) = hook(&f.wt, "stop", &env, &input);
+        assert_eq!((code, out.as_str()), (0, ""), "{input}");
+        let last = store(&f).last_run_event(&f.run_id, "run.stop").unwrap().unwrap();
+        assert_eq!(last.payload["waits_for_own_work"], waits, "{input}");
+    }
+}

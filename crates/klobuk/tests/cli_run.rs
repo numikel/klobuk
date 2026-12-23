@@ -3915,3 +3915,76 @@ fn an_abort_during_the_gates_of_watch_once_is_not_overwritten() {
     assert_eq!(active_run(&f).state, RunState::Aborted);
     assert!(store(&f).merge_queue().unwrap().is_empty());
 }
+
+/// The `Stop` hook as the session runs it, naming the scheduled wake-ups `crons`.
+fn turn_ends(f: &F, crons: serde_json::Value) {
+    let input = serde_json::json!({
+        "session_id": "sess-1", "hook_event_name": "Stop", "stop_hook_active": true,
+        "last_assistant_message": "waiting", "background_tasks": [], "session_crons": crons
+    });
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_klobuk"))
+        .args(["hook", "stop"])
+        .current_dir(wt(f))
+        .env("KLOBUK_RUN", active_run(f).id)
+        .env_remove("KLOBUK_ISSUE")
+        .env(
+            common::ENV_PRIVATE_FILE,
+            f.repo.path().join("no-private-file.toml"),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.to_string().as_bytes()).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+fn watch_an_agent_that_is(f: &F, state: &str) -> RunState {
+    fake(f)
+        .script(serde_json::json!({ "info": [{ "state": state }] }))
+        .unwrap();
+    f.repo.ok(&["run", "watch", "--once"]);
+    active_run(f).state
+}
+
+#[test]
+fn a_first_attempt_that_ends_its_turn_without_finishing_is_stalled_and_can_still_finish() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(
+        watch_an_agent_that_is(&f, "idle"),
+        RunState::Working,
+        "no turn has ended"
+    );
+
+    let wakeup = serde_json::json!([{ "id": "c1", "schedule": "30 9 * * *", "recurring": false,
+        "prompt": "look again" }]);
+    turn_ends(&f, wakeup);
+    assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Working);
+
+    turn_ends(&f, serde_json::json!([]));
+    assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Stalled);
+    assert_eq!(
+        active_run(&f).exit_reason.as_deref(),
+        Some("the worker ended its turn without finishing")
+    );
+    assert_eq!(watch_an_agent_that_is(&f, "working"), RunState::Working);
+    assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Stalled);
+
+    commit_in(&wt(&f), "src/hello.rs", "pub fn hello() {}\n");
+    let report = wt(&f).join(".factory/runs/asf-1/report.md");
+    std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+    std::fs::write(&report, "# done\n").unwrap();
+    f.repo.ok(&[
+        "--lane",
+        &f.issue,
+        "issue",
+        "finish",
+        &f.issue,
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    let issue = store(&f).get_issue(&f.issue.parse().unwrap()).unwrap().unwrap();
+    assert_eq!(issue.status, Status::InReview);
+}
