@@ -1743,7 +1743,7 @@ pub(crate) fn close_leftover_workspaces(ctx: &Ctx, beat: &mut dyn FnMut()) -> Re
     Ok(())
 }
 
-fn fwd(p: &Path) -> String {
+pub(crate) fn fwd(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     s.strip_prefix("//?/").map(str::to_string).unwrap_or(s)
 }

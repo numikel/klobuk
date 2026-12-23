@@ -3,16 +3,18 @@
 use klobuk_core::scheduler::{self, AllocationPlan, RunCounts, SchedulerInput};
 use klobuk_core::{
     permission_lines, permission_summary, visible_controls, IssueFilter, IssueId, IssueStore,
-    PermissionAnswer, PermissionState, RunState, LANE_HUMAN, LANE_ORCHESTRATOR,
+    PermissionAnswer, PermissionState, Run, RunState, LANE_HUMAN, LANE_ORCHESTRATOR,
 };
 use serde::Serialize;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use super::repo::{blocked_merge, check_uncommitted, warning_text};
 use crate::cli::{Cli, PermitAnswer, RunCmd};
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, Rendered};
-use crate::worker::{self, Worker};
+use crate::worker::{self, Worker, RUNS_DIR};
 
 #[derive(Serialize)]
 struct PlanView {
@@ -91,9 +93,16 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
             Rendered::new(&runs, text)
         }
         RunCmd::Show { id } => {
-            let s = Worker::new(&ctx)?.show(id)?;
+            let mut s = Worker::new(&ctx)?.show(id)?;
+            // the stored path is the one the worker gave, inside a worktree that the merge removes
+            s.run.report_path = archived(&ctx, &s.run, ArchiveKind::Report).map(|f| f.path);
+            let report = s
+                .run
+                .report_path
+                .clone()
+                .unwrap_or_else(|| format!("nothing archived for attempt {}", s.run.attempt));
             let text = format!(
-                "{}\nagent: {}",
+                "{}\nagent: {}\nreport: {report}",
                 worker::run_line(&s.run),
                 s.agent
                     .as_ref()
@@ -101,6 +110,18 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
                     .unwrap_or_else(|| "unknown".into())
             );
             Rendered::new(&s, text)
+        }
+        RunCmd::Report {
+            id,
+            attempt,
+            path,
+            list,
+        } => {
+            if *list {
+                list_archive(&ctx, id)
+            } else {
+                report(&ctx, id, *attempt, *path)
+            }
         }
         RunCmd::Reply { id, text, budget } => {
             let w = Worker::new(&ctx)?;
@@ -153,6 +174,157 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
             Rendered::new(&w, text)
         }
     }
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum ArchiveKind {
+    Report,
+    Checklist,
+    ReviewBrief,
+}
+
+impl ArchiveKind {
+    const ALL: [ArchiveKind; 3] = [Self::Report, Self::Checklist, Self::ReviewBrief];
+
+    /// The file under `.factory/runs/<run id>/`.
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Report => "report.md",
+            Self::Checklist => "checklist.md",
+            Self::ReviewBrief => "brief.md",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Checklist => "checklist",
+            Self::ReviewBrief => "review-brief",
+        }
+    }
+}
+
+/// One archived file of a run.
+#[derive(Serialize)]
+struct ArchivedFile {
+    issue_id: IssueId,
+    run_id: String,
+    attempt: i64,
+    kind: ArchiveKind,
+    /// Absolute, with forward slashes.
+    path: String,
+    /// When the file was last written.
+    time: String,
+    #[serde(skip)]
+    written: std::time::SystemTime,
+}
+
+/// The `kind` file of `run`, if it was archived.
+fn archived(ctx: &Ctx, run: &Run, kind: ArchiveKind) -> Option<ArchivedFile> {
+    let path = ctx
+        .root
+        .join(FACTORY_DIR)
+        .join(RUNS_DIR)
+        .join(&run.id)
+        .join(kind.file_name());
+    let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+    let written = meta.modified().ok()?;
+    let time = OffsetDateTime::from(written)
+        .replace_nanosecond(0)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()?;
+    Some(ArchivedFile {
+        issue_id: run.issue_id.clone(),
+        run_id: run.id.clone(),
+        attempt: run.attempt,
+        kind,
+        path: worker::fwd(&path),
+        time,
+        written,
+    })
+}
+
+fn require_issue(ctx: &Ctx, id: &IssueId) -> Result<(), AppError> {
+    match ctx.store.get_issue(id)? {
+        Some(_) => Ok(()),
+        None => Err(AppError::not_found(format!("issue {id}"))),
+    }
+}
+
+/// `klobuk run report <id>`: the worker's report of the newest attempt that has one.
+fn report(ctx: &Ctx, id: &IssueId, attempt: Option<i64>, path_only: bool) -> Result<Rendered, AppError> {
+    #[derive(Serialize)]
+    struct ReportView {
+        #[serde(flatten)]
+        file: ArchivedFile,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    }
+    require_issue(ctx, id)?;
+    let file = ctx
+        .store
+        .runs(Some(id), false)?
+        .iter()
+        .filter(|r| attempt.is_none_or(|n| r.attempt == n))
+        .filter_map(|r| archived(ctx, r, ArchiveKind::Report))
+        .max_by_key(|f| f.attempt)
+        .ok_or_else(|| {
+            AppError::not_found(match attempt {
+                Some(n) => format!(
+                    "no archived report for attempt {n} of {id}; `klobuk run report {id} --list` shows \
+                     what is archived"
+                ),
+                None => format!("no archived report for {id}"),
+            })
+        })?;
+    let text = if path_only {
+        None
+    } else {
+        let bytes =
+            std::fs::read(&file.path).map_err(|e| AppError::io(format!("cannot read {}: {e}", file.path)))?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    // the printer ends the output with a newline of its own
+    let shown = match &text {
+        Some(t) => t.strip_suffix('\n').unwrap_or(t).to_string(),
+        None => file.path.clone(),
+    };
+    Rendered::new(&ReportView { file, text }, shown)
+}
+
+/// `klobuk run report <id> --list`: the files of the issue's runs and of its reviewers' runs.
+fn list_archive(ctx: &Ctx, id: &IssueId) -> Result<Rendered, AppError> {
+    require_issue(ctx, id)?;
+    let mut issues = vec![id.clone()];
+    issues.extend(super::merge::review_children(ctx, id)?);
+    let mut files = Vec::new();
+    for issue in &issues {
+        for run in ctx.store.runs(Some(issue), false)? {
+            files.extend(ArchiveKind::ALL.iter().filter_map(|k| archived(ctx, &run, *k)));
+        }
+    }
+    files.sort_by_key(|f| (f.written, f.attempt));
+    let text = if files.is_empty() {
+        format!("nothing archived for {id}")
+    } else {
+        files
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}  {:<10} attempt {:<3} {:<12} {}",
+                    f.time,
+                    f.issue_id,
+                    f.attempt,
+                    f.kind.label(),
+                    f.path
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Rendered::new(&files, text)
 }
 
 /// `klobuk run permit`: every waiting request with its whole input.

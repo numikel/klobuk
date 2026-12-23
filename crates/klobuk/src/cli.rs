@@ -511,6 +511,20 @@ pub enum RunCmd {
     List,
     /// Latest run of an issue plus the live agent state.
     Show { id: IssueId },
+    /// Print the archived report of an issue (the newest attempt that has one).
+    Report {
+        id: IssueId,
+        /// The report of this attempt of the issue instead of the newest.
+        #[arg(long, value_name = "N")]
+        attempt: Option<i64>,
+        /// Print only the path of the archived report.
+        #[arg(long)]
+        path: bool,
+        /// List every archived file of the issue, oldest first: reports, review checklists and review
+        /// briefs (the attempt of a brief is the attempt of the reviewer's run).
+        #[arg(long, conflicts_with_all = ["attempt", "path"])]
+        list: bool,
+    },
     /// Send a prompt to the worker (also unblocks a `blocked` run).
     Reply {
         id: IssueId,

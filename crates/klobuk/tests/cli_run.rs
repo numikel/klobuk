@@ -4027,3 +4027,124 @@ fn a_sent_back_worker_with_a_new_commit_is_not_finished_for_it_while_it_waits_fo
     assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Succeeded);
     assert_eq!(auto_finished(&f), 1);
 }
+
+// ---- run report -------------------------------------------------------------------------------
+
+/// The path `klobuk run report … --path` prints.
+fn report_location(f: &F, extra: &[&str]) -> PathBuf {
+    let mut args = vec!["run", "report", f.issue.as_str(), "--path"];
+    args.extend_from_slice(extra);
+    let out = f.repo.klobuk().args(&args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end())
+}
+
+#[test]
+fn run_report_and_run_show_say_plainly_that_nothing_was_archived() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let (code, ecode, message) = f.repo.err(&["run", "report", &f.issue]);
+    assert_eq!((code, ecode.as_str()), (1, "not_found"));
+    assert_eq!(message, "no archived report for asf-1");
+    assert_eq!(
+        f.repo.ok(&["run", "report", &f.issue, "--list"]),
+        serde_json::json!([])
+    );
+    let out = f
+        .repo
+        .klobuk()
+        .args(["run", "report", &f.issue, "--list"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        "nothing archived for asf-1"
+    );
+
+    // finished but not verified yet: the report is still only in the worktree
+    worker_finishes(&f);
+    let show = f.repo.ok(&["run", "show", &f.issue]);
+    assert_eq!(show["run"]["report_path"], serde_json::Value::Null, "{show}");
+    let out = f.repo.klobuk().args(["run", "show", &f.issue]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("report: nothing archived for attempt 1"), "{text}");
+
+    let (code, ecode, _) = f.repo.err(&["run", "report", "asf-9"]);
+    assert_eq!((code, ecode.as_str()), (1, "not_found"));
+}
+
+#[test]
+fn run_report_prints_the_newest_attempt_and_an_earlier_one_on_request() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let first = "# first\n\n## Open questions\n\n- zażółć?\n";
+    worker_finishes_with(&f, first);
+    let res = f.repo.ok(&["run", "verify", &f.issue]);
+    assert_eq!(res["to"], "failed", "{res}");
+
+    let id: klobuk_core::IssueId = f.issue.parse().unwrap();
+    let s = store(&f);
+    if s.active_claims().unwrap().iter().any(|c| c.issue_id == id) {
+        s.release(&id).unwrap();
+    }
+    s.set_status(&id, klobuk_core::Status::Ready, "human").unwrap();
+    f.repo.ok(&["run", "start", &f.issue]);
+    // until the second attempt is verified, the newest archived report is the first one
+    assert_eq!(f.repo.ok(&["run", "report", &f.issue])["text"], first);
+
+    commit_in(&wt(&f), "src/more.rs", "\n");
+    let report = wt(&f).join(".factory/runs/asf-1/report.md");
+    std::fs::write(&report, "# second\n").unwrap();
+    f.repo.ok(&[
+        "--lane",
+        &f.issue,
+        "issue",
+        "finish",
+        &f.issue,
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    let res = f.repo.ok(&["run", "verify", &f.issue]);
+    assert_eq!(res["to"], "succeeded", "{res}");
+
+    let newest = f.repo.ok(&["run", "report", &f.issue]);
+    assert_eq!(newest["attempt"], 2, "{newest}");
+    assert_eq!(newest["kind"], "report");
+    assert_eq!(newest["run_id"], active_run(&f).id);
+    assert_eq!(newest["text"], "# second\n");
+    let earlier = f.repo.ok(&["run", "report", &f.issue, "--attempt", "1"]);
+    assert_eq!(earlier["text"], first);
+    let out = f
+        .repo
+        .klobuk()
+        .args(["run", "report", &f.issue, "--attempt", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), first);
+    assert_eq!(
+        std::fs::read_to_string(report_location(&f, &["--attempt", "1"])).unwrap(),
+        first
+    );
+    assert_eq!(
+        std::fs::read_to_string(report_location(&f, &[])).unwrap(),
+        "# second\n"
+    );
+
+    let list = f.repo.ok(&["run", "report", &f.issue, "--list"]);
+    let list = list.as_array().unwrap();
+    let seen: Vec<_> = list
+        .iter()
+        .map(|e| (e["attempt"].as_i64().unwrap(), e["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(seen, [(1, "report"), (2, "report")]);
+    assert!(list.iter().all(|e| e["time"].as_str().unwrap().ends_with('Z')));
+
+    let (code, ecode, message) = f.repo.err(&["run", "report", &f.issue, "--attempt", "3"]);
+    assert_eq!((code, ecode.as_str()), (1, "not_found"));
+    assert_eq!(
+        message,
+        "no archived report for attempt 3 of asf-1; `klobuk run report asf-1 --list` shows what is archived"
+    );
+    let (code, _, _) = f.repo.err(&["run", "report", &f.issue, "--list", "--path"]);
+    assert_eq!(code, 2);
+}

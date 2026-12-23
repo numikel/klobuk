@@ -1581,7 +1581,7 @@ fn review_wanted(ctx: &Ctx, id: &IssueId) -> Result<bool, AppError> {
 }
 
 /// The review children of `id` (one per review issue ever created for it).
-fn review_children(ctx: &Ctx, id: &IssueId) -> Result<Vec<IssueId>, AppError> {
+pub(crate) fn review_children(ctx: &Ctx, id: &IssueId) -> Result<Vec<IssueId>, AppError> {
     Ok(ctx
         .store
         .list_issues(&IssueFilter {

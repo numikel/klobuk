@@ -4423,3 +4423,71 @@ fn a_merge_without_a_reachable_runtime_records_it_once() {
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].payload["workspace_id"], "f:w2");
 }
+
+#[test]
+fn run_report_reads_the_report_after_the_merge_and_the_removed_worktree() {
+    let f = setup();
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    let wt = f.repo.path().join(".worktrees").join(&f.issue);
+    if wt.exists() {
+        git(
+            f.repo.path(),
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+    }
+    assert!(!wt.exists(), "the worktree is gone");
+
+    let report = f.repo.ok(&["run", "report", &f.issue]);
+    assert_eq!(report["text"], "# done\n", "{report}");
+    let path = std::path::PathBuf::from(report["path"].as_str().unwrap());
+    assert!(path.is_absolute() && path.is_file());
+
+    let show = f.repo.ok(&["run", "show", &f.issue]);
+    assert_eq!(show["run"]["report_path"], report["path"], "{show}");
+    let out = f.repo.klobuk().args(["run", "show", &f.issue]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = format!("report: {}", report["path"].as_str().unwrap());
+    assert!(text.contains(&line), "run show names the archived file");
+}
+
+#[test]
+fn run_report_lists_review_briefs_next_to_the_reports() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    let list = f.repo.ok(&["run", "report", &f.issue, "--list"]);
+    let list = list.as_array().unwrap();
+    let seen: Vec<_> = list
+        .iter()
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap(),
+                e["issue_id"].as_str().unwrap().to_string(),
+                e["attempt"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("report", f.issue.clone(), 1),
+            ("review-brief", rid.to_string(), 1)
+        ]
+    );
+    assert!(list
+        .iter()
+        .all(|e| std::path::Path::new(e["path"].as_str().unwrap()).is_file()));
+
+    // the default stays the worker's report, not the newer brief
+    assert_eq!(f.repo.ok(&["run", "report", &f.issue])["kind"], "report");
+    let out = f
+        .repo
+        .klobuk()
+        .args(["run", "report", &f.issue, "--list"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.lines().count(), 2, "one line per file");
+    assert!(text.lines().nth(1).unwrap().contains("review-brief"));
+}
