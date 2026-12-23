@@ -24,9 +24,9 @@ jobs:
             exe: klobuk.exe
             # the Visual C++ runtime goes into the program: a fresh Windows does not have it
             rustflags: -C target-feature=+crt-static
-          # musl links statically, so one program runs on any distribution, old or new
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+          # the oldest runner keeps the needed glibc low (2.35); GitHub will retire it one day
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
             exe: klobuk
             rustflags: ""
     runs-on: ${{ matrix.os }}
@@ -36,10 +36,6 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      # the bundled SQLite is C code and needs a musl compiler
-      - name: musl tools
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools
       # no build cache here: what users download is built from scratch
       - name: build
         run: cargo build --release --locked --package klobuk --target ${{ matrix.target }}

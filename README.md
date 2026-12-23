@@ -62,9 +62,10 @@ being a number such as `1.2.3`:
 | System | File |
 | --- | --- |
 | Windows x64 | `klobuk-v<version>-x86_64-pc-windows-msvc.zip` |
-| Linux x64 | `klobuk-v<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux x64, glibc 2.35 or newer (for example Ubuntu 22.04) | `klobuk-v<version>-x86_64-unknown-linux-gnu.tar.gz` |
 | Both | `SHA256SUMS`, the SHA-256 sum of each archive |
 
+On an older Linux (`ldd --version` shows the glibc version) use [cargo](#install-with-cargo).
 If the latest release does not list them (it was made before klobuk shipped archives), install with
 [cargo](#install-with-cargo).
 
