@@ -53,7 +53,7 @@ fn the_view_has_one_row_per_field_and_the_old_names_are_kept() {
 #[test]
 fn it_lists_the_groups_with_labels_instead_of_dotted_keys_at_120_columns() {
     let a = view(BUDGETS);
-    let t = render_to_text(&a, 120, 54);
+    let t = render_to_text(&a, 120, 56);
     for title in ["MODELS", "BUDGETS", "FLOW", "NOTIFICATIONS"] {
         assert!(t.contains(&format!(" {title}")), "{title}:\n{t}");
     }
@@ -204,9 +204,9 @@ fn the_note_says_where_the_value_is_saved_and_when_it_applies() {
     // the first row (Planning) is selected: only `klobuk plan` reads it
     let t = render_to_text(&view(BUDGETS), 120, 30);
     assert!(t.contains(PLAN_NOTE), "{t}");
-    let t = render_to_text(&view(BUDGETS), 120, 54);
+    let t = render_to_text(&view(BUDGETS), 120, 56);
     let note_at = t.lines().position(|l| l.contains(PLAN_NOTE)).unwrap();
-    let last_row = t.lines().position(|l| l.contains("Update check")).unwrap();
+    let last_row = t.lines().position(|l| l.contains("Telemetry text")).unwrap();
     assert_eq!(
         note_at,
         last_row + 2,
@@ -300,15 +300,15 @@ fn a_long_list_scrolls_to_keep_the_selected_row_and_the_note_visible() {
     let mut a = view(Config::default_toml());
     let t = render_to_text(&a, 100, 20);
     assert!(t.contains("Planning") && t.contains(PLAN_NOTE), "{t}");
-    assert!(!t.contains("Update check"), "does not fit 14 rows:\n{t}");
+    assert!(!t.contains("Telemetry text"), "does not fit 14 rows:\n{t}");
     a.handle_key(key('G'));
     let t = render_to_text(&a, 100, 20);
-    assert!(row(&t, "Update check").contains('▸'), "{t}");
+    assert!(row(&t, "Telemetry text").contains('▸'), "{t}");
     assert!(t.contains(TICK_NOTE) && !t.contains("Planning  "), "{t}");
     a.handle_key(key('k'));
     let t = render_to_text(&a, 100, 20);
     assert!(
-        row(&t, "Repeat reminder").contains('▸') && t.contains("Update check"),
+        row(&t, "Telemetry ").contains('▸') && t.contains("Telemetry text"),
         "{t}"
     );
     a.handle_key(key('g'));

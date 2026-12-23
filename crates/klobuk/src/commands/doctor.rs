@@ -17,6 +17,7 @@ use crate::cli::Cli;
 use crate::ctx::{Ctx, Private, CONFIG_FILE, FACTORY_DIR};
 use crate::git;
 use crate::output::{AppError, Rendered};
+use crate::telemetry::otlp::{last_sent, process_env, Targets};
 use crate::update_check;
 
 #[derive(Serialize)]
@@ -516,6 +517,57 @@ fn gates_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// Whether telemetry is on, and where each kind goes with the variables of this shell. Only the host
+/// of an address is shown: the address and the headers can hold a key.
+fn telemetry_check(ctx: &Ctx) -> Check {
+    let (ok, detail) = if ctx.config.telemetry.enabled {
+        telemetry_detail(&Targets::from_env(&process_env), last_sent(&ctx.root))
+    } else {
+        (true, "off ([telemetry] enabled = false)".to_string())
+    };
+    Check {
+        name: "telemetry",
+        ok,
+        required: false,
+        detail,
+    }
+}
+
+fn telemetry_detail(targets: &Targets, last: (Option<String>, Option<String>)) -> (bool, String) {
+    let mut sent = Vec::new();
+    let mut off = Vec::new();
+    for (kind, host, at) in [
+        ("logs", &targets.logs, last.0),
+        ("metrics", &targets.metrics, last.1),
+    ] {
+        match host {
+            Some(host) => {
+                let at = at.map_or_else(|| "nothing sent yet".to_string(), |t| format!("last sent {t}"));
+                sent.push(format!("{kind} to {host} ({at})"));
+            }
+            // a kind with a problem is named by it below
+            None if !targets.problems.iter().any(|p| p.starts_with(kind)) => off.push(kind),
+            None => {}
+        }
+    }
+    let mut detail = if sent.is_empty() {
+        "on, but nothing is sent".to_string()
+    } else {
+        format!("on: {}", sent.join(", "))
+    };
+    if sent.is_empty() && targets.problems.is_empty() {
+        detail.push_str(": no OTEL_EXPORTER_OTLP_* variable names an address for logs or metrics");
+    } else if !sent.is_empty() {
+        for kind in off {
+            detail.push_str(&format!("; {kind} are off"));
+        }
+    }
+    for problem in &targets.problems {
+        detail.push_str(&format!("; {problem}"));
+    }
+    (!sent.is_empty() && targets.problems.is_empty(), detail)
+}
+
 pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     let ctx = Ctx::load(cli)?;
     let mut checks = vec![tool("git", "git", &["--version"], true)];
@@ -562,6 +614,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(private_check());
     checks.push(loop_check(&ctx));
     checks.push(keep_awake_check(&ctx));
+    checks.push(telemetry_check(&ctx));
     checks.extend(update_row(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);
     let report = Report { ok, checks };

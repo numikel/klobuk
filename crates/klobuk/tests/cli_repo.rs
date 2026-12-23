@@ -1198,3 +1198,86 @@ fn doctor_says_nothing_about_the_same_release_an_older_one_or_no_answer() {
         assert!(r.path().join("update-check.json").exists(), "the look was made");
     }
 }
+
+#[test]
+fn doctor_says_where_telemetry_goes_and_when_it_last_worked_and_never_the_key() {
+    let r = Repo::initialised();
+    let row = |env: &[(&str, &str)]| {
+        let mut c = r.klobuk();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("OTEL_") {
+                c.env_remove(name);
+            }
+        }
+        let out = c
+            .args(["repo", "doctor", "--json"])
+            .envs(env.iter().copied())
+            .env("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer INVENTED-KEY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!text.contains("INVENTED-KEY"), "{text}");
+        assert_eq!(out.status.code(), Some(0), "telemetry never fails doctor: {text}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let c = check(&v["result"], "telemetry");
+        assert_eq!(c["required"], false);
+        (
+            c["ok"].as_bool().unwrap(),
+            c["detail"].as_str().unwrap().to_string(),
+        )
+    };
+    let address = (
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "http://user:INVENTED-KEY@collector.example:4318/otlp?token=INVENTED-KEY",
+    );
+
+    assert_eq!(
+        row(&[address]),
+        (true, "off ([telemetry] enabled = false)".into())
+    );
+
+    r.set_config("telemetry.enabled", "true");
+    let traces = (
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "http://collector.example:4318/v1/traces",
+    );
+    assert_eq!(
+        row(&[traces]),
+        (
+            false,
+            "on, but nothing is sent: no OTEL_EXPORTER_OTLP_* variable names an address for logs or metrics"
+                .into()
+        )
+    );
+    assert_eq!(
+        row(&[address]),
+        (
+            true,
+            "on: logs to collector.example:4318 (nothing sent yet), metrics to collector.example:4318 (nothing sent yet)"
+                .into()
+        )
+    );
+    std::fs::create_dir_all(r.path().join(".factory/runs")).unwrap();
+    std::fs::write(
+        r.path().join(".factory/runs/telemetry.json"),
+        r#"{"metrics":"2026-01-15T14:03:07Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        row(&[address, ("OTEL_LOGS_EXPORTER", "none")]),
+        (
+            true,
+            "on: metrics to collector.example:4318 (last sent 2026-01-15T14:03:07Z); logs are off".into()
+        )
+    );
+    let (ok, detail) = row(&[address, ("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc")]);
+    assert!(!ok, "{detail}");
+    assert!(
+        detail.ends_with("; logs are not sent: klobuk speaks OTLP over HTTP only, set the protocol to http/protobuf or http/json"),
+        "{detail}"
+    );
+}
