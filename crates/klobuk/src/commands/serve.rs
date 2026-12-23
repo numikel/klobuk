@@ -670,15 +670,24 @@ fn gauges(ctx: &Ctx) -> Result<Gauges, AppError> {
             }
         }
     }
+    let (workers_active, queue_size) =
+        work_counts(runs.iter().map(|r| r.state), queue.iter().map(|m| m.state));
     Ok(Gauges {
-        workers_active: runs.iter().filter(|r| run_is_busy(r.state)).count() as u64,
-        queue_size: queue
-            .iter()
-            .filter(|m| merge_is_busy(m.state) || m.state == MergeState::Reviewing)
-            .count() as u64,
+        workers_active,
+        queue_size,
         waiting_for_owner: owner_waits(ctx)?.len() as u64,
         limits,
     })
+}
+
+/// The workers at work (reviewers included) and the items of the merge queue on their way: an item
+/// that failed, is blocked or is done waits for nobody's turn.
+fn work_counts(runs: impl Iterator<Item = RunState>, queue: impl Iterator<Item = MergeState>) -> (u64, u64) {
+    let workers = runs.filter(|s| run_is_busy(*s)).count();
+    let queued = queue
+        .filter(|s| merge_is_busy(*s) || *s == MergeState::Reviewing)
+        .count();
+    (workers as u64, queued as u64)
 }
 
 /// What a tick report says that no event does: the JSON output has the events in its place.
