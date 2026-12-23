@@ -680,17 +680,24 @@ fn lacks_colon(part: &str) -> bool {
         && (part.starts_with(|c: char| c.is_alphabetic()) || range(part).is_some())
 }
 
-/// Whether `command` ends inside quotes, so that the semicolon after it was one of its own.
-fn open_quote(command: &str) -> bool {
-    let mut open = None;
+/// Whether `command` ends inside quotes or brackets, so that the semicolon after it was one of its
+/// own or of a remark behind it.
+fn left_open(command: &str) -> bool {
+    let mut quote = None;
+    let mut depth = 0usize;
     for c in command.chars() {
-        match open {
-            None if c == '\'' || c == '"' => open = Some(c),
-            Some(quote) if quote == c => open = None,
-            _ => {}
+        match quote {
+            Some(open) if open == c => quote = None,
+            Some(_) => {}
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
         }
     }
-    open.is_some()
+    quote.is_some() || depth > 0
 }
 
 /// Cuts a `Ran:` line at its semicolons, but not at one inside a remark among the numbers of an
@@ -731,25 +738,29 @@ type Entry = (Vec<(usize, usize)>, String);
 
 /// The entries of a `Ran:` line, `N[, N]: command` separated by semicolons, and whether some part
 /// that names criteria could not be read. A part without numbers continues the command before it (a
-/// semicolon inside quotes); before the first entry it is a command that settles no criterion.
+/// semicolon inside quotes or a remark); before the first entry it is a command that settles no
+/// criterion.
 fn ran_entries(line: &str) -> (Vec<Entry>, bool) {
     let mut entries: Vec<Entry> = Vec::new();
     let mut unread = false;
+    // the commands before the first entry
+    let mut loose = String::new();
     for part in entry_parts(line) {
+        let inside = left_open(entries.last().map_or(&loose, |(_, cmd)| cmd));
         if let Some((head, cmd)) = split_entry(part).filter(|(head, _)| names_criteria(head)) {
             let list = read_list(head);
-            unread |= list.bad;
             let numbers = list.numbers();
+            // inside a remark `2 skipped: flaky` is no entry
+            unread |= list.bad && !(inside && numbers.is_empty());
             if !numbers.is_empty() {
                 entries.push((numbers, cmd.trim_start().to_string()));
                 continue;
             }
         }
-        unread |= lacks_colon(part) && !entries.last().is_some_and(|(_, cmd)| open_quote(cmd));
-        if let Some((_, cmd)) = entries.last_mut() {
-            cmd.push(';');
-            cmd.push_str(part);
-        }
+        unread |= !inside && lacks_colon(part);
+        let command = entries.last_mut().map_or(&mut loose, |(_, cmd)| cmd);
+        command.push(';');
+        command.push_str(part);
     }
     (entries, unread)
 }
@@ -1517,6 +1528,27 @@ mod tests {
             parse_checks(body, 3)[&1].detail.as_deref(),
             Some("git grep 'a; 2 b'")
         );
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_remark_after_a_command_is_not_a_missing_colon() {
+        for line in [
+            "Ran: 1: cargo test (3 passed; 2 skipped)",
+            "Ran: 1: cargo test (3 passed; 2 skipped: flaky)",
+            "Ran: cargo build (ok; 2 warnings); 1: cargo test (3 passed; 2, 3 skipped)",
+            "Ran: git log (short; 2 commits); 1: cargo test",
+        ] {
+            let body = format!("approve\n{line}");
+            assert!(unread_lines(&body, 3).is_empty(), "{line}");
+            assert_eq!(
+                parse_checks(&body, 3).into_keys().collect::<Vec<_>>(),
+                [1],
+                "{line}"
+            );
+        }
+        // the remark is closed: the colon is missing again
+        let line = "Ran: 1: cargo test (3 passed); 2, 3 cargo build";
+        assert_eq!(unread_lines(&format!("approve\n{line}"), 3), [line]);
     }
 
     /// Under `changes:` such a line is a finding: it goes to the author and ticks nothing.
