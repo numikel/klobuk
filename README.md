@@ -47,7 +47,7 @@ never run a planner, or plan with `klobuk` and merge by hand.
 
 You need:
 
-- Rust 1.85 or newer (`cargo`), git 2.40 or newer.
+- Rust 1.89 or newer (`cargo`), git 2.40 or newer.
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) on `PATH` (`claude --version`).
 - [Herdr](https://herdr.dev) 0.9.5 (protocol 22) with its server running (`herdr status`). Workers
   are Herdr workspaces, so you can watch and talk to them.

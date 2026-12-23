@@ -9,7 +9,7 @@ license = "Apache-2.0"
 repository = "https://github.com/numikel/klobuk"
 homepage = "https://klobuk.michalsk.pl/"
 keywords = ["claude-code", "ai-agents", "git-worktree", "automation", "orchestration"]
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 # Release bump: change `version` here and in [workspace.package]; crates inherit both.
@@ -31,7 +31,7 @@ globset = "0.4.22"
 caseless = "0.2.2"
 unicode-normalization = "0.1.26"
 uuid = { version = "1.29.3", features = ["v4"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 clap = { version = "4.6.10", features = ["derive"] }
 ratatui = "0.30"
 
