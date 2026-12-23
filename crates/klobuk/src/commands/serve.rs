@@ -34,8 +34,8 @@
 //! `klobuk tui --serve` and the TUI's start key.
 //!
 //! With `[serve] keep_awake` the loop holds off sleep (see `keep_awake`) while an agent, a gate or a review
-//! works, and through a pause for the 5-hour window that keeps work waiting; judged after every tick and
-//! around every worker start. `--once` holds nothing.
+//! works and while the loop has a move of its own to make, in its next tick or when a pause for the 5-hour
+//! window ends; judged after every tick and around every worker start. `--once` holds nothing.
 //!
 //! The config is re-read at the start of every tick (see `ConfigWatch`), so edits take effect
 //! without restarting the loop. Tick reports and the summary carry `questions_waiting`: the
@@ -68,7 +68,7 @@ use serde_json::json;
 
 use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
-use crate::keep_awake::{self, agent_at_work, goes_on_after_reset, should_hold, KeepAwake, Load};
+use crate::keep_awake::{self, agent_at_work, loop_goes_on, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
 use crate::usage_probe::Probe;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
@@ -216,12 +216,34 @@ fn owner_waits(ctx: &Ctx) -> Result<Vec<OwnerWait>, AppError> {
         .collect())
 }
 
-/// Whether a task waits to be started when the pause in force ends, soon and by itself.
-fn ready_for_reset(ctx: &Ctx, dispatch: bool) -> Result<bool, AppError> {
-    // the plan shells out to git, so it is asked for only during such a pause
+/// Whether the loop itself has a move to make, in its next tick or when a pause for the 5-hour window
+/// ends: what holds sleep off while no agent and no gate works. Not what waits for the owner or GitHub.
+/// `merged` says that the tick just merged: what that unblocks is promoted and started by the next one.
+fn next_tick_work(ctx: &Ctx, dispatch: bool, merged: bool) -> Result<bool, AppError> {
+    if dispatch && merged {
+        return Ok(true);
+    }
+    let pause = ctx.brake().pause();
+    if !loop_goes_on(pause) {
+        return Ok(false);
+    }
+    for item in ctx.store.merge_queue()? {
+        if merge::loop_owes(ctx, &item)? {
+            return Ok(true);
+        }
+    }
+    if !finished_again(&ctx.store)?.is_empty() {
+        return Ok(true);
+    }
+    for run in ctx.store.runs(None, true)? {
+        if answer_on_its_way(&ctx.store, &run)? {
+            return Ok(true);
+        }
+    }
+    // the plan shells out to git, so it is asked for last
     Ok(dispatch
-        && goes_on_after_reset(ctx.brake().pause())
-        && !super::run::current_plan(ctx)?.slots.is_empty())
+        && !super::run::current_plan(ctx)?.slots.is_empty()
+        && (pause.is_some() || ctx.may_start_session()?))
 }
 
 /// The agents at work: the runs that keep the computer awake with `[serve] keep_awake`.
@@ -235,11 +257,11 @@ fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
     let pause = ctx.brake().pause();
     let mut agents = 0;
     for run in ctx.store.runs(None, true)? {
-        let limit = worker::limit_stop(ctx, &run)?;
         agents += usize::from(agent_at_work(
             run.state,
             waiting.contains(&run.issue_id),
-            limit,
+            worker::limit_stop(ctx, &run)?,
+            worker::waits_to_be_sent(ctx, &run)?,
             pause,
         ));
     }
@@ -247,25 +269,32 @@ fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
 }
 
 /// Whether sleep is to be held off with this much work, by the config and the power source.
-fn holds_sleep_off(ctx: &Ctx, gate_running: bool, agents: usize, ready_for_reset: bool) -> bool {
+fn holds_sleep_off(ctx: &Ctx, gate_running: bool, agents: usize, loop_has_next: bool) -> bool {
     should_hold(&Load {
         enabled: ctx.config.serve.keep_awake,
         on_battery: keep_awake::on_battery(),
         gate_running,
         agents_at_work: agents,
-        ready_for_reset,
+        loop_has_next,
     })
 }
 
 /// Takes or releases the request from what the store and the gate slot say now. A store that cannot be
 /// read leaves it as it is.
-fn follow_keep_awake(ctx: &Ctx, awake: &mut KeepAwake, gate_running: bool, dispatch: bool) {
+fn follow_keep_awake(ctx: &Ctx, awake: &mut KeepAwake, gate_running: bool, dispatch: bool, merged: bool) {
     if !ctx.config.serve.keep_awake {
         awake.set(false);
         return;
     }
-    match agents_at_work(ctx).and_then(|agents| Ok((agents, ready_for_reset(ctx, dispatch)?))) {
-        Ok((agents, ready)) => awake.set(holds_sleep_off(ctx, gate_running, agents, ready)),
+    let work = || -> Result<(bool, usize, bool), AppError> {
+        Ok((
+            gate_running || merge::main_check_owed(ctx)?,
+            agents_at_work(ctx)?,
+            next_tick_work(ctx, dispatch, merged)?,
+        ))
+    };
+    match work() {
+        Ok((gate, agents, next)) => awake.set(holds_sleep_off(ctx, gate, agents, next)),
         Err(e) => eprintln!("klobuk serve: keep_awake: {}", e.message),
     }
 }
@@ -1312,8 +1341,10 @@ fn serve_loop(
             },
             &halted,
         );
+        let mut merged = false;
         let tick_ok = match ticked {
             Ok(t) => {
+                merged = t.merge.items.iter().any(|m| m.state == MergeState::Merged);
                 hb.set_paused(t.paused.as_deref());
                 let pause_changed = t.paused.is_some() != was_paused;
                 was_paused = t.paused.is_some();
@@ -1345,7 +1376,7 @@ fn serve_loop(
             }
         };
         hb.beat(ticks);
-        follow_keep_awake(ctx, &mut awake, gate.is_busy(), a.dispatch);
+        follow_keep_awake(ctx, &mut awake, gate.is_busy(), a.dispatch, merged);
         if a.until_done {
             let assessment = assess(ctx, a.dispatch, gate)?;
             if let Some(reason) = decide(
@@ -1551,9 +1582,9 @@ mod tests {
         assert_eq!(agents_at_work(&ctx).unwrap(), 0);
     }
 
-    /// A task that only the 5-hour window holds back is started after the reset, so the loop must be awake.
+    /// A ready task is started by the next tick, or by the one after the 5-hour window reset.
     #[test]
-    fn a_task_waits_for_the_reset_only_in_a_five_hour_pause_of_a_dispatching_loop() {
+    fn a_ready_task_is_work_for_a_dispatching_loop_in_a_five_hour_pause_too() {
         use klobuk_core::limits::{Reading, Source, Window, WindowKind};
         use klobuk_core::{NewIssue, LANE_HUMAN};
         let dir = tempfile::Builder::new()
@@ -1583,7 +1614,10 @@ mod tests {
             lane: LANE_HUMAN.into(),
             limits_file: None,
         };
-        assert!(!ready_for_reset(&ctx, true).unwrap(), "nothing holds it back");
+        assert!(
+            next_tick_work(&ctx, true, false).unwrap(),
+            "the next tick starts it"
+        );
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let path = dir.path().join("limits.json");
         let mut used_up = Reading::default();
@@ -1598,8 +1632,48 @@ mod tests {
         );
         crate::ctx::record_limits(&path, used_up).unwrap();
         ctx.limits_file = Some(LimitsFile { path, probe: None });
-        assert!(ready_for_reset(&ctx, true).unwrap());
-        assert!(!ready_for_reset(&ctx, false).unwrap(), "it never starts a worker");
+        assert!(next_tick_work(&ctx, true, false).unwrap());
+        assert!(
+            !next_tick_work(&ctx, false, false).unwrap(),
+            "it never starts a worker"
+        );
+    }
+
+    /// What a merge frees starts only in the next tick, and a queued item goes on by itself.
+    #[test]
+    fn the_loop_has_work_for_its_next_tick_after_a_merge_and_with_a_queued_item() {
+        use klobuk_core::{MergePatch, NewIssue, LANE_HUMAN};
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let issue = store
+            .create_issue(&NewIssue {
+                title: "add greeting".into(),
+                status: klobuk_core::Status::InReview,
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            config: klobuk_core::Config::default(),
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        };
+        assert!(!next_tick_work(&ctx, false, false).unwrap());
+        assert!(next_tick_work(&ctx, true, true).unwrap(), "just merged");
+        assert!(!next_tick_work(&ctx, false, true).unwrap(), "it starts nothing");
+        let item = ctx.store.enqueue_merge(&issue.id, None, "feat/asf-1").unwrap();
+        assert!(next_tick_work(&ctx, false, false).unwrap(), "queued");
+        let patch = MergePatch {
+            state: Some(MergeState::PrOpen),
+            ..MergePatch::default()
+        };
+        ctx.store.update_merge(item.id, &patch).unwrap();
+        assert!(!next_tick_work(&ctx, false, false).unwrap(), "waits on GitHub");
     }
 
     /// The next tick starts another reviewer by itself: the loop is not stuck.

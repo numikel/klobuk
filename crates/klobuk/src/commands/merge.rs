@@ -1808,6 +1808,34 @@ fn waits_for_reviewer(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
     Ok(approved_patch(ctx, item)?.is_none())
 }
 
+/// Whether the next move on `item` is the loop's own, now or once a pause for the usage limits ends.
+/// Not while a reviewer is at work (that is the run's), for an item parked behind a dirty main (the
+/// owner's) or for an open pull request (GitHub's).
+pub(crate) fn loop_owes(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
+    // during a pause `waits_for_reviewer` says yes because of the pause itself
+    let reviewer_free =
+        || Ok::<_, AppError>(ctx.brake().pause().is_some() || !waits_for_reviewer(ctx, item)?);
+    match item.state {
+        MergeState::Queued => reviewer_free(),
+        MergeState::Reviewing => {
+            if item
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(PARKED_ERROR))
+            {
+                return Ok(false);
+            }
+            // what `poll_review` does next: read a verdict, or start the reviewer that is owed
+            let round = review_round(ctx, &item.issue_id)?;
+            let unread = verdicts(ctx, &item.issue_id)?
+                .iter()
+                .any(|(c, _)| c.id > round.boundary);
+            Ok(round.skipped || unread || round.start_failed && reviewer_free()?)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Review rounds of `id` that ended in `changes`.
 fn changes_rounds(ctx: &Ctx, id: &IssueId) -> Result<usize, AppError> {
     Ok(verdicts(ctx, id)?
@@ -2883,6 +2911,119 @@ mod tests {
             enqueued_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    /// An item in `state` of an in-review issue, in a store of its own.
+    fn queued_item(state: MergeState) -> (tempfile::TempDir, Ctx, MergeItem) {
+        let dir = tempfile::Builder::new().prefix("klobuk-mq-").tempdir().unwrap();
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let issue = store
+            .create_issue(&klobuk_core::NewIssue {
+                title: "add greeting".into(),
+                status: Status::InReview,
+                ..klobuk_core::NewIssue::default()
+            })
+            .unwrap();
+        let item = store.enqueue_merge(&issue.id, None, "feat/asf-1").unwrap();
+        let ctx = Ctx {
+            root: dir.path().to_path_buf(),
+            config: klobuk_core::Config::default(),
+            store,
+            lane: LANE_ORCHESTRATOR.into(),
+            limits_file: None,
+        };
+        let item = set(
+            &ctx,
+            item.id,
+            MergePatch {
+                state: Some(state),
+                ..MergePatch::default()
+            },
+        )
+        .unwrap();
+        (dir, ctx, item)
+    }
+
+    fn review_event(ctx: &Ctx, item: &MergeItem, kind: &str) {
+        ctx.store
+            .append_event(&NewEvent {
+                kind: kind.into(),
+                issue_id: Some(item.issue_id.clone()),
+                run_id: None,
+                actor: None,
+                payload: serde_json::json!({ "after_comment": 0, "round": 1 }),
+            })
+            .unwrap();
+    }
+
+    fn review_issue(ctx: &Ctx, item: &MergeItem) -> IssueId {
+        ctx.store
+            .create_issue(&klobuk_core::NewIssue {
+                title: "review".into(),
+                kind: IssueType::Review,
+                parent_id: Some(item.issue_id.clone()),
+                ..klobuk_core::NewIssue::default()
+            })
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn the_loop_owes_a_move_on_a_queued_item_but_not_on_a_pull_request() {
+        for (state, owes) in [
+            (MergeState::Queued, true),
+            (MergeState::PrOpen, false),
+            (MergeState::Failed, false),
+        ] {
+            let (_dir, ctx, item) = queued_item(state);
+            assert_eq!(loop_owes(&ctx, &item).unwrap(), owes, "{state}");
+        }
+    }
+
+    #[test]
+    fn the_loop_owes_a_reviewer_that_was_held_back_or_did_not_start() {
+        for kind in [REVIEW_HELD, REVIEW_START_FAILED] {
+            let (_dir, ctx, item) = queued_item(MergeState::Reviewing);
+            review_event(&ctx, &item, kind);
+            assert!(loop_owes(&ctx, &item).unwrap(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_loop_owes_nothing_while_a_reviewer_runs_until_its_verdict_is_there() {
+        let (_dir, ctx, item) = queued_item(MergeState::Reviewing);
+        review_event(&ctx, &item, REVIEW_STARTED);
+        let review = review_issue(&ctx, &item);
+        assert!(!loop_owes(&ctx, &item).unwrap());
+        // a verdict that a pause leaves unsent: its reviewer is closed by then
+        ctx.store
+            .add_comment(&NewComment {
+                issue_id: item.issue_id.clone(),
+                author: format!("agent:{review}"),
+                kind: CommentType::Decision,
+                to_lane: LANE_ALL.into(),
+                body: "changes:\n- rename it".into(),
+                reply_to: None,
+            })
+            .unwrap();
+        assert!(loop_owes(&ctx, &item).unwrap());
+    }
+
+    #[test]
+    fn the_loop_owes_nothing_on_an_item_parked_for_the_owner() {
+        let (_dir, ctx, item) = queued_item(MergeState::Reviewing);
+        review_event(&ctx, &item, REVIEW_SKIPPED);
+        let parked = set(
+            &ctx,
+            item.id,
+            MergePatch {
+                last_error: Some(Some(format!("{PARKED_ERROR}a.txt"))),
+                ..MergePatch::default()
+            },
+        )
+        .unwrap();
+        assert!(!loop_owes(&ctx, &parked).unwrap());
     }
 
     fn event(seq: u64, kind: &str, issue: u32) -> Event {

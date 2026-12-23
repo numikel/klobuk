@@ -2128,6 +2128,9 @@ const LIMIT_GRACE_S: i64 = 600;
 /// Event for an agent whose turn ended on a usage-limit message. Its payload has the `window`, the
 /// `message` as printed, the run's `tool_calls` and `resume_at`, when the continue message is due.
 const LIMIT_PAUSED: &str = "run.limit_paused";
+/// A turn that ended on an API error while the loop was paused: it waits to be sent again. Not named
+/// `run.api_*`, whose events count the back-off.
+const TURN_HELD: &str = "run.turn_held";
 
 /// Event for the continue message sent after such a pause (`message`, `tool_calls`).
 const LIMIT_CONTINUED: &str = "run.limit_continued";
@@ -2137,6 +2140,23 @@ struct LimitEnding {
     window: WindowKind,
     line: String,
     input: String,
+}
+
+/// Whether `run` sits until the loop sends it something it holds back: a fix, the prompt to go on in a
+/// reopened session, or the turn that ended on an API error.
+pub(crate) fn waits_to_be_sent(ctx: &Ctx, run: &Run) -> Result<bool, AppError> {
+    let worker = Worker::new(ctx)?;
+    if worker.held_prompt(run)?.is_some() || worker.go_on_due(run)? {
+        return Ok(true);
+    }
+    Ok(
+        events_of(ctx, &run.issue_id, &[API_ERROR, API_RESEND, TURN_HELD])?
+            .iter()
+            .rev()
+            .find(|e| e.run_id.as_deref() == Some(run.id.as_str()))
+            .filter(|e| e.payload["tool_calls"].as_i64() == Some(run.tool_calls))
+            .is_some_and(|e| e.payload["gave_up"].as_bool() != Some(true)),
+    )
 }
 
 /// The usage window `run` stands at: the limit ended its turn, and it has made no tool call and got no
@@ -5361,6 +5381,10 @@ impl<'a> Worker<'a> {
         };
         // nothing is sent while the loop is paused for the usage limits, and no resend is counted
         if self.ctx.pause().is_some() {
+            let noted = self.ctx.store.last_run_event(&run.id, TURN_HELD)?;
+            if noted.is_none_or(|e| e.payload["tool_calls"].as_i64() != Some(run.tool_calls)) {
+                self.run_event(TURN_HELD, run, json!({ "tool_calls": run.tool_calls }))?;
+            }
             return Ok(None);
         }
         let events = events_of(self.ctx, &run.issue_id, &[API_ERROR, API_RESEND])?;
@@ -7557,6 +7581,56 @@ mod tests {
             run.tool_calls += 1;
             assert_eq!(limit_stop(&fx.ctx, &run).unwrap(), None, "it went on");
         }
+    }
+
+    #[test]
+    fn a_fix_held_by_a_pause_waits_to_be_sent() {
+        let mut fx = fixture();
+        parked(&fx, "idle");
+        assert!(!waits_to_be_sent(&fx.ctx, &now_run(&fx)).unwrap());
+        // verified when the gate failed: the run a send-back reopens
+        let verifying = RunPatch {
+            state: Some(RunState::Verifying),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&fx.run.id, &verifying).unwrap();
+        pause(&mut fx);
+        let failure = Failure {
+            fix: Fix::Gate,
+            headline: "the gate `fmt` failed".into(),
+            evidence: "diff".into(),
+        };
+        worker(&fx)
+            .send_back_fix(&fx.issue.id, &failure)
+            .unwrap()
+            .unwrap();
+        assert_eq!(now_run(&fx).state, RunState::Working);
+        assert!(waits_to_be_sent(&fx.ctx, &now_run(&fx)).unwrap());
+
+        fx.ctx.limits_file = None;
+        agent_is(&fx, "idle");
+        tick_watch(&fx);
+        assert!(!waits_to_be_sent(&fx.ctx, &now_run(&fx)).unwrap(), "sent");
+    }
+
+    #[test]
+    fn a_turn_that_ended_on_an_api_error_during_a_pause_waits_to_be_sent() {
+        let mut fx = fixture();
+        parked(&fx, "idle");
+        turn_ended(&fx, false);
+        shows(&fx, "idle", &pane_after("API Error: Request timed out.", ""));
+        pause(&mut fx);
+        tick_watch(&fx);
+        tick_watch(&fx);
+        assert_eq!(
+            prompts(&fx),
+            Vec::<String>::new(),
+            "nothing is sent during a pause"
+        );
+        let mut run = now_run(&fx);
+        assert!(waits_to_be_sent(&fx.ctx, &run).unwrap());
+        run.tool_calls += 1;
+        assert!(!waits_to_be_sent(&fx.ctx, &run).unwrap(), "it went on");
     }
 
     #[test]
