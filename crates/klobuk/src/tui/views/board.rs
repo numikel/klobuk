@@ -872,7 +872,8 @@ fn retarget(snap: &Snapshot, state: &mut State) {
 
 pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    frame.render_widget(Paragraph::new(counts_line(snap, state, theme)), top);
+    let line = counts_line(snap, state, theme, top.width as usize);
+    frame.render_widget(Paragraph::new(line), top);
     match state.layout {
         BoardLayout::Epics => render_epics(frame, rest, snap, state, theme),
         BoardLayout::Kanban => render_kanban(frame, rest, snap, state, theme),
@@ -916,16 +917,43 @@ fn render_kanban(frame: &mut Frame, rest: Rect, snap: &Snapshot, state: &State, 
     }
 }
 
-/// `area` cut into one rectangle per column, a blank column between them; the remainder goes to the
-/// leftmost columns.
-fn column_rects(area: Rect) -> Vec<Rect> {
-    let n = COLUMNS.len() as u16;
-    let usable = area.width.saturating_sub(n - 1);
-    let (each, extra) = (usable / n, usable % n);
+/// The widths of the columns, `usable` cells in all, given what each heading needs: every column gets
+/// its heading and the rest is shared so that they are as equal as they can be. When the headings do
+/// not all fit, the widest ones are narrowed to a common width. The remainder goes leftmost.
+fn column_widths(usable: usize, needs: &[usize]) -> Vec<usize> {
+    let fits = needs.iter().sum::<usize>() <= usable;
+    let at = |level: usize| -> Vec<usize> {
+        needs
+            .iter()
+            .map(|&need| if fits { need.max(level) } else { need.min(level) })
+            .collect()
+    };
+    let level = (0..=usable)
+        .rev()
+        .find(|&level| at(level).iter().sum::<usize>() <= usable)
+        .unwrap_or(0);
+    let mut widths = at(level);
+    let mut extra = usable - widths.iter().sum::<usize>().min(usable);
+    for (width, &need) in widths.iter_mut().zip(needs) {
+        // only the columns the level holds back can take one more cell
+        let held = if fits { need <= level } else { need > level };
+        if extra > 0 && held {
+            *width += 1;
+            extra -= 1;
+        }
+    }
+    widths
+}
+
+/// `area` cut into one rectangle per column, a blank column between them.
+fn column_rects(area: Rect, needs: &[usize]) -> Vec<Rect> {
+    let gaps = needs.len().saturating_sub(1);
+    let usable = (area.width as usize).saturating_sub(gaps);
     let mut x = area.x;
-    (0..n)
-        .map(|c| {
-            let width = each + u16::from(c < extra);
+    column_widths(usable, needs)
+        .into_iter()
+        .map(|width| {
+            let width = width as u16;
             let rect = Rect::new(x, area.y, width, area.height);
             x += width + 1;
             rect
@@ -933,14 +961,14 @@ fn column_rects(area: Rect) -> Vec<Rect> {
         .collect()
 }
 
-/// `in-progress 3` when it fits, else the status alone (cut with `…` when even that does not fit).
+/// `in-progress 3` when it fits, else the status cut with `…` in front of the whole number.
 fn column_title(status: Status, count: usize, width: usize) -> String {
     let full = format!("{status} {count}");
     if text_width(&full) <= width {
-        full
-    } else {
-        trunc(&status.to_string(), width)
+        return full;
     }
+    let name = width.saturating_sub(text_width(&count.to_string()) + 1);
+    format!("{} {count}", trunc(&status.to_string(), name))
 }
 
 fn render_columns(
@@ -952,7 +980,12 @@ fn render_columns(
     theme: &Theme,
 ) {
     let cursor = kanban.cursor(state);
-    for (c, rect) in column_rects(area).into_iter().enumerate() {
+    let needs: Vec<usize> = COLUMNS
+        .iter()
+        .zip(&kanban.tasks)
+        .map(|(status, count)| text_width(&format!("{status} {count}")))
+        .collect();
+    for (c, rect) in column_rects(area, &needs).into_iter().enumerate() {
         let width = rect.width as usize;
         let title = column_title(COLUMNS[c], kanban.tasks[c], width);
         let mut header = Line::styled(fit(&title, width), theme.bold());
@@ -1079,8 +1112,8 @@ fn card_lines(
 /// The first line, then `     / filter`. The epic list counts the tasks per status (`blocked` and
 /// `in-review` only when not zero) and adds the reviews; the kanban, whose column headings count the
 /// tasks, names the reviews per status. Epics are headers and not counted; the line does not follow the
-/// filter.
-fn counts_line(snap: &Snapshot, state: &State, theme: &Theme) -> Line<'static> {
+/// filter. The filter part is never shortened for the counts (see [`fit_counts`]).
+fn counts_line(snap: &Snapshot, state: &State, theme: &Theme, width: usize) -> Line<'static> {
     let counted = |kind: IssueType, st: Status| {
         snap.issues
             .iter()
@@ -1088,36 +1121,7 @@ fn counts_line(snap: &Snapshot, state: &State, theme: &Theme) -> Line<'static> {
             .count()
     };
     let shown = Status::ALL.iter().copied().filter(|st| *st != Status::Cancelled);
-    let parts: Vec<String> = match state.layout {
-        BoardLayout::Epics => {
-            let mut parts: Vec<String> = shown
-                .clone()
-                .filter_map(|st| {
-                    let n = counted(IssueType::Task, st);
-                    (n > 0 || !matches!(st, Status::Blocked | Status::InReview)).then(|| format!("{st} {n}"))
-                })
-                .collect();
-            let reviews: usize = shown.map(|st| counted(IssueType::Review, st)).sum();
-            if reviews > 0 {
-                parts.push(format!("reviews {reviews}"));
-            }
-            parts
-        }
-        BoardLayout::Kanban => shown
-            .filter_map(|st| {
-                let n = counted(IssueType::Review, st);
-                (n > 0).then(|| format!("{n} {st}"))
-            })
-            .collect(),
-    };
-    let text = parts.join(" · ");
-    let lead = match state.layout {
-        BoardLayout::Epics => format!(" {text}     "),
-        BoardLayout::Kanban if text.is_empty() => " ".into(),
-        BoardLayout::Kanban => format!(" reviews: {text}     "),
-    };
-    let mut spans = vec![Span::raw(lead)];
-    spans.push(Span::styled("/", theme.key()));
+    let mut spans = vec![Span::styled("/", theme.key())];
     if state.typing {
         spans.push(Span::raw(format!(" {}▏", state.filter)));
     } else if state.filter.trim().is_empty() {
@@ -1126,7 +1130,62 @@ fn counts_line(snap: &Snapshot, state: &State, theme: &Theme) -> Line<'static> {
         spans.push(Span::raw(format!(" {}", state.filter)));
         spans.push(Span::styled("  Esc clears", theme.dim()));
     }
+    let room = width.saturating_sub(spans.iter().map(|s| text_width(&s.content)).sum());
+    let lead = match state.layout {
+        BoardLayout::Epics => {
+            let counts: Vec<(usize, String)> = shown
+                .clone()
+                .filter_map(|st| {
+                    let n = counted(IssueType::Task, st);
+                    (n > 0 || !matches!(st, Status::Blocked | Status::InReview))
+                        .then(|| (n, format!("{st} {n}")))
+                })
+                .collect();
+            let reviews: usize = shown.map(|st| counted(IssueType::Review, st)).sum();
+            let reviews = (reviews > 0).then(|| format!("reviews {reviews}"));
+            fit_counts("", &counts, reviews.as_deref(), room)
+        }
+        BoardLayout::Kanban => {
+            let counts: Vec<(usize, String)> = shown
+                .filter_map(|st| {
+                    let n = counted(IssueType::Review, st);
+                    (n > 0).then(|| (n, format!("{n} {st}")))
+                })
+                .collect();
+            fit_counts("reviews: ", &counts, None, room)
+        }
+    };
+    spans.insert(0, Span::raw(lead));
     Line::from(spans)
+}
+
+/// What stands in front of the filter hint, `room` columns at most: `label`, the counts and `last`. When
+/// that is too long the gap shrinks to one blank and the zero counts go; still too long, the counts are
+/// cut with `…` and `last` stays whole.
+fn fit_counts(label: &str, counts: &[(usize, String)], last: Option<&str>, room: usize) -> String {
+    if counts.is_empty() && last.is_none() {
+        return " ".into();
+    }
+    let join = |zeros: bool, last: Option<&str>| {
+        counts
+            .iter()
+            .filter(|(n, _)| zeros || *n > 0)
+            .map(|(_, text)| text.as_str())
+            .chain(last)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let full = format!(" {label}{}     ", join(true, last));
+    if text_width(&full) <= room {
+        return full;
+    }
+    let short = format!(" {label}{} ", join(false, last));
+    if text_width(&short) <= room {
+        return short;
+    }
+    let tail = last.map_or_else(String::new, |l| format!(" · {l}"));
+    let cut = room.saturating_sub(text_width(label) + text_width(&tail) + 2);
+    format!(" {label}{}{tail} ", trunc(&join(false, None), cut))
 }
 
 fn bar_cells(g: &EpicGroup<'_>) -> usize {

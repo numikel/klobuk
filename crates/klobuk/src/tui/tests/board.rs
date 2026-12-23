@@ -244,14 +244,15 @@ fn with_reviews() -> Snapshot {
 
 #[test]
 fn the_epic_list_counts_tasks_per_status_and_the_reviews_after_them() {
-    for width in [100, 120] {
+    for width in [80, 100, 120] {
         let t = render_to_text(&board_app(with_reviews()), width, 30);
         let line = line_with(&t, "/ filter");
-        assert_eq!(
-            line.trim(),
-            "backlog 0 · ready 0 · in-progress 1 · validating 0 · done 2 · reviews 4     / filter",
-            "{width}:\n{t}"
-        );
+        let want = if width == 80 {
+            "in-progress 1 · done 2 · reviews 4 / filter"
+        } else {
+            "backlog 0 · ready 0 · in-progress 1 · validating 0 · done 2 · reviews 4     / filter"
+        };
+        assert_eq!(line.trim(), want, "{width}:\n{t}");
     }
 }
 
@@ -286,7 +287,7 @@ fn without_any_review_no_review_count_is_shown() {
 fn a_column_heading_counts_tasks_while_every_review_keeps_its_card() {
     let mut a = board_app(with_reviews());
     a.handle_key(key('b'));
-    let t = render_to_text(&a, 160, 40);
+    let t = render_to_text(&a, 120, 40);
     let header = line_with(&t, "backlog 0");
     assert!(
         header.contains("in-progress 1") && header.contains("done 2"),
@@ -307,6 +308,102 @@ fn the_hidden_done_cards_include_reviews_and_the_heading_still_counts_the_tasks(
     a.handle_key(key('b'));
     let t = render_to_text(&a, 120, 30);
     assert!(t.contains("done 4") && t.contains("+3 more"), "{t}");
+}
+
+/// `count` issues of each status; `kind` says whether they are tasks or reviews.
+fn many(counts: &[(Status, usize)], kind: IssueType) -> Vec<Issue> {
+    let base = if kind == IssueType::Review { 5000 } else { 1000 };
+    counts
+        .iter()
+        .flat_map(|&(status, count)| std::iter::repeat_n(status, count))
+        .enumerate()
+        .map(|(n, status)| {
+            let mut i = issue(&format!("asf-{}", base + n), "Invented work", status);
+            i.kind = kind;
+            i
+        })
+        .collect()
+}
+
+/// The statuses in column order, each with its count in the kanban heading.
+fn by_column(counts: [usize; 7]) -> [(Status, usize); 7] {
+    let columns = [
+        Status::Backlog,
+        Status::Ready,
+        Status::InProgress,
+        Status::Blocked,
+        Status::InReview,
+        Status::Validating,
+        Status::Done,
+    ];
+    std::array::from_fn(|c| (columns[c], counts[c]))
+}
+
+#[test]
+fn the_column_headings_keep_their_numbers_and_stay_apart() {
+    // the second set does not fit 80 or 120 columns with full names
+    for counts in [[3, 4, 1, 0, 0, 0, 138], [100, 101, 102, 103, 104, 105, 138]] {
+        let mut a = board_app(desk(many(&by_column(counts), IssueType::Task)));
+        a.handle_key(key('b'));
+        for width in [80, 120, 160] {
+            let t = render_to_text(&a, width, 30);
+            let header = line_with(&t, " 138");
+            // the detail panel starts right after the last column
+            let columns = header.split('┌').next().unwrap_or_default();
+            let words: Vec<&str> = columns.split_whitespace().collect();
+            assert_eq!(words.len(), 14, "{width}: {header:?}");
+            for (c, (status, count)) in by_column(counts).into_iter().enumerate() {
+                let (name, number) = (words[2 * c], words[2 * c + 1]);
+                assert_eq!(number, count.to_string(), "{width}: {header:?}");
+                let full = status.to_string();
+                let cut = name.strip_suffix('…').is_some_and(|n| full.starts_with(n));
+                assert!(name == full || cut, "{width}: {name:?} in {header:?}");
+                if counts[0] == 3 || width == 160 {
+                    assert_eq!(name, full, "{width}: it fits: {header:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The first line of the Board at `width` columns.
+fn first_line_of(a: &App, width: u16) -> String {
+    line_with(&render_to_text(a, width, 30), " / ")
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn a_narrow_first_line_drops_zeros_and_keeps_the_reviews_and_the_filter_hint() {
+    let mut issues = many(&by_column([3, 4, 1, 0, 0, 0, 138]), IssueType::Task);
+    issues.extend(many(&[(Status::Done, 190)], IssueType::Review));
+    let a = board_app(desk(issues));
+    assert_eq!(
+        first_line_of(&a, 120),
+        " backlog 3 · ready 4 · in-progress 1 · validating 0 · done 138 · reviews 190     / filter"
+    );
+    assert_eq!(
+        first_line_of(&a, 80),
+        " backlog 3 · ready 4 · in-progress 1 · done 138 · reviews 190 / filter"
+    );
+}
+
+#[test]
+fn a_first_line_that_is_still_too_long_cuts_the_status_counts_only() {
+    let mut issues = many(&by_column([100, 101, 102, 103, 104, 105, 138]), IssueType::Task);
+    issues.extend(many(&by_column([11, 12, 13, 14, 15, 16, 190]), IssueType::Review));
+    let mut a = board_app(desk(issues));
+    let line = first_line_of(&a, 80);
+    assert!(line.starts_with(" backlog 100 · "), "{line:?}");
+    assert!(line.ends_with("… · reviews 271 / filter"), "{line:?}");
+    a.handle_key(key('b'));
+    let line = first_line_of(&a, 80);
+    assert!(line.starts_with(" reviews: 11 backlog · "), "{line:?}");
+    assert!(line.ends_with("… / filter"), "{line:?}");
+    // a typed filter stays whole as well
+    a.handle_key(key('/'));
+    press(&mut a, &['w', 'o', 'r', 'k']);
+    assert!(first_line_of(&a, 80).ends_with("… / work▏"));
 }
 
 // ---- groups --------------------------------------------------------------------------------------
