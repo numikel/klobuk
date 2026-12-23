@@ -1294,8 +1294,8 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         drain(&mut events, &ctx);
         let t = t?;
         if a.log_format == LogFormat::Json {
-            // the warning above already listed the uncommitted files
-            log_report(&t, false, false);
+            // the warning above already listed the uncommitted files; a pause is news to this one tick
+            log_report(&t, false, true);
             return Rendered::new(&t, "");
         }
         return Rendered::new(&t, text(&t));

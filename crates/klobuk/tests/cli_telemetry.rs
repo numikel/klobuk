@@ -202,3 +202,47 @@ fn other_commands_print_what_they_printed() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.starts_with("error: "), "{stderr}");
 }
+
+#[test]
+fn what_a_tick_of_the_loop_writes_goes_out_before_it_ends() {
+    let r = Repo::initialised();
+    log_lines(&r, &ONCE);
+    r.create_issue("Sweep the yard", &[]);
+    log_lines(&r, &ONCE); // the creation; that tick also made the issue ready
+    r.create_issue("Paint the fence", &[]);
+
+    // without `--dispatch` a ready issue is a dead end, so the loop ends with `stuck` (exit 3)
+    let mut args = UNTIL_DONE.to_vec();
+    args.extend(["--log-format", "json"]);
+    let out = r.klobuk().args(&args).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{stdout}");
+    let at = |part: &str| {
+        let found = stdout.lines().position(|l| l.contains(part));
+        found.unwrap_or_else(|| panic!("no {part}: {stdout}"))
+    };
+    assert!(
+        at("\"kind\":\"issue.status\"") < at("serve stopped: stuck"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Paint the fence"), "a title stays in: {stdout}");
+}
+
+#[test]
+fn a_tick_beside_a_running_loop_leaves_its_position_alone() {
+    let r = Repo::initialised();
+    log_lines(&r, &ONCE);
+    append(&r, "made.up", json!({}));
+
+    let lock = klobuk_store::serve_pulse::acquire_lock(r.path())
+        .unwrap()
+        .expect("nothing else runs here");
+    assert_eq!(kinds(&log_lines(&r, &ONCE)), ["made.up"]);
+    drop(lock);
+
+    assert_eq!(
+        kinds(&log_lines(&r, &ONCE)),
+        ["made.up"],
+        "still new for the output that owns the position"
+    );
+}
