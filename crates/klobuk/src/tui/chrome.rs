@@ -3,7 +3,8 @@
 //! area [`render`] hands it.
 //!
 //! Rows from the top: header, the usage limits or why the loop is paused, tabs, the banner (only while something needs the human and the view is
-//! not the Now view, which lists it itself), a newer release of klobuk (only while one is known), a rule, the view; from the bottom: a rule, then the hints.
+//! not the Now view, which lists it itself), a newer release of klobuk (only while one is known), a rule,
+//! the view; from the bottom: a rule, then the hints.
 
 use std::time::Duration;
 
