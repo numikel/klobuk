@@ -5,6 +5,8 @@ use klobuk_core::{ClaimError, ConfigError, StoreError};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::telemetry;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -143,6 +145,8 @@ pub fn print_ok(json: bool, quiet: bool, r: &Rendered) {
     if json {
         let env = serde_json::json!({ "ok": true, "result": r.json });
         println!("{env}");
+    } else if let Some(format) = telemetry::installed() {
+        telemetry::report(format, quiet, &r.text);
     } else if !quiet && !r.text.is_empty() {
         println!("{}", r.text);
     }
@@ -153,7 +157,7 @@ pub fn print_err(json: bool, e: &AppError) {
         let env = serde_json::json!({ "ok": false, "error": { "code": e.code, "message": e.message } });
         println!("{env}");
     } else {
-        eprintln!("error: {}", e.message);
+        telemetry::error(&format!("error: {}", e.message));
     }
 }
 

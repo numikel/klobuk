@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use klobuk_core::{CommentType, ImportMode, IssueId, IssueType, PlanFormat, Status};
 
+use crate::telemetry::LogFormat;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "klobuk",
@@ -138,6 +140,11 @@ pub struct TuiArgs {
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
+    /// How the loop prints: `text`, each line starting with the time, or `json`, one object per line
+    /// on stdout for every message of the loop and every new event of the store. `json` cannot be
+    /// combined with `--json`.
+    #[arg(long, value_enum, default_value_t = LogFormat::Text)]
+    pub log_format: LogFormat,
     /// Seconds between ticks (>= 1); default `[serve] interval_s` (10).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: Option<u64>,
@@ -161,7 +168,7 @@ pub struct ServeArgs {
     pub exit_when_waiting: bool,
     /// Ask the running loop to stop and return at once. It finishes the step it is in (a gate run is
     /// never cut off), records the reason and exits.
-    #[arg(long, conflicts_with_all = ["interval", "once", "dispatch", "until_done"])]
+    #[arg(long, conflicts_with_all = ["interval", "once", "dispatch", "until_done", "log_format"])]
     pub stop: bool,
     /// With --stop: why the loop stops, as the TUI and `repo doctor` show it.
     #[arg(long, requires = "stop", value_name = "TEXT")]

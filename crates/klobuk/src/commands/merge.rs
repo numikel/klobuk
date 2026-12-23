@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::cli::{Cli, MergeCmd};
 use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
+use crate::telemetry::{self, Level};
 use crate::worker::{
     close_run_workspaces, cut_output, events_of, gate_note, is_environmental, klobuk_cmd, recheck,
     record_validation, rerun_payload, stop_reason, Failure, Finished, Fix, GateMode, GateSlot, Job, MainJob,
@@ -1312,7 +1313,9 @@ fn file_flaky_issues(ctx: &Ctx, item: &MergeItem, gate: &str, tests: &[ForeignTe
     let existing = match ctx.store.list_issues(&IssueFilter::default()) {
         Ok(list) => list,
         Err(e) => {
-            eprintln!("klobuk merge: cannot look for open flaky-test issues: {e}");
+            telemetry::warn(&format!(
+                "klobuk merge: cannot look for open flaky-test issues: {e}"
+            ));
             return;
         }
     };
@@ -1343,7 +1346,10 @@ fn file_flaky_issues(ctx: &Ctx, item: &MergeItem, gate: &str, tests: &[ForeignTe
             ..NewIssue::default()
         });
         if let Err(e) = filed {
-            eprintln!("klobuk merge: cannot file the flaky test {}: {e}", t.name);
+            telemetry::warn(&format!(
+                "klobuk merge: cannot file the flaky test {}: {e}",
+                t.name
+            ));
         }
     }
 }
@@ -1487,7 +1493,8 @@ fn park(ctx: &Ctx, item: &MergeItem, files: &[String]) -> Result<MergeItem, AppE
     if current.state == MergeState::Reviewing && current.last_error.as_ref() == Some(&error) {
         return Ok(current);
     }
-    eprintln!("klobuk merge: {} is {error}", item.issue_id);
+    let text = format!("klobuk merge: {} is {error}", item.issue_id);
+    telemetry::message(Level::Error, Some(&item.issue_id), item.run_id.as_deref(), &text);
     let updated = set(
         ctx,
         item.id,

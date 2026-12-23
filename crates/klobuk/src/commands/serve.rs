@@ -70,6 +70,7 @@ use crate::cli::{Cli, ServeArgs};
 use crate::ctx::{limits_path, local_now, read_limits, ConfigWatch, Ctx, LimitsFile};
 use crate::keep_awake::{self, agent_at_work, loop_goes_on, should_hold, KeepAwake, Load};
 use crate::output::{print_ok, AppError, ErrorCode, Rendered};
+use crate::telemetry::{self, EventLog, Level, LogFormat};
 use crate::update_check;
 use crate::usage_probe::Probe;
 use crate::worker::{self, Finished, GateMode, GateRun, GateSlot, Job, Transition, WatchResult, Worker};
@@ -303,7 +304,7 @@ fn follow_keep_awake(ctx: &Ctx, awake: &mut KeepAwake, gate_running: bool, dispa
     };
     match work() {
         Ok((gate, agents, next)) => awake.set(holds_sleep_off(ctx, gate, agents, next)),
-        Err(e) => eprintln!("klobuk serve: keep_awake: {}", e.message),
+        Err(e) => telemetry::warn(&format!("klobuk serve: keep_awake: {}", e.message)),
     }
 }
 
@@ -633,6 +634,54 @@ fn text(t: &TickReport) -> String {
     s
 }
 
+/// Follows the events for `--log-format json`.
+fn follow_events(ctx: &Ctx, a: &ServeArgs, keep: bool) -> Option<EventLog> {
+    (a.log_format == LogFormat::Json).then(|| EventLog::open(&ctx.store, &ctx.root, keep))
+}
+
+fn drain(events: &mut Option<EventLog>, ctx: &Ctx) {
+    if let Some(log) = events {
+        log.drain(&ctx.store);
+    }
+}
+
+/// What a tick report says that no event does: the JSON output has the events in its place.
+fn log_report(t: &TickReport, checkout_changed: bool, pause_changed: bool) {
+    for e in &t.start_errors {
+        let issue = e["issue"].as_str().and_then(|s| s.parse::<IssueId>().ok());
+        let why = e["message"].as_str().unwrap_or_default();
+        let text = format!("start failed: {why}");
+        telemetry::message(Level::Warn, issue.as_ref(), None, &text);
+    }
+    for r in t.alerts.iter().chain(&t.reminders) {
+        for (what, error) in [("notification", &r.notify_error), ("command", &r.command_error)] {
+            if let Some(e) = error {
+                let text = format!("{what} failed: {e}");
+                telemetry::message(Level::Warn, Some(&r.issue), None, &text);
+            }
+        }
+    }
+    if let Some(line) = &t.limit_notice {
+        telemetry::info(&format!("notified: {line}"));
+    }
+    if let Some(line) = t.paused.as_ref().filter(|_| pause_changed) {
+        telemetry::warn(line);
+    }
+    if let Some(u) = &t.uncommitted {
+        if checkout_changed || !t.blocked_merges.is_empty() {
+            telemetry::warn(&warning_text(u, &t.blocked_merges));
+        }
+    }
+}
+
+/// The waiting notice as one message for each thing the loop waits for.
+fn log_waiting(n: &WaitingNotice) {
+    for w in &n.waiting {
+        let text = format!("waits for you: {}", w.line());
+        telemetry::message(Level::Info, Some(&w.issue), None, &text);
+    }
+}
+
 /// Why `--until-done` stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -913,6 +962,8 @@ struct Heartbeat {
     root: std::path::PathBuf,
     pulse: Pulse,
     warned: bool,
+    /// The events the loop writes out; `None` unless the output is JSON.
+    events: Option<EventLog>,
 }
 
 impl Heartbeat {
@@ -922,6 +973,7 @@ impl Heartbeat {
             root: root.to_path_buf(),
             pulse: Pulse::start(mode, 0, None, &now_rfc3339()),
             warned: false,
+            events: None,
         };
         hb.set_limits(cfg, a);
         hb.pulse.lock = true;
@@ -991,10 +1043,10 @@ impl Heartbeat {
         if let Err(e) = serve_pulse::write(&self.root, &self.pulse) {
             if !self.warned {
                 self.warned = true;
-                eprintln!(
+                telemetry::warn(&format!(
                     "klobuk serve: cannot write the pulse {}: {e}",
                     serve_pulse::pulse_path(&self.root).display()
-                );
+                ));
             }
         }
     }
@@ -1178,7 +1230,7 @@ fn stop_gracefully(
     // from here on only the gate run is work
     awake.set(holds_sleep_off(ctx, gate.is_busy(), 0, false));
     if gate.is_busy() {
-        eprintln!("klobuk serve: stop asked for; the gate run in flight finishes first");
+        telemetry::info("klobuk serve: stop asked for; the gate run in flight finishes first");
         let mut beat = Instant::now();
         let finished = loop {
             if let Some(finished) = gate.take_finished() {
@@ -1194,7 +1246,10 @@ fn stop_gracefully(
         let recorded =
             Worker::new(ctx).and_then(|w| conclude(ctx, &w, finished, &mut Vec::new(), &mut Vec::new()));
         if let Err(e) = recorded {
-            eprintln!("klobuk serve: cannot record the gate run: {}", e.message);
+            telemetry::error(&format!(
+                "klobuk serve: cannot record the gate run: {}",
+                e.message
+            ));
         }
         // reported by the tick that would have followed; there is none
         let _ = merge::take_cleanup();
@@ -1206,6 +1261,15 @@ fn stop_gracefully(
 }
 
 pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
+    if cli.json && a.log_format == LogFormat::Json {
+        return Err(AppError::usage(
+            "--log-format json cannot be combined with --json",
+        ));
+    }
+    // before anything that can say something; `--stop` is a command, not the loop
+    if !a.stop {
+        telemetry::install(a.log_format);
+    }
     let mut ctx = Ctx::load(cli)?;
     if a.stop {
         let outcome = request_loop_stop(&ctx.root, a.reason.as_deref().unwrap_or_default())?;
@@ -1220,10 +1284,20 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     if a.once {
         // before the tick starts anything; the report repeats it and names what it dispatched
         if let Some(u) = check_uncommitted(&ctx) {
-            eprintln!("klobuk serve: {}", warning_text(&u, &[]));
+            telemetry::warn(&format!("klobuk serve: {}", warning_text(&u, &[])));
         }
+        // a running loop owns the position of the log
+        let alone = serve_pulse::lock_held(&ctx.root) != Some(true);
+        let mut events = follow_events(&ctx, a, alone);
         worker::close_leftover_workspaces(&ctx, &mut || {})?;
-        let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false)?;
+        let t = tick(&ctx, a.dispatch, &mut reminders, None, &mut || {}, &|| false);
+        drain(&mut events, &ctx);
+        let t = t?;
+        if a.log_format == LogFormat::Json {
+            // the warning above already listed the uncommitted files
+            log_report(&t, false, false);
+            return Rendered::new(&t, "");
+        }
         return Rendered::new(&t, text(&t));
     }
     let (interval, _) = limits(a, &ctx.config);
@@ -1244,8 +1318,8 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     takeover_check(older, now, alive).map_err(AppError::conflict)?;
     serve_pulse::clear_stop_request(&ctx.root);
     if on_disk.as_ref().is_some_and(|p| p.stopped_at.is_none()) {
-        eprintln!(
-            "klobuk serve: the previous loop left no stop reason (killed, crashed or restarted); taking over"
+        telemetry::warn(
+            "klobuk serve: the previous loop left no stop reason (killed, crashed or restarted); taking over",
         );
     }
     let mode = if a.dispatch {
@@ -1262,19 +1336,22 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // asked before the first tick's `brake`, which would hold the pause again from an old reading, and
     // a held pause asks no probe
     ctx.pause();
-    eprintln!(
+    telemetry::info(&format!(
         "klobuk serve: every {interval}s{} (Ctrl+C to stop)",
         if a.dispatch { " with dispatch" } else { "" }
-    );
+    ));
+    // what was written while no loop ran goes out first
+    hb.events = follow_events(&ctx, a, true);
+    drain(&mut hb.events, &ctx);
     // What a stopped serve left mid-way would never be touched again: no gate run is behind it now.
     match merge::recover_orphans(&ctx) {
         Ok(recovered) if !recovered.is_empty() => {
             let ids: Vec<String> = recovered.iter().map(ToString::to_string).collect();
-            eprintln!(
+            telemetry::warn(&format!(
                 "klobuk serve: {} merge item(s) left in rebasing/gating by an earlier run went back to the queue: {}",
                 ids.len(),
                 ids.join(", ")
-            );
+            ));
         }
         Ok(_) => {}
         Err(e) => {
@@ -1289,7 +1366,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
     // the big warning before any work starts; the ticks repeat it
     let uncommitted = check_uncommitted(&ctx);
     if let Some(u) = &uncommitted {
-        eprintln!("klobuk serve: {}", warning_text(u, &[]));
+        telemetry::warn(&format!("klobuk serve: {}", warning_text(u, &[])));
     }
     let mut gate = GateSlot::reporting_to(&ctx.root);
     let result = serve_loop(cli, a, &mut ctx, &mut reminders, &mut gate, &mut hb, uncommitted);
@@ -1298,11 +1375,12 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
             hb.stop(format!("error: {}", e.message));
         }
     }
+    drain(&mut hb.events, &ctx);
     // Whatever ended the loop (an error included), a gate command still running is a child of this
     // process: wait for it so that it does not outlive klobuk. Its result is not concluded here; the item
     // is still `gating`/`verifying` in the store and the next start deals with it like with any other.
     if gate.is_busy() {
-        eprintln!("klobuk serve: waiting for the gate run in flight before it exits");
+        telemetry::info("klobuk serve: waiting for the gate run in flight before it exits");
         let _ = gate.wait_finished();
     }
     result
@@ -1334,7 +1412,7 @@ fn serve_loop(
         }
         ticks += 1;
         if let Some(warning) = watch.refresh(ctx) {
-            eprintln!("klobuk serve: {warning}");
+            telemetry::warn(&format!("klobuk serve: {warning}"));
         }
         hb.set_limits(&ctx.config, a);
         // on a thread of its own: GitHub never holds up a tick
@@ -1361,7 +1439,10 @@ fn serve_loop(
                 // a file that turns uncommitted while the loop runs is said at once
                 let checkout_changed = t.uncommitted.is_some() && t.uncommitted != warned;
                 warned = t.uncommitted.clone();
-                if pause_changed
+                if a.log_format == LogFormat::Json {
+                    drain(&mut hb.events, ctx);
+                    log_report(&t, checkout_changed, pause_changed);
+                } else if pause_changed
                     || t.limit_notice.is_some()
                     || !t.promoted.is_empty()
                     || !t.closed_epics.is_empty()
@@ -1376,12 +1457,13 @@ fn serve_loop(
                     print_ok(cli.json, cli.quiet, &Rendered::new(&t, text(&t))?);
                 } else if let Some(u) = t.uncommitted.as_ref().filter(|_| checkout_changed) {
                     // no report to carry it: on stderr, as the warning at start-up
-                    eprintln!("klobuk serve: {}", warning_text(u, &[]));
+                    telemetry::warn(&format!("klobuk serve: {}", warning_text(u, &[])));
                 }
                 true
             }
             Err(e) => {
-                eprintln!("klobuk serve: tick failed: {}", e.message);
+                telemetry::error(&format!("klobuk serve: tick failed: {}", e.message));
+                drain(&mut hb.events, ctx);
                 false
             }
         };
@@ -1398,6 +1480,7 @@ fn serve_loop(
             ) {
                 // before `finish`, which exits the process for `stuck`
                 hb.stop(reason.as_str());
+                drain(&mut hb.events, ctx);
                 return finish(cli, ticks, reason, assessment);
             }
             // Going on: when the loop is idle on the owner, say so in the pulse and (once) on stdout.
@@ -1414,11 +1497,15 @@ fn serve_loop(
                         ticks,
                         waiting: parked.to_vec(),
                     };
-                    print_ok(
-                        cli.json,
-                        cli.quiet,
-                        &Rendered::new(&notice, notice_text(&notice))?,
-                    );
+                    if a.log_format == LogFormat::Json {
+                        log_waiting(&notice);
+                    } else {
+                        print_ok(
+                            cli.json,
+                            cli.quiet,
+                            &Rendered::new(&notice, notice_text(&notice))?,
+                        );
+                    }
                 }
                 announced = keys;
             }
@@ -1889,6 +1976,7 @@ mod tests {
     fn a_flag_wins_over_the_config_and_the_config_over_the_default() {
         let mut cfg = klobuk_core::Config::default();
         let args = |interval, max_ticks| ServeArgs {
+            log_format: LogFormat::Text,
             interval,
             once: false,
             dispatch: false,

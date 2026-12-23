@@ -30,6 +30,7 @@ use time::OffsetDateTime;
 use crate::commands::merge::GATES_REUSED;
 use crate::ctx::{local_now, read_limits, record_limits, Ctx, ENV_ISSUE, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode};
+use crate::telemetry::{self, Level};
 
 pub const RUNS_DIR: &str = "runs";
 pub const HOOK_TIMEOUT_S: u64 = 30;
@@ -493,7 +494,12 @@ pub(crate) fn hold_mark(root: &Path, run: &Run) {
     let written = std::fs::create_dir_all(report_dir(root, &run.issue_id))
         .and_then(|()| std::fs::write(hold_file(root, run), format!("{}\n{}", run.id, now_rfc3339())));
     if let Err(e) = written {
-        eprintln!("klobuk: cannot note that {} waits for answers: {e}", run.issue_id);
+        telemetry::message(
+            Level::Warn,
+            Some(&run.issue_id),
+            Some(&run.id),
+            &format!("klobuk: cannot note that {} waits for answers: {e}", run.issue_id),
+        );
     }
 }
 
@@ -802,10 +808,11 @@ pub(crate) fn note_alive(root: &Path, run: &Run) {
     let written = std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(dir.join("alive"), format!("{}\n{}", run.id, now_rfc3339())));
     if let Err(e) = written {
-        eprintln!(
+        let text = format!(
             "klobuk: cannot note that the session of {} is alive: {e}",
             run.issue_id
         );
+        telemetry::message(Level::Warn, Some(&run.issue_id), Some(&run.id), &text);
     }
     let _ = std::fs::remove_file(dir.join("silent"));
 }
@@ -1753,7 +1760,8 @@ pub(crate) fn close_leftover_workspaces(ctx: &Ctx, beat: &mut dyn FnMut()) -> Re
     // runs), list the workspaces once instead (needs a method on `AgentRuntime`)
     for run in close_run_workspaces(ctx, &*rt, &leftovers, beat) {
         let workspace = run.workspace_id.clone().unwrap_or_default();
-        eprintln!("klobuk serve: Herdr workspace {workspace} closed (run had finished)");
+        let text = format!("klobuk serve: Herdr workspace {workspace} closed (run had finished)");
+        telemetry::message(Level::Info, Some(&run.issue_id), Some(&run.id), &text);
         record_workspace(ctx, WORKSPACE_CLOSED, run, json!({ "workspace_id": workspace }));
     }
     Ok(())
@@ -5606,7 +5614,7 @@ impl<'a> Worker<'a> {
                 },
             );
             if let Err(e) = record_limits(path, full) {
-                eprintln!("klobuk: cannot record the usage limits: {e}");
+                telemetry::warn(&format!("klobuk: cannot record the usage limits: {e}"));
             }
         }
         let resume = resets_at.saturating_add(LIMIT_MARGIN_S);
@@ -6066,7 +6074,8 @@ impl<'a> Worker<'a> {
 /// reported on stderr and never changes what happens to the task.
 pub fn record_validation(ctx: &Ctx, v: NewValidation) {
     if let Err(e) = ctx.store.record_validation(&v) {
-        eprintln!("klobuk: cannot record the {} run of {}: {e}", v.kind, v.issue_id);
+        let text = format!("klobuk: cannot record the {} run of {}: {e}", v.kind, v.issue_id);
+        telemetry::message(Level::Warn, Some(&v.issue_id), v.run_id.as_deref(), &text);
     }
 }
 

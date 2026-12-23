@@ -438,6 +438,33 @@ ends with `stuck` (exit 3) as soon as nothing runs or can start, whether or not 
 you, and the summary names what it was. `--max-ticks N` ends the loop in both modes with `max_ticks`
 (exit 0).
 
+#### The output of the loop
+
+By default the loop prints text, and each line starts with the time (UTC, `2026-01-15T14:03:07Z`).
+
+`klobuk serve --log-format json` prints one JSON object per line on stdout, for a log tool or a file:
+`klobuk serve --dispatch --log-format json > loop.jsonl`. There are two sorts of lines:
+
+- an **event** for everything that is written to the store, by the loop, a command, a hook or the
+  TUI: `time`, `level` (`info`, `warn`, `error`), `kind`, `seq`, `issue` and `run` where it has
+  them, and `fields`;
+- a **message** of the loop: `time`, `level`, `message`, and `issue` and `run` where it has them.
+
+```json
+{"fields":{"attempt":1,"runtime":"herdr"},"issue":"mp-3","kind":"run.created","level":"info","run":"<run id>","seq":41,"time":"2026-01-15T14:03:07Z"}
+{"level":"info","message":"klobuk serve: every 10s with dispatch (Ctrl+C to stop)","time":"2026-01-15T14:03:07Z"}
+```
+
+The event lines take the place of the tick reports. `fields` holds only what is listed for the kind of
+the event: numbers, names from fixed sets or from the config, ids and commits. What somebody wrote,
+paths and the output of commands stay in the store. A message is the text the loop would print, so
+it can name a task's question or a file of yours.
+
+The events start with those written after the first such start. `.factory/runs/log.cursor` holds the
+last one that went out, so the next start goes on from there, with what was written while no loop ran.
+Delete the file to start at the newest event again. A loop that is killed while it writes can repeat
+one line. `--log-format json` cannot be combined with `--json`, and other commands print as before.
+
 #### Keeping the computer awake
 
 A Windows computer that goes to sleep stops the factory, on a laptop with Modern Standby also when the
@@ -1196,7 +1223,7 @@ reported and never fatal.
 | `klobuk lane list` / `check` / `clean <id> [--dry-run]` | Claims and worktrees |
 | `klobuk method list` / `validate <dir>` | Methodologies |
 | `klobuk gh sync [--dry-run]` | Mirror issues to GitHub |
-| `klobuk serve [--interval s] [--once] [--dispatch] [--until-done [--max-ticks N] [--exit-when-waiting]]` | The orchestrator loop; `--until-done` stops with `all_done` (exit 0), `max_ticks` (0) or `stuck` (3), and waits for you while something asks for you unless `--exit-when-waiting` |
+| `klobuk serve [--interval s] [--once] [--dispatch] [--until-done [--max-ticks N] [--exit-when-waiting]] [--log-format text\|json]` | The orchestrator loop; `--until-done` stops with `all_done` (exit 0), `max_ticks` (0) or `stuck` (3), and waits for you while something asks for you unless `--exit-when-waiting` |
 | `klobuk serve --stop [--reason TEXT]` | Ask the running loop to stop after its current step |
 | `klobuk tui [--view board\|agents\|inbox\|queue\|log\|config] [--once] [--serve]` | Terminal UI; `--serve` first makes sure the loop runs |
 | `klobuk export [--out f] [--strict]` / `klobuk import <f> [--mode upsert\|replace]` | JSONL export and import; the export rewrites home paths to `~`, replaces the words of your private watch list with `[redacted]`, and warns about those words, e-mail addresses and secret-like strings; `--strict` exits 1 on a warning |

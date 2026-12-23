@@ -4,6 +4,7 @@ mod ctx;
 mod git;
 mod keep_awake;
 mod output;
+mod telemetry;
 mod tui;
 mod update_check;
 mod usage_probe;

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ctx::{read_limits, record_limits, write_json};
+use crate::telemetry;
 
 /// The program to run in place of `claude`; `off` turns the probe off. The tests set it.
 pub const ENV_PROBE: &str = "KLOBUK_USAGE_PROBE";
@@ -101,7 +102,9 @@ impl Probe {
         };
         // written before the run, so that a crash in it does not mean a probe on every tick
         if let Err(e) = write_json(&limits.with_file_name(STATE_FILE), &state) {
-            eprintln!("klobuk: cannot record the usage probe, so none is run: {e}");
+            telemetry::warn(&format!(
+                "klobuk: cannot record the usage probe, so none is run: {e}"
+            ));
             return;
         }
         let outcome = (self.run)()
@@ -113,11 +116,13 @@ impl Probe {
                     .map_err(|e| (format!("the reading cannot be written: {e}"), false))
             });
         if let Err((why, model_asked)) = outcome {
-            eprintln!("klobuk: the usage probe failed, the limits stay unknown: {why}");
+            telemetry::warn(&format!(
+                "klobuk: the usage probe failed, the limits stay unknown: {why}"
+            ));
             state.failure = Some(why);
             state.model_asked = model_asked;
             if let Err(e) = write_json(&limits.with_file_name(STATE_FILE), &state) {
-                eprintln!("klobuk: cannot record the usage probe: {e}");
+                telemetry::warn(&format!("klobuk: cannot record the usage probe: {e}"));
             }
         }
     }

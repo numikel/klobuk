@@ -18,6 +18,7 @@ use crate::cli::Cli;
 use crate::commands::hook::ENV_RUN;
 use crate::git;
 use crate::output::AppError;
+use crate::telemetry;
 use crate::usage_probe::Probe;
 
 pub const FACTORY_DIR: &str = ".factory";
@@ -78,7 +79,7 @@ impl Ctx {
         let raw = std::fs::read_to_string(&config_path)?;
         let mut config = Config::from_toml(raw.trim_start_matches('\u{feff}'))?;
         if let Some(notice) = config.apply_legacy_aliases() {
-            eprintln!("klobuk: {notice}");
+            telemetry::warn(&format!("klobuk: {notice}"));
         }
         let db_path = factory_dir.join(DB_FILE);
         let store = SqliteStore::open(&db_path)?;
@@ -146,7 +147,9 @@ impl Ctx {
             return;
         }
         if let Err(e) = write_json(&self.hold_path(), pause) {
-            eprintln!("klobuk: cannot keep the pause for the usage limits, a reset will end it: {e}");
+            telemetry::warn(&format!(
+                "klobuk: cannot keep the pause for the usage limits, a reset will end it: {e}"
+            ));
         }
     }
 
@@ -154,7 +157,9 @@ impl Ctx {
     pub fn release_hold(&self) {
         match std::fs::remove_file(self.hold_path()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("klobuk: cannot end the held pause for the usage limits: {e}");
+                telemetry::warn(&format!(
+                    "klobuk: cannot end the held pause for the usage limits: {e}"
+                ));
             }
             _ => {}
         }
