@@ -359,7 +359,8 @@ to you and no BLOCKER open. A turn that ended to wait for the session's own back
 scheduled wake-up does not count, as far as its `Stop` hook names one (a Claude Code that names none
 is taken at its word), and neither does a worker that has not finished its first turn yet, or one that
 waits for a turn to be sent again (API error, usage limit) or for your answer to reach it. Nothing is
-closed: `a` answers it, and it is `working` again once it takes a turn. A run is also stalled when
+closed: `a` answers it, and it is `working` again once it takes a turn. While a sent-back worker waits
+for work of its own, its new commits are not queued for verification on its behalf either. A run is also stalled when
 resending a turn after an API error or continuing after a usage limit did not get it going.
 
 While it waits, the loop says so: it prints one notice (`serve is alive and waiting for you`) with

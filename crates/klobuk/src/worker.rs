@@ -3963,6 +3963,13 @@ impl<'a> Worker<'a> {
         Ok(run)
     }
 
+    /// Whether the last turn of `run` ended to wait for work of its own ([`WAITS_FOR_OWN_WORK`]);
+    /// `None` while its `Stop` hook has recorded no turn.
+    fn waits_for_own_work(&self, run: &Run) -> Result<Option<bool>, AppError> {
+        let stop = self.ctx.store.last_run_event(&run.id, RUN_STOP)?;
+        Ok(stop.map(|e| e.payload[WAITS_FOR_OWN_WORK] == true))
+    }
+
     /// A worker whose turn has ended and that nothing else claims. Something open to the owner on its
     /// issue makes the run wait for it; one that left the work is `stalled`, unless its last turn ended
     /// to wait for work of its own ([`WAITS_FOR_OWN_WORK`]). A first attempt has left it only once its
@@ -4000,9 +4007,9 @@ impl<'a> Worker<'a> {
         if issue.kind == IssueType::Review {
             return Ok(None);
         }
-        match store.last_run_event(&run.id, RUN_STOP)? {
-            Some(stop) if stop.payload[WAITS_FOR_OWN_WORK] == true => return Ok(None),
-            Some(_) => {}
+        match self.waits_for_own_work(run)? {
+            Some(true) => return Ok(None),
+            Some(false) => {}
             None => {
                 // every reopened run has an exit reason: one without costs no event scan
                 let reopened = run.exit_reason.is_some()
@@ -4427,7 +4434,8 @@ impl<'a> Worker<'a> {
     /// leaves it and the verification takes over. Returns the issue when it did.
     ///
     /// `klobuk issue finish` refuses while a QUESTION to the human is unanswered, and so does this: a
-    /// worker that asked and went idle waits for the ANSWER, it did not finish.
+    /// worker that asked and went idle waits for the ANSWER, it did not finish. Neither did one whose
+    /// last turn ended to wait for work of its own, its tests in the background for one.
     fn auto_finish(
         &self,
         run: &Run,
@@ -4448,6 +4456,9 @@ impl<'a> Worker<'a> {
         }
         let comments = self.ctx.store.comments(&run.issue_id)?;
         if !crate::tui::snapshot::unanswered_questions(&comments).is_empty() {
+            return Ok(None);
+        }
+        if self.waits_for_own_work(run)? == Some(true) {
             return Ok(None);
         }
         let kinds = [SENT_BACK, FIX_SENT_BACK, REPLY_REOPENED];

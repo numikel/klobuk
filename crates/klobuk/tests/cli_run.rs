@@ -3988,3 +3988,42 @@ fn a_first_attempt_that_ends_its_turn_without_finishing_is_stalled_and_can_still
     let issue = store(&f).get_issue(&f.issue.parse().unwrap()).unwrap().unwrap();
     assert_eq!(issue.status, Status::InReview);
 }
+
+#[test]
+fn a_sent_back_worker_with_a_new_commit_is_not_finished_for_it_while_it_waits_for_its_own_work() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    commit_in(&wt(&f), "src/hello.rs", "pub fn hello() {}\n");
+    let report = wt(&f).join(".factory/runs/asf-1/report.md");
+    std::fs::create_dir_all(report.parent().unwrap()).unwrap();
+    std::fs::write(&report, "# done\n").unwrap();
+    f.repo.ok(&[
+        "--lane",
+        &f.issue,
+        "issue",
+        "finish",
+        &f.issue,
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Succeeded);
+    f.repo.ok(&["merge", "skip", &f.issue]);
+    f.repo.ok(&["run", "reply", &f.issue, "also say goodbye"]);
+    commit_in(&wt(&f), "src/bye.rs", "pub fn bye() {}\n");
+    let auto_finished = |f: &F| {
+        let events = store(f).events_since(0, 1000).unwrap();
+        events.iter().filter(|e| e.kind == "run.auto_finished").count()
+    };
+
+    let wakeup = serde_json::json!([{ "id": "c1", "schedule": "30 9 * * *", "recurring": false,
+        "prompt": "look again" }]);
+    turn_ends(&f, wakeup);
+    assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Working);
+    let issue = store(&f).get_issue(&f.issue.parse().unwrap()).unwrap().unwrap();
+    assert_eq!(issue.status, Status::InProgress);
+    assert_eq!(auto_finished(&f), 0);
+
+    turn_ends(&f, serde_json::json!([]));
+    assert_eq!(watch_an_agent_that_is(&f, "idle"), RunState::Succeeded);
+    assert_eq!(auto_finished(&f), 1);
+}
