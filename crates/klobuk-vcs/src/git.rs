@@ -109,7 +109,9 @@ impl GitCli {
         )?;
         let fields: Vec<&str> = out.split('\0').collect();
         Ok(fields
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| Commit {
                 hash: c[0].to_string(),
                 subject: c[1].to_string(),
