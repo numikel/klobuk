@@ -1327,7 +1327,7 @@ fn doctor_warns_when_sessions_would_send_to_an_address_that_needs_a_key() {
         "{detail}"
     );
     let (ok, detail) = doctor_sessions(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://receiver.example/otlp"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://receiver.example"),
         ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=sekret"),
     ]);
     assert!(!ok, "{detail}");

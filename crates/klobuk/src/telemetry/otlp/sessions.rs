@@ -5,6 +5,8 @@
 //! on. The sessions send to what the `OTEL_EXPORTER_OTLP_*` variables of the loop name, in practice a
 //! Collector that adds the key itself.
 
+use std::net::IpAddr;
+
 use super::{address, host, records, Address};
 
 /// What a session is, as its resource attributes say it.
@@ -37,13 +39,29 @@ const CONTENT: [&str; 8] = [
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-fn holds_key(a: &Address) -> bool {
-    !a.url.username().is_empty() || a.url.password().is_some() || a.url.query().is_some()
+/// Whether an address may carry a key. The path of another computer can be a token, so only the
+/// paths of the protocol are taken from there; a Collector on this computer may have any.
+fn may_hold_key(a: &Address) -> bool {
+    let url = &a.url;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return true;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>();
+    let here = host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback());
+    !here && !matches!(url.path().trim_end_matches('/'), "" | "/v1/metrics" | "/v1/logs")
 }
 
 /// Where a session sends one kind, `None` when nowhere.
 fn endpoint(env: Env<'_>, signal: &str) -> Option<String> {
-    let a = address(env, signal).ok().flatten().filter(|a| !holds_key(a))?;
+    let a = address(env, signal).ok().flatten().filter(|a| !may_hold_key(a))?;
     let url = a.url.as_str();
     Some(if a.own {
         url.to_string()
@@ -134,10 +152,11 @@ pub fn check(env: Env<'_>) -> (bool, Vec<String>) {
         let advice = format!(
             "point OTEL_EXPORTER_OTLP_{signal}_ENDPOINT at a Collector on this computer that adds the key"
         );
-        if holds_key(&a) {
+        if may_hold_key(&a) {
             ok = false;
             said.push(format!(
-                "sessions send no {kind}: the address holds a key (user, password or query); {advice}"
+                "sessions send no {kind}: the address may hold a key (user, password, query, fragment, or a path \
+                 on another computer); {advice}"
             ));
             continue;
         }
@@ -190,15 +209,18 @@ mod tests {
     #[test]
     fn a_kind_keeps_its_own_address_and_the_general_one_gets_its_path() {
         let env = started(&[
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318/base"),
-            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://b:1/logs-here"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318/base"),
+            ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://localhost:1/logs-here"),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json"),
         ]);
         assert_eq!(
             env["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"],
-            "http://a:4318/base/v1/metrics"
+            "http://127.0.0.1:4318/base/v1/metrics"
         );
-        assert_eq!(env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"], "http://b:1/logs-here");
+        assert_eq!(
+            env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"],
+            "http://localhost:1/logs-here"
+        );
         assert_eq!(env["OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"], "http/json");
         assert_eq!(env["OTEL_EXPORTER_OTLP_ENDPOINT"], "");
     }
@@ -209,6 +231,12 @@ mod tests {
             &[][..],
             &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://user:sekret@a:4318")],
             &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318?token=sekret")],
+            &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318#sekret")],
+            &[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://a/ingest/sekret")],
+            &[(
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "https://a/sekret/v1/metrics",
+            )],
             &[
                 ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://a:4318"),
                 ("OTEL_SDK_DISABLED", "true"),
@@ -252,10 +280,10 @@ mod tests {
         assert!(ok);
         for vars in [
             &[
-                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://a/otlp"),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://a"),
                 ("OTEL_EXPORTER_OTLP_HEADERS", "k=sekret"),
             ][..],
-            &[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://u:sekret@a/otlp")],
+            &[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://u:sekret@a")],
         ] {
             let (ok, line) = said(vars);
             assert!(!ok);

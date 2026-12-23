@@ -546,8 +546,9 @@ attributes of its own, among them your account's, such as the e-mail address; dr
 in the Collector. Do not add the cost the sessions report to `klobuk.run.cost`: both count the same money.
 
 An agent can read the environment of its session, so no key of the receiver goes there: the header and
-client key variables are set to nothing, and an address that holds a user, password or query is not
-passed on. Point the sessions at a Collector on your computer that adds the key itself, for example
+client key variables are set to nothing. An address with a user, password, query or fragment is not
+passed on, and neither is one of another computer with a path other than `/v1/metrics` or `/v1/logs`,
+since such a path can be a token. Point the sessions at a Collector on your computer that adds the key itself, for example
 `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:4318/v1/metrics` and the same for `LOGS`. With
 `workers = true`, `klobuk repo doctor` says where the sessions send and warns when that address needs a
 key.

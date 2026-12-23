@@ -104,13 +104,16 @@ struct Launch<'a> {
     reviewer: bool,
 }
 
-/// Adds `vars` to the `env` of the settings file at `path`.
+/// Adds `vars` to the `env` of the settings file at `path`. The file holds the rules and hooks of the
+/// session: it is replaced whole or left as it was.
 fn add_to_settings_env(path: &Path, vars: &[(String, String)]) -> std::io::Result<()> {
     let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     for (name, value) in vars {
         settings["env"][name] = value.as_str().into();
     }
-    std::fs::write(path, serde_json::to_string_pretty(&settings)?)
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&settings)?)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// A runtime workspace whose agent is about to be started: the run (patched with the workspace, the
@@ -9761,6 +9764,19 @@ mod tests {
             .into_iter()
             .map(|e| e.kind)
             .collect()
+    }
+
+    #[test]
+    fn settings_that_cannot_be_rewritten_stay_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let policy = r#"{"permissions":{"deny":["x"]}}"#;
+        std::fs::write(&path, policy).unwrap();
+        // the file the new text is written to first cannot be made
+        std::fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
+        let vars = [("A".to_string(), "1".to_string())];
+        assert!(add_to_settings_env(&path, &vars).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), policy);
     }
 
     #[test]
