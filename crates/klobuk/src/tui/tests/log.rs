@@ -1372,3 +1372,21 @@ fn a_merge_gate_run_again_is_one_line_and_not_a_failed_merge() {
         ["○ gate test was stopped after the rebase, it runs again · it ran past its timeout of 5400 s"]
     );
 }
+
+#[test]
+fn a_verdict_line_that_was_not_read_is_told_with_its_round_and_text() {
+    let s = log_desk(vec![ev(
+        1,
+        "2026-11-06T11:40:00Z",
+        "review.line_unread",
+        Some("asf-25"),
+        serde_json::json!({"round": 2, "line": "Read: 1, 3 to 5", "comment_id": 41}),
+    )]);
+    assert_eq!(
+        lines(&s),
+        [format!(
+            "{} verdict line not fully read · round 2 · Read: 1, 3 to 5",
+            Sym::Review.glyph()
+        )]
+    );
+}

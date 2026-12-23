@@ -652,6 +652,11 @@ completes each as it settles it; you watch that in its pane (klobuk turns the ta
 reviewer sessions). The verdict names the criteria by number: `Ran:` puts the numbers before a
 command (`2: cargo test export`), `Read:` lists those read from the diff, `Not run:` gives a number
 with its reason (`4 (queue gate)`) and, under `changes:`, `Failing:` lists those that do not hold.
+In these lists klobuk also reads ranges (`1-3`, `1–3`), `and`, a leading `#`, a final full stop and
+a remark in brackets. A line that names criteria and cannot be read in full is shown in the Log view
+with its review round and text (event `review.line_unread`), and what could be read still counts.
+Below a finding only a list of bare numbers ticks anything, so that a wrapped line of prose stays
+part of its finding.
 When the loop reads the verdict it saves the result with the issue (round, time, reviewer run) and
 writes `checklist.md` next to the kept brief. `klobuk issue show` and the details in the Board view
 mark each criterion `[x]` confirmed, `[!]` failing, `[-]` not run or `[ ]` unsettled, with the

@@ -5,7 +5,7 @@
 //! the rebase goes back the same way (`gate-<n>.md`). When the worker cannot be reached, or the rounds
 //! are used up, the item goes `blocked` (conflict) or `failed` (gate) with a BLOCKER comment.
 
-use klobuk_core::brief::{parse_checks, parse_verdict, Verdict};
+use klobuk_core::brief::{parse_checks, parse_verdict, unread_lines, Verdict};
 use klobuk_core::config::{CleanKind, GateWhen, SelfTest};
 use klobuk_core::github::{ChecksState, GitHub, Mergeable, PrState};
 use klobuk_core::vcs::VcsError;
@@ -59,6 +59,10 @@ const MERGE_RETRIED: &str = "merge.retried";
 
 /// Failed reviewer starts in a row after which the item fails instead of going back to the queue.
 const REVIEW_START_ATTEMPTS: usize = 2;
+
+/// Event the queue appends for a line of a verdict that names criteria and could not be read; payload
+/// `{ round, line, comment_id }`.
+pub const REVIEW_LINE_UNREAD: &str = "review.line_unread";
 
 /// Event the queue appends when a reviewer approves; its `patch_id` is the `git patch-id --verbatim`
 /// fingerprint of the approved branch (whitespace counts). Approvals never expire: a later review of an identical patch is skipped.
@@ -1615,6 +1619,45 @@ fn verdicts(ctx: &Ctx, id: &IssueId) -> Result<Vec<(Comment, Verdict)>, AppError
     Ok(found)
 }
 
+/// Records each line of the verdict `comment` that names criteria and could not be read, once: the
+/// same verdict is read again while its item waits.
+fn record_unread(
+    ctx: &Ctx,
+    id: &IssueId,
+    comment: &Comment,
+    round: u32,
+    criteria: usize,
+) -> Result<(), AppError> {
+    let mut lines = unread_lines(&comment.body, criteria);
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut seq = 0;
+    loop {
+        let page = ctx.store.events_since(seq, 500)?;
+        let Some(last) = page.last() else { break };
+        seq = last.seq;
+        for e in &page {
+            if e.kind == REVIEW_LINE_UNREAD
+                && e.issue_id.as_ref() == Some(id)
+                && e.payload["comment_id"] == comment.id
+            {
+                lines.retain(|l| e.payload["line"] != l.as_str());
+            }
+        }
+    }
+    for line in lines {
+        ctx.store.append_event(&NewEvent {
+            kind: REVIEW_LINE_UNREAD.into(),
+            issue_id: Some(id.clone()),
+            run_id: None,
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: serde_json::json!({ "round": round, "line": line, "comment_id": comment.id }),
+        })?;
+    }
+    Ok(())
+}
+
 /// Saves what the verdict `comment` settled for each criterion with the issue, and writes the
 /// checklist into the reviewer's kept folder. The numbers of a verdict refer to the list the reviewer
 /// was given, which the review issue holds: a criterion of `id` takes the result of the one with the
@@ -1637,6 +1680,7 @@ fn record_ticks(ctx: &Ctx, id: &IssueId, comment: &Comment) -> Result<(), AppErr
         .count();
     let round = earlier_changes as u32 + 1;
     let mut reviewed = review.acceptance;
+    record_unread(ctx, id, comment, round, reviewed.len())?;
     let mut checks = parse_checks(&comment.body, reviewed.len());
     for (n, a) in (1..).zip(&mut reviewed) {
         a.tick = checks.remove(&n).map(|check| Tick {

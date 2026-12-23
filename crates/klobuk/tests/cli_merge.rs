@@ -4305,6 +4305,45 @@ fn a_verdict_without_criterion_numbers_records_no_ticks() {
     assert!(show_text(&f).contains("acceptance:\n  [ ] 1. greets\n"));
 }
 
+/// An approval parked behind a dirty main is read again on every tick: one event per line all the same.
+#[test]
+fn a_verdict_line_that_cannot_be_read_is_recorded_once_and_the_rest_of_it_counts() {
+    let f = reviewing_criteria();
+    let rid = review_id(&f);
+    std::fs::write(
+        f.repo.path().join("src/lib.rs"),
+        "pub fn a() { /* uncommitted */ }\n",
+    )
+    .unwrap();
+    decide_as(
+        &f,
+        &rid,
+        "approve\nRead: 1, 3 to 4\nRan: 2: cargo test\nNot run: 9 (queue gate)",
+    );
+    for _ in 0..3 {
+        f.repo.ok(&["merge", "tick", "--once"]);
+    }
+    assert_eq!(
+        events_of_kind(&f, "merge.parked").len(),
+        1,
+        "the approval is not parked"
+    );
+    let unread = events_of_kind(&f, "review.line_unread");
+    let lines: Vec<&str> = unread
+        .iter()
+        .map(|e| e.payload["line"].as_str().unwrap())
+        .collect();
+    assert_eq!(lines, ["Read: 1, 3 to 4", "Not run: 9 (queue gate)"]);
+    for e in &unread {
+        assert_eq!(e.issue_id.as_ref().unwrap().to_string(), f.issue, "{e:?}");
+        assert_eq!(e.payload["round"], 1, "{e:?}");
+    }
+    let saved = criteria(&f);
+    assert_eq!(saved[0]["tick"]["kind"], "read", "{saved}");
+    assert_eq!(saved[1]["tick"]["kind"], "ran", "{saved}");
+    assert!(saved[2].get("tick").is_none(), "{saved}");
+}
+
 fn fake(f: &F) -> FakeRuntime {
     FakeRuntime::new(f.repo.path().join(".factory/fake-runtime.json"))
 }

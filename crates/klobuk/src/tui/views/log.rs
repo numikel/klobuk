@@ -20,7 +20,7 @@ use klobuk_core::run::{
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 
 use crate::commands::config::display;
-use crate::commands::merge::{GATES_REUSED, GATE_RERUN, PARKED, UNPARKED};
+use crate::commands::merge::{GATES_REUSED, GATE_RERUN, PARKED, REVIEW_LINE_UNREAD, UNPARKED};
 use crate::commands::repo::listed_first;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::{b, Binding, Group, Slot, HELP_MOVE, HELP_OPEN, NORMAL};
@@ -680,6 +680,14 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             Sym::Review,
             "review skipped",
             &[some("this patch was approved before")],
+        ),
+        REVIEW_LINE_UNREAD => said(
+            Sym::Review,
+            "verdict line not fully read",
+            &[
+                count(e, "round").map(|n| format!("round {n}")),
+                text(e, "line").map(str::to_string),
+            ],
         ),
         PARKED => {
             let files: Option<Vec<String>> = serde_json::from_value(e.payload["files"].clone()).ok();
