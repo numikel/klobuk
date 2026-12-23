@@ -385,6 +385,16 @@ fn finish_is_refused_while_a_question_to_human_is_unanswered() {
 }
 
 #[test]
+fn finish_by_hand_of_an_issue_without_a_run_ignores_the_commit_rules() {
+    let r = Repo::initialised();
+    r.ok(&["config", "set", "commits.conventional_subject", "true"]);
+    let a = r.create_issue("a", &["--ready"]);
+    let report = report_file(&r, "report.md");
+    let done = r.ok(&["issue", "finish", &a, "--report", &report]);
+    assert_eq!(done["issue"]["status"], "in-review");
+}
+
+#[test]
 fn finish_ignores_questions_that_are_not_to_human() {
     let r = Repo::initialised();
     let a = r.create_issue("a", &["--ready"]);

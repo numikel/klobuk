@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::cli::{Cli, CommentArgs, CreateArgs, DepCmd, EditArgs, IssueCmd, ListArgs, ScopeCmd};
 use crate::ctx::Ctx;
 use crate::output::{AppError, Rendered};
+use crate::worker;
 
 pub fn run(cli: &Cli, cmd: &IssueCmd) -> Result<Rendered, AppError> {
     let ctx = Ctx::load(cli)?;
@@ -469,6 +470,22 @@ fn finish(ctx: &Ctx, id: &IssueId, report: &Path) -> Result<Rendered, AppError> 
             "cannot finish {id}: a QUESTION to human is unanswered on the lane ({ids}); wait for the ANSWER (`klobuk issue inbox`) and finish again"
         )));
     }
+    let run = ctx.store.runs(Some(id), true)?.into_iter().last();
+    // verification checks the rules again; refusing here spares it a round of gates. Without the run's
+    // worktree (finished by hand, lane cleaned) there are no commits to read: a leftover directory with
+    // no `.git` would make git answer for the repository around it
+    if let Some(wt) = run.as_ref().map(|r| ctx.root.join(&r.worktree)) {
+        if wt.join(".git").exists() {
+            let breaches = worker::commit_breaches(ctx, &wt)?;
+            if !breaches.is_empty() {
+                return Err(AppError::conflict(format!(
+                    "cannot finish {id}: commits of your branch break the [commits] rules:\n{}\n\n{}Then finish again.",
+                    breaches.join("\n"),
+                    worker::reword_step(&ctx.config.repo.default_branch)
+                )));
+            }
+        }
+    }
     let report_str = report.to_string_lossy().replace('\\', "/");
     let issue = ctx.store.set_status(id, Status::InReview, &ctx.author())?;
     let comment = ctx.store.add_comment(&NewComment {
@@ -479,7 +496,7 @@ fn finish(ctx: &Ctx, id: &IssueId, report: &Path) -> Result<Rendered, AppError> 
         body: format!("finished; report: {report_str}"),
         reply_to: None,
     })?;
-    if let Some(run) = ctx.store.runs(Some(id), true)?.into_iter().last() {
+    if let Some(run) = run {
         ctx.store.update_run(
             &run.id,
             &RunPatch {

@@ -3748,6 +3748,125 @@ fn the_reword_advice_works_for_several_commits_in_one_go() {
     assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
 }
 
+/// `issue finish` as the worker runs it, with the report already written.
+fn finish_args(f: &F) -> Vec<String> {
+    let report = wt(f).join(".factory/runs").join(&f.issue).join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    [
+        "--lane",
+        &f.issue,
+        "issue",
+        "finish",
+        &f.issue,
+        "--report",
+        report.to_str().unwrap(),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn short_head(dir: &Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn finish_refuses_a_broken_commit_rule_and_goes_through_after_the_reword() {
+    let f = setup();
+    turn_commit_rules_on(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    commit_in(&wt(&f), "src/first.rs", "");
+    let first = short_head(&wt(&f));
+    commit_in(&wt(&f), "src/second.rs", "");
+    let second = short_head(&wt(&f));
+    let args = finish_args(&f);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let before = (
+        issue_json(&f),
+        active_run(&f).state,
+        store(&f).comments(&f.issue.parse().unwrap()).unwrap().len(),
+    );
+
+    let (code, ecode, msg) = f.repo.err(&args);
+    assert_eq!((code, ecode.as_str()), (3, "conflict"), "{msg}");
+    for part in [
+        format!("commit {first} \"add src/first.rs\""),
+        format!("commit {second} \"add src/second.rs\""),
+        "max_subject_chars allows 14".into(),
+        "conventional_subject".into(),
+        "for every commit named above, the newest included".into(),
+        "`git -c sequence.editor=true rebase -i --autosquash --rebase-merges <oldest hash>~1`".into(),
+    ] {
+        assert!(msg.contains(&part), "{part}: {msg}");
+    }
+    let after = (
+        issue_json(&f),
+        active_run(&f).state,
+        store(&f).comments(&f.issue.parse().unwrap()).unwrap().len(),
+    );
+    assert_eq!(after, before, "a refused finish changes nothing");
+
+    // the advice, as the message gives it
+    let run = |args: &[&str]| {
+        let mut full = vec!["-c", "user.name=w", "-c", "user.email=w@x"];
+        full.extend_from_slice(args);
+        git(&wt(&f), &full);
+    };
+    for (hash, message) in [(&first, "feat: one"), (&second, "feat: two")] {
+        let marker = format!("amend! {hash}");
+        run(&[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--only",
+            "-m",
+            &marker,
+            "-m",
+            message,
+        ]);
+    }
+    let oldest = format!("{first}~1");
+    run(&[
+        "-c",
+        "sequence.editor=true",
+        "rebase",
+        "-q",
+        "-i",
+        "--autosquash",
+        "--rebase-merges",
+        &oldest,
+    ]);
+
+    let done = f.repo.ok(&args);
+    assert_eq!(done["issue"]["status"], "in-review", "{done}");
+    let sent_back = store(&f)
+        .events_since(0, 10_000)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "run.fix_sent_back")
+        .count();
+    assert_eq!(sent_back, 0, "a refused finish is not a send-back round");
+}
+
+#[test]
+fn finish_with_commit_rules_on_goes_through_when_the_runs_worktree_is_gone() {
+    let f = setup();
+    turn_commit_rules_on(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    commit_in(&wt(&f), "src/one.rs", "");
+    std::fs::remove_dir_all(wt(&f)).unwrap();
+    let report = f.repo.path().join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    let done = f
+        .repo
+        .ok(&["issue", "finish", &f.issue, "--report", report.to_str().unwrap()]);
+    assert_eq!(done["issue"]["status"], "in-review", "{done}");
+}
+
 // ---- a run changed while its gates run (asf-354) ----
 
 /// A gate that logs its run and then waits for the returned release file before it exits with `code`.

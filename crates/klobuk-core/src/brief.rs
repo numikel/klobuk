@@ -159,7 +159,8 @@ pub fn render_brief(b: &BriefInput<'_>) -> String {
     if !rules.is_empty() {
         let _ = writeln!(
             out,
-            "\n## Commit rules\n\nVerification checks every commit your branch adds (not merge commits, nor the commits a merge brings in) against these rules and sends a breach back to you:\n"
+            "\n## Commit rules\n\nVerification checks every commit your branch adds (not merge commits, nor the commits a merge brings in) against these rules and sends a breach back to you. `{} issue finish` is refused while one of them is broken:\n",
+            b.klobuk_bin
         );
         for rule in rules {
             let _ = writeln!(out, "- {rule}");

@@ -1204,7 +1204,12 @@ fn the_worker_brief_states_the_commit_rules_that_are_on_and_only_those() {
     };
     let b = render(&all_rules());
     let section = &b[b.find("## Commit rules").unwrap()..b.find("## Protocol").unwrap()];
-    for part in ["at most 50 characters", "Conventional Commits", "`Made-with:*`"] {
+    for part in [
+        "at most 50 characters",
+        "Conventional Commits",
+        "`Made-with:*`",
+        "`klobuk issue finish` is refused while one of them is broken",
+    ] {
         assert!(section.contains(part), "{part}: {section}");
     }
     let one = render(&CommitCfg {

@@ -1075,9 +1075,23 @@ fn gate_step(main: &str) -> String {
     )
 }
 
-/// How a sent-back worker rewords commits that break a `[commits]` rule. One marker per commit and one
+/// The `[commits]` rules broken by the commits the branch in `wt` adds, one line each; git is not
+/// asked when no rule is on.
+pub(crate) fn commit_breaches(ctx: &Ctx, wt: &Path) -> Result<Vec<String>, AppError> {
+    let rules = &ctx.config.commits;
+    if commits::describe(rules).is_empty() {
+        return Ok(Vec::new());
+    }
+    let added = GitCli
+        .added_commits(wt, &ctx.config.repo.default_branch)
+        .map_err(vcs_err)?;
+    Ok(commits::check(rules, &added))
+}
+
+/// How a worker rewords commits that break a `[commits]` rule, after a send-back or a refused
+/// `issue finish`. One marker per commit and one
 /// rebase at the end: a rebase in between would change the hashes of the commits still to reword.
-fn reword_step(main: &str) -> String {
+pub(crate) fn reword_step(main: &str) -> String {
     format!(
         "Reword the commits named above. A new commit of your own does not fix them; their content stays as it is, and rewriting your own branch is expected here (never push it). First, for every commit named above, the newest included, run `git commit --allow-empty --only -m \"amend! <hash>\" -m \"<the whole new message>\"` with its `<hash>` from the list, once per commit even when several lines name it. That message replaces the old one, so keep what should stay (`git show -s --format=%B <hash>`); each further `-m` adds a paragraph. Only then, once: `git -c sequence.editor=true rebase -i --autosquash --rebase-merges <oldest hash>~1`, where `<oldest hash>` is the first one listed (no editor opens). Do not rebase in between: it gives every later commit a new hash. Read the result with `git log {main}..HEAD`.\n"
     )
@@ -5758,16 +5772,7 @@ impl<'a> Worker<'a> {
                 outside.join(", ")
             ));
         }
-        let rules = &self.ctx.config.commits;
-        let commit_breaches = if commits::describe(rules).is_empty() {
-            Vec::new()
-        } else {
-            let added = self
-                .vcs
-                .added_commits(&wt_abs, &self.ctx.config.repo.default_branch)
-                .map_err(vcs_err)?;
-            commits::check(rules, &added)
-        };
+        let commit_breaches = commit_breaches(self.ctx, &wt_abs)?;
         let head = self.vcs.head(&wt_abs).ok();
         Ok(VerifyJob {
             run: run.clone(),
