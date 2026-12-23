@@ -190,6 +190,17 @@ impl FakeRuntime {
         self.save(&st)
     }
 
+    /// Herdr gave the ids of the pane of `name` out again: it now holds someone else's `claude`, run
+    /// with `args`, idle and under no name of ours.
+    pub fn hand_over(&self, name: &str, args: &[&str]) -> Result<(), RuntimeError> {
+        let mut st = self.load()?;
+        let a = agent_mut(&mut st, name)?;
+        a.args = args.iter().map(ToString::to_string).collect();
+        a.info.state = AgentState::Idle;
+        self.save(&st)?;
+        self.forget_name(name)
+    }
+
     /// Seeds scripted responses (merged over the current script).
     pub fn script(&self, v: Value) -> Result<(), RuntimeError> {
         let mut st = self.load()?;
@@ -578,7 +589,12 @@ impl AgentRuntime for FakeRuntime {
 
     fn send_keys(&self, h: &AgentHandle, keys: &[&str]) -> Result<(), RuntimeError> {
         self.with("send_keys", json!({ "name": h.name, "keys": keys }), |st| {
-            let a = agent_mut(st, &h.name)?;
+            // as Herdr's `agent send-keys`: the target is a name, or the pane that hosts the agent
+            let name = match st.agents.iter().find(|(_, a)| a.pane_id == h.name) {
+                Some((name, _)) => name.clone(),
+                None => h.name.clone(),
+            };
+            let a = agent_mut(st, &name)?;
             if keys.contains(&"enter") && (a.pending_enter || a.input_box.is_some()) {
                 if a.swallow_enter > 0 {
                     a.swallow_enter -= 1;

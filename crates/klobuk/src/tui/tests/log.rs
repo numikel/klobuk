@@ -1326,6 +1326,22 @@ fn a_leftover_workspace_and_a_failed_close_are_told() {
 }
 
 #[test]
+fn a_workspace_left_open_is_told_with_its_reason_and_is_no_failure() {
+    let left = serde_json::json!({
+        "workspace_id": "w4A",
+        "reason": "it does not hold the Claude session of the run",
+    });
+    let s = log_desk(vec![ev(1, NOW, "workspace.left_open", Some("asf-24"), left)]);
+    assert_eq!(
+        lines(&s),
+        [format!(
+            "{} Herdr workspace w4A is still open · it does not hold the Claude session of the run",
+            Sym::Waiting.glyph()
+        )]
+    );
+}
+
+#[test]
 fn a_rerun_of_a_stopped_gate_is_told_with_its_reason() {
     let why = "it ran past its timeout of 5400 s";
     let s = log_desk(vec![ev(

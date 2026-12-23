@@ -30,7 +30,7 @@ use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
 use crate::worker::{COST_OFFSET, GO_ON, REOPENED, REOPENING, REOPEN_FAILED};
 use crate::worker::{DIALOG_RETURNED, PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
-use crate::worker::{VERIFY_RERUN, WORKSPACE_CLOSED, WORKSPACE_CLOSE_FAILED};
+use crate::worker::{VERIFY_RERUN, WORKSPACE_CLOSED, WORKSPACE_CLOSE_FAILED, WORKSPACE_LEFT_OPEN};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -739,6 +739,14 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
                 text(e, "workspace_id").unwrap_or("?")
             ),
             &[text(e, "error").and_then(first_line)],
+        ),
+        WORKSPACE_LEFT_OPEN => said(
+            Sym::Waiting,
+            format!(
+                "Herdr workspace {} is still open",
+                text(e, "workspace_id").unwrap_or("?")
+            ),
+            &[text(e, "reason").and_then(first_line)],
         ),
         "merge.main_red" => said(
             Sym::Needs,

@@ -1569,6 +1569,12 @@ pub(crate) const WORKSPACE_CLOSED: &str = "workspace.closed";
 /// Event for a workspace that could not be closed; the payload names the `workspace_id` and the `error`.
 pub(crate) const WORKSPACE_CLOSE_FAILED: &str = "workspace.close_failed";
 
+/// Event for a workspace left open because it was not shown to hold the run's session; the payload
+/// names the `workspace_id` and the `reason`.
+pub(crate) const WORKSPACE_LEFT_OPEN: &str = "workspace.left_open";
+
+const NOT_THE_SESSION: &str = "it does not hold the Claude session of the run";
+
 fn record_workspace(ctx: &Ctx, kind: &str, run: &Run, payload: serde_json::Value) {
     // whatever is being done goes on: a close that cannot even be logged must not undo it
     let _ = ctx.store.append_event(&NewEvent {
@@ -1608,10 +1614,68 @@ fn runs_the_session(ctx: &Ctx, run: &Run, lines: &[Vec<String>]) -> bool {
         .any(|a| Some(a.as_str()) == session || a.replace('\\', "/") == settings)
 }
 
+/// What a look at the workspace stored on a run finds. The stored id alone proves nothing: after a
+/// restart Herdr gives the ids of closed workspaces out again, so it may be the owner's own or another
+/// repository's by now.
+enum Stored {
+    /// It holds the run's own session; the handle addresses that pane.
+    Own(AgentHandle),
+    NotOwn,
+    Gone,
+    Unknown(RuntimeError),
+}
+
+fn look_at_workspace(ctx: &Ctx, rt: &dyn AgentRuntime, run: &Run) -> Stored {
+    let (Some(workspace), Some(pane)) = (&run.workspace_id, &run.pane_id) else {
+        return Stored::Gone;
+    };
+    // addressed by the pane: the agent's name may be lost, or be that of another pane
+    let handle = AgentHandle {
+        name: pane.clone(),
+        pane_id: pane.clone(),
+        workspace_id: workspace.clone(),
+    };
+    match rt.command_lines(&handle) {
+        Ok(lines) if runs_the_session(ctx, run, &lines) => Stored::Own(handle),
+        Ok(_) => Stored::NotOwn,
+        Err(RuntimeError::NotFound(_)) => Stored::Gone,
+        Err(e) => Stored::Unknown(e),
+    }
+}
+
+/// Closes the workspace stored on `run` if it holds the run's own session, after `stop` has had its
+/// pane. Any other is left alone, and that is recorded. The error is a look or a close that failed,
+/// recorded too: the session may still be running then.
+fn close_own_workspace(
+    ctx: &Ctx,
+    rt: &dyn AgentRuntime,
+    run: &Run,
+    stop: impl FnOnce(&AgentHandle),
+) -> Result<(), RuntimeError> {
+    let workspace = run.workspace_id.as_deref().unwrap_or_default();
+    let failed = match look_at_workspace(ctx, rt, run) {
+        Stored::Own(handle) => {
+            stop(&handle);
+            match rt.close_workspace(workspace) {
+                Ok(()) | Err(RuntimeError::NotFound(_)) => return Ok(()),
+                Err(e) => e,
+            }
+        }
+        Stored::NotOwn => {
+            let payload = json!({ "workspace_id": workspace, "reason": NOT_THE_SESSION });
+            record_workspace(ctx, WORKSPACE_LEFT_OPEN, run, payload);
+            return Ok(());
+        }
+        Stored::Gone => return Ok(()),
+        Stored::Unknown(e) => e,
+    };
+    record_close_failure(ctx, run, workspace, &failed);
+    Err(failed)
+}
+
 /// Closes the workspaces recorded on `runs` (oldest first, as the store lists them) that still hold
-/// their run's session, and returns the runs whose workspace this call closed. The id alone proves
-/// nothing: after a restart Herdr gives the ids of closed workspaces out again, so it may be the owner's
-/// own or another repository's by now.
+/// their run's session, and returns the runs whose workspace this call closed. The others are left
+/// without a record: a finished run keeps its id for good, and every pass would tell of it again.
 ///
 /// The newest run is looked at first. A look that fails for another reason than a pane that is gone ends
 /// the pass with one record: without a server Herdr fails every look (while `health` is still fine), and
@@ -1624,23 +1688,18 @@ pub(crate) fn close_run_workspaces<'a>(
 ) -> Vec<&'a Run> {
     let mut closed = Vec::new();
     for run in runs.iter().rev() {
-        let (Some(workspace), Some(pane)) = (&run.workspace_id, &run.pane_id) else {
+        let (Some(workspace), Some(_)) = (&run.workspace_id, &run.pane_id) else {
             continue;
         };
-        let handle = AgentHandle {
-            name: run.issue_id.to_string(),
-            pane_id: pane.clone(),
-            workspace_id: workspace.clone(),
-        };
         beat();
-        match rt.command_lines(&handle) {
-            Ok(lines) if runs_the_session(ctx, run, &lines) => {
+        match look_at_workspace(ctx, rt, run) {
+            Stored::Own(_) => {
                 if close_recorded(ctx, rt, run, workspace) {
                     closed.push(run);
                 }
             }
-            Ok(_) | Err(RuntimeError::NotFound(_)) => {}
-            Err(e) => {
+            Stored::NotOwn | Stored::Gone => {}
+            Stored::Unknown(e) => {
                 record_close_failure(ctx, run, workspace, &e);
                 break;
             }
@@ -3376,26 +3435,22 @@ impl<'a> Worker<'a> {
         )
     }
 
-    /// The session Herdr resumed in the pane of `run` without the factory settings, when there is one
-    /// and the run had got as far as working. A runtime that cannot tell says nothing.
+    /// The session of `run`, when its pane holds a `claude` resumed without the factory settings and the
+    /// run had got as far as working. Never the id on that command line: the pane may be someone else's
+    /// by now, and resuming theirs would put a second process on it. A runtime that cannot tell says
+    /// nothing.
     fn restored(&self, run: &Run, h: &AgentHandle) -> Result<Option<String>, AppError> {
         let Ok(lines) = self.rt.command_lines(h) else {
             return Ok(None);
         };
-        let Some(resumed) = restored_session(&lines) else {
+        if restored_session(&lines).is_none() {
             return Ok(None);
-        };
+        }
         let worked = events_of(self.ctx, &run.issue_id, &["run.state"])?
             .iter()
             .any(|e| e.run_id.as_ref() == Some(&run.id) && e.payload["to"] == "working");
         let id = |s: &String| uuid::Uuid::parse_str(s).is_ok();
-        Ok(worked
-            .then(|| {
-                resumed
-                    .filter(id)
-                    .or_else(|| run.claude_session_id.clone().filter(id))
-            })
-            .flatten())
+        Ok(worked.then(|| run.claude_session_id.clone().filter(id)).flatten())
     }
 
     /// The run and pane that something is about to be typed into: a session without the factory
@@ -3446,8 +3501,8 @@ impl<'a> Worker<'a> {
     }
 
     /// Reopens the conversation `session` with the settings and options of a fresh start, in the same
-    /// worktree and as the same run: the old workspace is closed and a new one gets the run's
-    /// environment. `go_on` says the worker still has to be told to carry on. The inner `Err` is why it
+    /// worktree and as the same run: the old workspace is closed, if it holds that session, and a new one
+    /// gets the run's environment. `go_on` says the worker still has to be told to carry on. The inner `Err` is why it
     /// could not be done.
     fn reopen_session(
         &self,
@@ -3513,15 +3568,9 @@ impl<'a> Worker<'a> {
             resume: Some(session.to_string()),
             reviewer,
         };
-        if let Some(ws) = &run.workspace_id {
-            // the restored process goes with it: two must not write one conversation
-            match self.rt.close_workspace(ws) {
-                Ok(()) | Err(RuntimeError::NotFound(_)) => {}
-                Err(e) => {
-                    record_close_failure(self.ctx, run, ws, &e);
-                    return Ok(Err(e.to_string()));
-                }
-            }
+        // the restored process goes with it: two must not write one conversation
+        if let Err(e) = close_own_workspace(self.ctx, &*self.rt, run, |_| {}) {
+            return Ok(Err(e.to_string()));
         }
         let pane = match self.open_pane(&launch, run) {
             Ok(p) => p,
@@ -3591,7 +3640,7 @@ impl<'a> Worker<'a> {
         };
         let go_on = began.payload["go_on"] == true && !self.waits_for_owner(run)?;
         let session_gone = match self.rt.command_lines(h) {
-            Ok(lines) if shows_settings(&lines) => {
+            Ok(lines) if shows_settings(&lines) && runs_the_session(self.ctx, run, &lines) => {
                 return Ok(TakenUp::Done(Box::new(self.end_reopening(
                     run,
                     &session,
@@ -3599,7 +3648,7 @@ impl<'a> Worker<'a> {
                     Ok(()),
                 )?)));
             }
-            Ok(lines) => claude_lines(&lines).next().is_none(),
+            Ok(lines) => !runs_the_session(self.ctx, run, &lines),
             Err(RuntimeError::NotFound(_)) if self.rt.health().is_ok() => true,
             Err(_) => return Ok(TakenUp::Later),
         };
@@ -4721,14 +4770,12 @@ impl<'a> Worker<'a> {
                 run.id, run.state
             )));
         }
-        if let Ok(h) = Self::handle(&run) {
-            let _ = self.rt.send_keys(&h, &["esc"]);
-            let _ = self.rt.send_keys(&h, &["ctrl+c"]);
-            let _ = self.rt.send_keys(&h, &["ctrl+c"]);
-        }
-        if let Some(ws) = &run.workspace_id {
-            close_recorded(self.ctx, &*self.rt, &run, ws);
-        }
+        // the run ends whatever becomes of its workspace
+        let _ = close_own_workspace(self.ctx, &*self.rt, &run, |h| {
+            for key in ["esc", "ctrl+c", "ctrl+c"] {
+                let _ = self.rt.send_keys(h, &[key]);
+            }
+        });
         let run = self.set_state(&run, RunState::Aborted, Some("aborted by operator".into()))?;
         let _ = self.ctx.store.release(id);
         Ok(run)
@@ -4923,9 +4970,8 @@ impl<'a> Worker<'a> {
     /// Fails a run whose session cannot be reached any more and frees its issue (`ready` again), so a new
     /// start goes on from the kept worktree and branch.
     fn lose_run(&self, run: &Run, issue: &Issue, why: &str) -> Result<Transition, AppError> {
-        if let Some(ws) = &run.workspace_id {
-            close_recorded(self.ctx, &*self.rt, run, ws);
-        }
+        // the run is given up on whatever becomes of its workspace
+        let _ = close_own_workspace(self.ctx, &*self.rt, run, |_| {});
         self.set_state(run, RunState::Failed, Some(why.to_string()))?;
         self.ctx.store.append_event(&NewEvent {
             kind: RUN_LOST.into(),
@@ -9618,6 +9664,207 @@ mod tests {
             assert_eq!(go_ons(&fx).len(), 1, "{session_up}: {:?}", prompts(&fx));
             assert!(!is_unfinished(&fx.ctx.store, &now).unwrap(), "{session_up}");
         }
+    }
+
+    /// Another factory's session, and the owner's own resumed one.
+    const OTHER: &str = "6f1c2b7a-0d4e-4c59-9a1b-3e8f5d2c7a10";
+    const ELSEWHERE: [&str; 4] = [
+        "--settings",
+        "/elsewhere/.factory/runs/asf-1/settings.json",
+        "--session-id",
+        OTHER,
+    ];
+    const OWNERS: [&str; 2] = ["--resume", OTHER];
+
+    fn hand_over(fx: &Fx, run: &Run, args: &[&str]) {
+        fake(fx).hand_over(run.issue_id.as_str(), args).unwrap();
+    }
+
+    fn ops(fx: &Fx, op: &str) -> usize {
+        fake(fx).log().iter().filter(|e| e.op == op).count()
+    }
+
+    fn is_open(fx: &Fx, run: &Run) -> bool {
+        let ws = run.workspace_id.clone().unwrap();
+        fake(fx).open_workspaces().contains(&ws)
+    }
+
+    /// What the events say about workspaces that were not closed.
+    fn still_open(fx: &Fx, run: &Run) -> Vec<(String, serde_json::Value)> {
+        events_in(
+            &fx.ctx.store,
+            &run.issue_id,
+            &["workspace.left_open", WORKSPACE_CLOSE_FAILED],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.kind, e.payload["workspace_id"].clone()))
+        .collect()
+    }
+
+    fn left_open(run: &Run) -> Vec<(String, serde_json::Value)> {
+        vec![("workspace.left_open".into(), json!(run.workspace_id))]
+    }
+
+    fn status_of(fx: &Fx, run: &Run) -> Status {
+        fx.ctx.store.get_issue(&run.issue_id).unwrap().unwrap().status
+    }
+
+    #[test]
+    fn an_abort_leaves_another_session_under_the_stored_id_alone() {
+        for args in [&ELSEWHERE[..], &OWNERS[..]] {
+            let fx = fixture();
+            let run = started(&fx);
+            hand_over(&fx, &run, args);
+
+            let ended = worker(&fx).abort(&run.issue_id).unwrap();
+
+            assert_eq!(ended.state, RunState::Aborted, "{args:?}");
+            assert_eq!(status_of(&fx, &run), Status::Ready, "{args:?}");
+            assert!(fx.ctx.store.active_claims().unwrap().is_empty(), "{args:?}");
+            assert_eq!(ops(&fx, "send_keys"), 0, "{args:?}");
+            assert!(is_open(&fx, &run), "{args:?}");
+            assert_eq!(still_open(&fx, &run), left_open(&run), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn an_abort_stops_and_closes_the_pane_of_its_own_session() {
+        // Herdr may have lost the name: the keys go to the pane that was looked at
+        for named in [true, false] {
+            let fx = fixture();
+            let run = started(&fx);
+            if !named {
+                fake(&fx).forget_name(run.issue_id.as_str()).unwrap();
+            }
+
+            worker(&fx).abort(&run.issue_id).unwrap();
+
+            let keys: Vec<_> = fake(&fx)
+                .log()
+                .into_iter()
+                .filter(|e| e.op == "send_keys")
+                .map(|e| e.args["name"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(keys, vec![run.pane_id.clone().unwrap(); 3], "{named}");
+            assert!(!is_open(&fx, &run), "{named}");
+            assert_eq!(still_open(&fx, &run), [], "{named}");
+        }
+    }
+
+    #[test]
+    fn an_abort_of_a_run_whose_workspace_is_gone_records_nothing() {
+        let fx = fixture();
+        let run = started(&fx);
+        fake(&fx)
+            .close_workspace(run.workspace_id.as_deref().unwrap())
+            .unwrap();
+        worker(&fx).abort(&run.issue_id).unwrap();
+        assert_eq!(ops(&fx, "send_keys"), 0);
+        assert_eq!(still_open(&fx, &run), []);
+    }
+
+    #[test]
+    fn an_abort_that_cannot_look_into_the_pane_sends_nothing_and_still_ends_the_run() {
+        let fx = fixture();
+        let run = started(&fx);
+        fake(&fx)
+            .script(json!({ "command_lines": [{ "error": "socket closed" }] }))
+            .unwrap();
+        let ended = worker(&fx).abort(&run.issue_id).unwrap();
+        assert_eq!(ended.state, RunState::Aborted);
+        assert_eq!((ops(&fx, "send_keys"), ops(&fx, "close_workspace")), (0, 0));
+        let failed = vec![(WORKSPACE_CLOSE_FAILED.to_string(), json!(run.workspace_id))];
+        assert_eq!(still_open(&fx, &run), failed);
+    }
+
+    #[test]
+    fn a_lost_run_leaves_another_session_under_the_stored_id_alone() {
+        let fx = fixture();
+        let run = started(&fx);
+        hand_over(&fx, &run, &ELSEWHERE);
+
+        tick_watch(&fx);
+
+        assert_eq!(run_of(&fx, &run).state, RunState::Failed);
+        assert_eq!(status_of(&fx, &run), Status::Ready);
+        assert_eq!((ops(&fx, "send_keys"), ops(&fx, "close_workspace")), (0, 0));
+        assert!(is_open(&fx, &run));
+        assert_eq!(still_open(&fx, &run), left_open(&run));
+    }
+
+    #[test]
+    fn a_lost_run_closes_the_workspace_of_its_own_session() {
+        let fx = fixture();
+        let run = started(&fx);
+        fake(&fx).forget_name(run.issue_id.as_str()).unwrap();
+        tick_watch(&fx);
+        assert_eq!(run_of(&fx, &run).state, RunState::Failed);
+        assert!(!is_open(&fx, &run));
+        assert_eq!(still_open(&fx, &run), []);
+    }
+
+    #[test]
+    fn a_reopening_goes_on_beside_another_session_under_the_stored_id() {
+        // by the loop, by a reply, and as the rest of a reopening that was cut off
+        for (path, args) in [
+            ("loop", &OWNERS[..]),
+            ("reply", &OWNERS[..]),
+            ("cut off", &ELSEWHERE[..]),
+            ("cut off", &OWNERS[..]),
+        ] {
+            let fx = fixture();
+            let run = started(&fx);
+            hand_over(&fx, &run, args);
+            if path == "cut off" {
+                cut_off_reopening(&fx, &run);
+            }
+
+            if path == "reply" {
+                worker(&fx).reply(&run.issue_id, "carry on").unwrap();
+            } else {
+                tick_watch(&fx);
+            }
+
+            let now = run_of(&fx, &run);
+            assert_eq!(now.state, RunState::Working, "{path} {args:?}");
+            assert_ne!(now.workspace_id, run.workspace_id, "{path} {args:?}");
+            let all = starts(&fx);
+            assert_eq!(all.len(), 2, "{path} {args:?}: {all:?}");
+            // our conversation, never the one the other pane holds
+            assert!(all[1].iter().any(|a| a == SESSION), "{path}: {all:?}");
+            assert!(!all[1].iter().any(|a| a == OTHER), "{path}: {all:?}");
+            assert_eq!(ops(&fx, "send_keys"), 0, "{path} {args:?}");
+            assert!(is_open(&fx, &run), "{path} {args:?}");
+            assert_eq!(still_open(&fx, &run), left_open(&run), "{path} {args:?}");
+        }
+    }
+
+    #[test]
+    fn a_reopening_closes_the_workspace_of_its_own_restored_session() {
+        let fx = fixture();
+        let run = started(&fx);
+        restart(&fx, &run);
+        tick_watch(&fx);
+        assert!(!is_open(&fx, &run));
+        assert_eq!(still_open(&fx, &run), []);
+    }
+
+    #[test]
+    fn a_reopening_that_cannot_look_into_the_pane_starts_no_second_process() {
+        let fx = fixture();
+        let run = started(&fx);
+        restart(&fx, &run);
+        // the first look finds the restored session, the one before the close fails
+        fake(&fx)
+            .script(json!({ "command_lines": [{}, { "error": "socket closed" }] }))
+            .unwrap();
+        tick_watch(&fx);
+        // the reopening gives up: no new pane, no second process
+        assert_eq!((starts(&fx).len(), ops(&fx, "open_workspace")), (1, 1));
+        assert_eq!(run_of(&fx, &run).state, RunState::Failed);
+        let failed = vec![(WORKSPACE_CLOSE_FAILED.to_string(), json!(run.workspace_id))];
+        assert_eq!(still_open(&fx, &run), failed);
     }
 
     #[test]

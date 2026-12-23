@@ -696,6 +696,16 @@ one in Herdr. A close that fails shows in the Log view with the workspace and th
 into a pane at all, for example because Herdr's server is not running, it records that once and leaves
 the other workspaces for the next `klobuk serve` start.
 
+The same rule holds wherever klobuk closes a workspace by the id it stored: `klobuk run abort` (and `x`
+in the TUI), a run that is given up on as lost, and the reopening of a session after a restart. No key
+is sent to the pane and the workspace is not closed unless it holds the run's own session; the run is
+still aborted or failed, and a reopening goes on in a new workspace. The Log view then says that the
+workspace is still open and why; a workspace that is already gone is not mentioned. A reopening that
+cannot look into the pane, or cannot close it, gives up instead, so that two processes never write one
+conversation. It always resumes the conversation klobuk started: one that was cleared with `/clear`
+in the pane has another id, so that pane counts as someone else's and stays open. Only a workspace that
+the same command has just opened, for a start that failed, is closed without this look.
+
 An approved branch can also meet a main checkout with uncommitted changes to tracked files (see
 [Configuration](#configuration) for which files count). The item is then parked: it stays `reviewing`
 with its approval, no reviewer runs, and nothing moves until the checkout is clean. The Queue view
