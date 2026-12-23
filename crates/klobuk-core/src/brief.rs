@@ -627,13 +627,15 @@ fn read_list(list: &str) -> List<'_> {
     read
 }
 
-/// `none`, or nothing at all, maybe with a remark: the line names no criterion.
+/// `none`, maybe with a remark, or nothing at all: the line names no criterion.
 fn names_none(list: &str) -> bool {
-    let rest = match list.get(..4) {
-        Some(word) if word.eq_ignore_ascii_case("none") => list[4..].trim_start(),
-        _ => list,
-    };
-    rest.is_empty() || rest.starts_with(['.', '('])
+    match list.get(..4) {
+        Some(word) if word.eq_ignore_ascii_case("none") => {
+            let rest = list[4..].trim_start();
+            rest.is_empty() || rest.starts_with(['.', '('])
+        }
+        _ => list.is_empty(),
+    }
 }
 
 /// A `Read:` or `Failing:` line that is nothing but numbers. Anything more stays part of a finding
@@ -856,13 +858,15 @@ fn read_ticks(body: &str, criteria: usize) -> Ticks {
             .is_some_and(|rest| !rest.is_empty());
     for line in lines {
         let item = bullet(line);
-        if let Some(rest) = tagged(line, "ran:") {
+        // under `approve` no bullet is a finding, so a bulleted tick line is a tick line
+        let unbulleted = if changes { line } else { item.unwrap_or(line) };
+        if let Some(rest) = tagged(unbulleted, "ran:") {
             t.ran(line, rest);
         } else if let Some(rest) = tagged(item.unwrap_or(line), "not run:") {
             t.not_run(line, rest);
-        } else if let Some(rest) = tagged(line, "read:") {
+        } else if let Some(rest) = tagged(unbulleted, "read:") {
             t.tick(line, rest, CheckKind::Read, in_finding, true);
-        } else if let Some(rest) = tagged(line, "failing:") {
+        } else if let Some(rest) = tagged(unbulleted, "failing:") {
             t.tick(line, rest, CheckKind::Failing, in_finding, changes);
         } else if item.is_some_and(|i| !i.is_empty() && !is_record_line(i)) {
             in_finding = changes;
@@ -1444,6 +1448,13 @@ mod tests {
             assert_eq!(got, want, "{line}");
             assert_eq!(unread_lines(&body, 5), [line], "{line}");
         }
+    }
+
+    #[test]
+    fn under_approve_a_bulleted_line_is_read_and_numbers_in_brackets_are_reported() {
+        let body = "approve\n- Ran: 1: cargo test\n* Read: 2-3\nRead: (4, 5)";
+        assert_eq!(parse_checks(body, 5).into_keys().collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(unread_lines(body, 5), ["Read: (4, 5)"]);
     }
 
     #[test]
