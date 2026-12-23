@@ -2,8 +2,8 @@
 
 use klobuk_core::scheduler::{self, AllocationPlan, RunCounts, SchedulerInput};
 use klobuk_core::{
-    permission_lines, permission_summary, visible_controls, IssueFilter, IssueId, IssueStore,
-    PermissionAnswer, PermissionState, Run, RunState, LANE_HUMAN, LANE_ORCHESTRATOR,
+    permission_lines, permission_summary, visible_controls, visible_document, IssueFilter, IssueId,
+    IssueStore, PermissionAnswer, PermissionState, Run, RunState, LANE_HUMAN, LANE_ORCHESTRATOR,
 };
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
@@ -100,7 +100,7 @@ pub fn run(cli: &Cli, cmd: &RunCmd) -> Result<Rendered, AppError> {
                 .run
                 .report_path
                 .clone()
-                .unwrap_or_else(|| format!("nothing archived for attempt {}", s.run.attempt));
+                .unwrap_or_else(|| format!("none archived for attempt {}", s.run.attempt));
             let text = format!(
                 "{}\nagent: {}\nreport: {report}",
                 worker::run_line(&s.run),
@@ -286,9 +286,10 @@ fn report(ctx: &Ctx, id: &IssueId, attempt: Option<i64>, path_only: bool) -> Res
             std::fs::read(&file.path).map_err(|e| AppError::io(format!("cannot read {}: {e}", file.path)))?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     };
-    // the printer ends the output with a newline of its own
+    // a worker wrote it: the terminal shows it and never obeys it. `--json` and `--path` keep it as it is.
+    // The printer ends the output with a newline of its own.
     let shown = match &text {
-        Some(t) => t.strip_suffix('\n').unwrap_or(t).to_string(),
+        Some(t) => visible_document(t.strip_suffix('\n').unwrap_or(t).trim_end_matches('\r')),
         None => file.path.clone(),
     };
     Rendered::new(&ReportView { file, text }, shown)

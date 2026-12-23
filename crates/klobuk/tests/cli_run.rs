@@ -4067,7 +4067,7 @@ fn run_report_and_run_show_say_plainly_that_nothing_was_archived() {
     assert_eq!(show["run"]["report_path"], serde_json::Value::Null, "{show}");
     let out = f.repo.klobuk().args(["run", "show", &f.issue]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("report: nothing archived for attempt 1"), "{text}");
+    assert!(text.contains("report: none archived for attempt 1"), "{text}");
 
     let (code, ecode, _) = f.repo.err(&["run", "report", "asf-9"]);
     assert_eq!((code, ecode.as_str()), (1, "not_found"));
@@ -4147,4 +4147,25 @@ fn run_report_prints_the_newest_attempt_and_an_earlier_one_on_request() {
     );
     let (code, _, _) = f.repo.err(&["run", "report", &f.issue, "--list", "--path"]);
     assert_eq!(code, 2);
+}
+
+#[test]
+fn run_report_shows_control_characters_and_never_sends_them_to_the_terminal() {
+    let f = setup();
+    f.repo.ok(&["run", "start", &f.issue]);
+    let raw = "# done\r\n\tzażółć\u{1b}]52;c;eHg=\u{7} \u{202e}end\r\n";
+    worker_finishes_with(&f, raw);
+    f.repo.ok(&["run", "verify", &f.issue]);
+    let out = f
+        .repo
+        .klobuk()
+        .args(["run", "report", &f.issue])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "# done\n\tzażółć‹U+001B›]52;c;eHg=‹U+0007› ‹U+202E›end\n"
+    );
+    // a script gets the report as it was written
+    assert_eq!(f.repo.ok(&["run", "report", &f.issue])["text"], raw);
 }

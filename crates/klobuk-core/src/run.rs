@@ -325,6 +325,17 @@ pub fn visible_controls(text: &str) -> String {
     out
 }
 
+/// A document of several lines as a terminal may print it: its line breaks and tabs stay, everything
+/// else [`visible_controls`] writes out is written out here too.
+pub fn visible_document(text: &str) -> String {
+    let line = |l: &str| l.split('\t').map(visible_controls).collect::<Vec<_>>().join("\t");
+    text.replace("\r\n", "\n")
+        .split('\n')
+        .map(line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Characters a terminal shows as nothing, as a blank or not at all: Unicode's default-ignorable and
 /// format characters, private use, non-characters and the blank Braille pattern.
 fn is_invisible(c: char) -> bool {

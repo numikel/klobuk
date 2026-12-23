@@ -597,7 +597,8 @@ or sent back, and `run verify` exits with a conflict that names the new state.
 #### Reading reports
 
 `klobuk run report <id>` prints the archived report of the newest attempt of the issue that has one,
-`--attempt <n>` an earlier one, and `--path` only the path of the file. `--list` shows every archived
+`--attempt <n>` an earlier one, and `--path` only the path of the file. The text shown on a terminal
+has its control and invisible characters written out (`‹U+001B›`); `--json` carries it unchanged. `--list` shows every archived
 file of the issue, oldest first, with the time it was last written, the attempt and the kind:
 `report`, `checklist` (the reviewer's ticks) and `review-brief` (its attempt is the one of the
 reviewer's run). A worker that is sent back keeps its run, so its next verified report replaces the
