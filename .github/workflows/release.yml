@@ -89,8 +89,19 @@ jobs:
       - name: audit
         run: cargo audit
 
+  # a breaking change of a library API under a compatible version number blocks the release
+  semver:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # compares every library crate of the workspace with its latest release on crates.io
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        with:
+          version: 0.52.0
+
   publish:
-    needs: [version, gates, audit]
+    needs: [version, gates, audit, semver]
     runs-on: ubuntu-latest
     # waits here until a required reviewer of the `release` environment approves the run
     environment: release
