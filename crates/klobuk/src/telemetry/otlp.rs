@@ -257,8 +257,9 @@ impl Telemetry {
         let cfg = &config.telemetry;
         if !cfg.enabled {
             self.abandon();
-            // what happens while telemetry is off is not sent when it is switched on again
-            for file in [LOGS_CURSOR, METRICS_CURSOR, COUNTED_FILE, TRACES_CURSOR] {
+            // what happens while telemetry is off is not sent when it is switched on again. COUNTED_FILE
+            // and TRACED_COSTS_FILE stay: a run that ends again adds only the cost that is new to them
+            for file in [LOGS_CURSOR, METRICS_CURSOR, TRACES_CURSOR] {
                 let _ = std::fs::remove_file(self.root.join(file));
             }
             return;

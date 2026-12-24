@@ -3583,3 +3583,187 @@ fn a_loop_with_the_update_check_turned_off_asks_nothing() {
     live.stop();
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+// ---- the cost of a run across telemetry off and on (asf-413); every value is invented ----
+
+/// A local OTLP/HTTP receiver that takes everything and keeps the path and the JSON of each request.
+struct OtlpReceiver {
+    url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+}
+
+impl OtlpReceiver {
+    fn start() -> OtlpReceiver {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let receiver = OtlpReceiver {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            requests: Default::default(),
+        };
+        let requests = receiver.requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let requests = requests.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    loop {
+                        let mut start = String::new();
+                        if reader.read_line(&mut start).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let path = start.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                                break;
+                            }
+                            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                length = n.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        if reader.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        let body = serde_json::from_slice(&body).unwrap_or_default();
+                        requests.lock().unwrap().push((path, body));
+                        let _ = write!(
+                            writer,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                        );
+                    }
+                });
+            }
+        });
+        receiver
+    }
+
+    /// The data points of the metric `name` in the newest request that has it.
+    fn points(&self, name: &str) -> Vec<serde_json::Value> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .rev()
+            .filter(|(path, _)| path == "/v1/metrics")
+            .flat_map(|(_, body)| body["resourceMetrics"].as_array().into_iter().flatten())
+            .flat_map(|resource| resource["scopeMetrics"].as_array().into_iter().flatten())
+            .flat_map(|scope| scope["metrics"].as_array().into_iter().flatten())
+            .find(|metric| metric["name"] == name)
+            .and_then(|metric| {
+                ["sum", "histogram"]
+                    .iter()
+                    .find_map(|kind| metric[*kind]["dataPoints"].as_array().cloned())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Everything that came in as logs, as one text.
+    fn logs(&self) -> String {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|(path, _)| path == "/v1/logs")
+            .map(|(_, body)| body.to_string())
+            .collect()
+    }
+}
+
+/// One `serve --once` that sends to `receiver`, with no `OTEL_*` of the real environment.
+fn once_sending(repo: &Repo, receiver: &OtlpReceiver) {
+    let mut serve = repo.klobuk();
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("OTEL_") {
+            serve.env_remove(name);
+        }
+    }
+    let out = serve
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &receiver.url)
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+        .env("OTEL_TRACES_EXPORTER", "none")
+        .args(["serve", "--once"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_run_counted_again_after_telemetry_was_off_adds_only_what_it_cost_since() {
+    let repo = Repo::initialised();
+    use_fake_runtime(&repo);
+    repo.set_config("telemetry.enabled", "true");
+    let task: klobuk_core::IssueId = repo.create_issue("Oil the gate", &[]).parse().unwrap();
+    let other: klobuk_core::IssueId = repo.create_issue("Sweep the yard", &[]).parse().unwrap();
+    let before = OtlpReceiver::start();
+    once_sending(&repo, &before);
+
+    let store = repo.store();
+    let new_run = |issue: &klobuk_core::IssueId| {
+        store
+            .create_run(&klobuk_core::NewRun {
+                issue_id: issue.clone(),
+                runtime: "herdr".into(),
+                worktree: "wt".into(),
+                branch: "feat/x".into(),
+                base_sha: "abc".into(),
+                budget_usd: None,
+            })
+            .unwrap()
+            .id
+    };
+    let to = |run: &str, state: klobuk_core::RunState, cost: f64| {
+        let patch = klobuk_core::RunPatch {
+            state: Some(state),
+            cost_usd: Some(cost),
+            finished_at: Some("2100-01-01T00:00:00Z".into()),
+            ..Default::default()
+        };
+        store.update_run(run, &patch).unwrap();
+    };
+    let mark = |kind: &str| {
+        store
+            .append_event(&NewEvent {
+                kind: kind.into(),
+                issue_id: Some(task.clone()),
+                run_id: None,
+                actor: None,
+                payload: serde_json::json!({}),
+            })
+            .unwrap();
+    };
+    let run = new_run(&task);
+    to(&run, klobuk_core::RunState::Succeeded, 1.5);
+    once_sending(&repo, &before);
+    let cost = before.points("klobuk.run.cost");
+    assert_eq!(cost.len(), 1, "{cost:?}");
+    assert_eq!(cost[0]["asDouble"], 1.5, "{cost:?}");
+
+    repo.set_config("telemetry.enabled", "false");
+    let off = OtlpReceiver::start();
+    once_sending(&repo, &off);
+    mark("made.while_off");
+    to(&new_run(&other), klobuk_core::RunState::Succeeded, 4.0);
+    once_sending(&repo, &off);
+    assert!(off.requests.lock().unwrap().is_empty(), "off sends nothing");
+
+    repo.set_config("telemetry.enabled", "true");
+    let after = OtlpReceiver::start();
+    once_sending(&repo, &after);
+    // sent back and ended again
+    mark("made.after_on");
+    to(&run, klobuk_core::RunState::Working, 1.5);
+    to(&run, klobuk_core::RunState::Succeeded, 2.0);
+    once_sending(&repo, &after);
+
+    let logs = after.logs();
+    assert!(logs.contains("made.after_on"), "{logs}");
+    assert!(!logs.contains("made.while_off"), "{logs}");
+    // neither the run that ended while off nor what was counted before comes with the difference
+    let cost = after.points("klobuk.run.cost");
+    assert_eq!(cost.len(), 1, "{cost:?}");
+    assert_eq!(cost[0]["asDouble"], 0.5, "{cost:?}");
+    // a run is timed once, at its first end
+    let durations = after.points("klobuk.run.duration");
+    assert!(durations.is_empty(), "{durations:?}");
+}
