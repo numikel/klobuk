@@ -235,7 +235,7 @@ Open <http://localhost:3000>: the dashboard **Klobuk** is the home page. It is e
 ### A fake loop, no agent and no cost
 
 With `runtime = "fake"` Klobuk starts no agent and you play the worker's part yourself. It needs no
-Herdr or Claude Code and spends nothing. Run these in a new, empty folder, in bash (Git Bash on
+Herdr and no agent, and no model is asked, so it spends nothing. Run these in a new, empty folder, in bash (Git Bash on
 Windows).
 
 ```sh
@@ -265,8 +265,8 @@ export OTEL_METRIC_EXPORT_INTERVAL=5000
 klobuk serve --dispatch --interval 2
 ```
 
-In a second terminal, in `klobuk-demo`, do the worker's part for the first task, and let the second one
-ask you a question:
+In a second terminal, in `klobuk-demo`, do the worker's part for the first task, and add a third task
+with a question for you:
 
 ```sh
 cd .worktrees/kb-1
@@ -275,13 +275,15 @@ git add fence.txt
 git commit -m "feat: paint the fence"
 echo "# done" > .factory/runs/kb-1/report.md
 klobuk issue finish kb-1 --report .factory/runs/kb-1/report.md
-cd ../kb-2
-klobuk issue comment kb-2 --type QUESTION --to human --body "Which oil?"
+cd ../..
+klobuk issue create --title "Choose the paint"
+klobuk issue comment kb-3 --type QUESTION --to human --body "Which colour?"
 ```
 
-Within about a minute the dashboard shows one run that ended, its gate durations and one thing waiting
-for you. The second worker is counted as active. **Cost stays empty in a fake loop** (there is no model to
-pay), and so do the usage limits and, without a reviewer, the verdicts.
+Within about a minute the dashboard shows one run that ended, its gate duration, one worker active (the
+second task) and one thing waiting for you. **Cost stays empty in a fake loop** (there is no model to
+pay), and so do the review verdicts (no reviewer runs here). The usage limits show only when Claude Code
+is installed: the loop then asks `claude -p /usage`, which makes no model request.
 
 To see that the logs and traces arrived, read the Collector's output:
 
@@ -375,7 +377,7 @@ curl -G http://localhost:3100/loki/api/v1/query_range --data-urlencode 'query={s
 
 Loki writes the dots of attribute names as underscores: `klobuk_event_kind`.
 
-*Run:* yes, Loki 3.7.11 in a container. Remove it with `docker rm -f klobuk-loki`.
+*Run:* yes, Loki 3.7.11 in a container. Remove it with `docker rm -f -v klobuk-loki`.
 
 ## Tempo or Jaeger (traces)
 
@@ -393,7 +395,7 @@ klobuk serve --dispatch
 ```
 
 *Check that data arrives:* open <http://localhost:16686>, choose the service `klobuk` and search. A
-trace appears once a run is over. Remove it with `docker rm -f klobuk-jaeger`.
+trace appears once a run is over. Remove it with `docker rm -f -v klobuk-jaeger`.
 
 *Run:* yes, Jaeger 2.23.0.
 
