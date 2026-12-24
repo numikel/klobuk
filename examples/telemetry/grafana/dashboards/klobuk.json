@@ -45,9 +45,9 @@
   "panels": [
     {
       "id": 1,
-      "title": "Workers active",
+      "title": "Agents at work",
       "type": "stat",
-      "description": "",
+      "description": "Runs of workers and reviewers that start, work, finish or are being verified.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -69,7 +69,8 @@
                 "value": null
               }
             ]
-          }
+          },
+          "noValue": "no loop sending"
         },
         "overrides": []
       },
@@ -86,11 +87,11 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(klobuk_workers_active{vcs_repository_name=~\"$repository\"})",
-          "legendFormat": "workers",
+          "expr": "sum((klobuk_workers_active{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_workers_active{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
+          "legendFormat": "agents",
           "refId": "A",
-          "instant": false,
-          "range": true
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -120,7 +121,8 @@
                 "value": null
               }
             ]
-          }
+          },
+          "noValue": "no loop sending"
         },
         "overrides": []
       },
@@ -137,11 +139,11 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(klobuk_queue_size{vcs_repository_name=~\"$repository\"})",
+          "expr": "sum((klobuk_queue_size{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_queue_size{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
           "legendFormat": "items",
           "refId": "A",
-          "instant": false,
-          "range": true
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -171,7 +173,8 @@
                 "value": null
               }
             ]
-          }
+          },
+          "noValue": "no loop sending"
         },
         "overrides": []
       },
@@ -188,11 +191,11 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(klobuk_waiting_for_owner{vcs_repository_name=~\"$repository\"})",
+          "expr": "sum((klobuk_waiting_for_owner{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_waiting_for_owner{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
           "legendFormat": "waiting",
           "refId": "A",
-          "instant": false,
-          "range": true
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -230,7 +233,8 @@
                 "value": 90
               }
             ]
-          }
+          },
+          "noValue": "no loop sending"
         },
         "overrides": []
       },
@@ -247,11 +251,11 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (window) (klobuk_limit_used_percent{vcs_repository_name=~\"$repository\"})",
+          "expr": "max by (window) ((klobuk_limit_used_percent{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_limit_used_percent{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
           "legendFormat": "{{window}}",
           "refId": "A",
-          "instant": false,
-          "range": true
+          "instant": true,
+          "range": false
         }
       ]
     },
@@ -565,8 +569,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(klobuk_workers_active{vcs_repository_name=~\"$repository\"})",
-          "legendFormat": "workers active",
+          "expr": "sum((klobuk_workers_active{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_workers_active{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
+          "legendFormat": "agents at work",
           "refId": "A",
           "instant": false,
           "range": true
@@ -576,7 +580,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(klobuk_queue_size{vcs_repository_name=~\"$repository\"})",
+          "expr": "sum((klobuk_queue_size{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_queue_size{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
           "legendFormat": "merge queue",
           "refId": "B",
           "instant": false,
@@ -587,7 +591,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(klobuk_waiting_for_owner{vcs_repository_name=~\"$repository\"})",
+          "expr": "sum((klobuk_waiting_for_owner{vcs_repository_name=~\"$repository\"} and on (service_instance_id) (topk by (vcs_repository_name) (1, timestamp(klobuk_waiting_for_owner{vcs_repository_name=~\"$repository\"})) > time() - 90)))",
           "legendFormat": "waiting for you",
           "refId": "C",
           "instant": false,

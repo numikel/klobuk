@@ -155,7 +155,7 @@ the loop) and `vcs.repository.name`, the name of the repository's directory.
 | `klobuk.run.duration` | histogram | s | `role`, `result` | time from start to end of a run |
 | `klobuk.gate.duration` | histogram | s | `gate`, `stage`, `result` | time of each gate that ran |
 | `klobuk.review.verdicts` | counter | | `verdict` | verdicts of the reviewer |
-| `klobuk.workers.active` | gauge | | | workers running |
+| `klobuk.workers.active` | gauge | | | runs of workers and reviewers that are starting, working, finishing or being verified |
 | `klobuk.queue.size` | gauge | | | items of the merge queue on their way |
 | `klobuk.waiting_for_owner` | gauge | | | things that wait for you |
 | `klobuk.limit.used` | gauge | % | `window` | used part of a usage window of the account |
@@ -166,6 +166,9 @@ or `changes`; `window` is `five_hour` or `weekly`. A run that is sent back and e
 once in `klobuk.run.duration`, with the time to its first end; its later cost is added to
 `klobuk.run.cost`. A counter or histogram appears only after something happened, and
 `klobuk.limit.used` only while Klobuk has a reading of the usage limits.
+
+Despite its name, `klobuk.workers.active` counts reviewers as well as workers, so it can be higher than
+`[worker] max_parallel`. A run that is blocked, stalled or over its budget is not counted.
 
 ### Traces
 
@@ -185,7 +188,7 @@ the same trace.
 | `klobuk.content.title`, `klobuk.content.reason` | `run` | only with `include_content` |
 | `langfuse.observation.type=generation` | `work`, `review` | marks a model's work |
 | `gen_ai.request.model` | `work`, `review` | model in the config when the span is sent (none for `work` when `[worker] model` is unset) |
-| `gen_ai.usage.cost` | `work`, `review` | cost in USD |
+| `gen_ai.usage.cost` | `work`, `review` | cost in USD; a loop that reads two ends of a run at once puts its whole cost on the work before the first |
 | `klobuk.wait` | `waiting for owner` | `blocked`, `stalled`, `over_budget` or `permission` |
 | `klobuk.review.round` | `review` | the review round |
 | `klobuk.gate.name`, `klobuk.gate.stage`, `klobuk.gate.result` | `gate <name>` | which gate, where and whether it passed |
@@ -230,7 +233,10 @@ git clone --depth 1 https://github.com/numikel/klobuk.git
 docker compose -f klobuk/examples/telemetry/compose.yaml up -d
 ```
 
-Open <http://localhost:3000>: the dashboard **Klobuk** is the home page. It is empty until a loop sends.
+Open <http://localhost:3000>: the dashboard **Klobuk** is the home page. It is empty until a loop sends. The panels of the
+present state (agents at work, merge queue, waits, usage limits) show only what a loop sent in the last
+90 seconds, so they empty soon after a loop stops; the panels that add up over the time range keep their
+numbers.
 
 ### A fake loop, no agent and no cost
 
@@ -280,7 +286,7 @@ klobuk issue create --title "Choose the paint"
 klobuk issue comment kb-3 --type QUESTION --to human --body "Which colour?"
 ```
 
-Within about a minute the dashboard shows one run that ended, its gate duration, one worker active (the
+Within about a minute the dashboard shows one run that ended, its gate duration, one agent at work (the
 second task) and one thing waiting for you. **Cost stays empty in a fake loop** (there is no model to
 pay), and so do the review verdicts (no reviewer runs here). The usage limits show only when Claude Code
 is installed: the loop then asks `claude -p /usage`, which makes no model request.
@@ -339,8 +345,9 @@ otlp:
   promote_resource_attributes: [service.name, service.instance.id, vcs.repository.name]
 ```
 
-Sessions (`workers = true`) send their counters as deltas, which Prometheus refuses by default: use the
-Collector of the example, or set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative`.
+Sessions (`workers = true`) send their counters as deltas, which Prometheus refuses by default, and a
+variable in the shell of the loop does not change that: a session gets only the variables Klobuk passes
+to it. With `workers = true` use the Collector of the example, which turns the deltas into totals.
 
 In Grafana add a Prometheus data source, then import
 [`klobuk.json`](../examples/telemetry/grafana/dashboards/klobuk.json) (Dashboards → New → Import) and
@@ -349,7 +356,8 @@ pick the data source at the top of the dashboard.
 *Check that data arrives:* open <http://localhost:9090>, query `klobuk_workers_active`. Prometheus
 turns `klobuk.run.cost` into `klobuk_run_cost_USD_total`, a histogram into `..._seconds_count`, `_sum`
 and `_bucket`, and `klobuk.limit.used` into `klobuk_limit_used_percent`. Gauges show up after at most
-`OTEL_METRIC_EXPORT_INTERVAL` (60 seconds by default).
+`OTEL_METRIC_EXPORT_INTERVAL` (60 seconds by default). Keep it below 90 seconds, or the dashboard's
+panels of the present state stay empty between two sends.
 
 *Run:* yes, against Prometheus 3.17 in a single container, not a native install. Importing the
 dashboard into your own Grafana was not run.
