@@ -4,8 +4,7 @@ Klobuk can send data about the factory to a monitoring tool you choose, over Ope
 page explains what that gives you, how to turn it on, what is never sent and how to connect the most
 common receivers.
 
-Telemetry needs **Klobuk 0.4.0 or newer** (`klobuk --version`). Until 0.4.0 is published, build the
-program from the source of the repository.
+Telemetry needs **Klobuk 0.4.0 or newer** (`klobuk --version`).
 
 - [Logs, metrics and traces](#logs-metrics-and-traces)
 - [Turning it on](#turning-it-on)

@@ -1132,14 +1132,14 @@ attempts without progress, so a scanner does not fail your merges. See
 Klobuk tells you when a newer release is out. At most once a day it asks the public GitHub API for the
 latest release,
 [`https://api.github.com/repos/numikel/klobuk/releases/latest`](https://api.github.com/repos/numikel/klobuk/releases/latest).
-The request carries the name and version of klobuk (`User-Agent: klobuk/0.3.0`) and nothing about you,
+The request carries the name and version of klobuk (`User-Agent: klobuk/0.4.0`) and nothing about you,
 your machine or your project; as with every request, GitHub sees the address it comes from. A proxy set
 for the system or in `HTTPS_PROXY` is used.
 
 A newer release is one line in the TUI and in `klobuk repo doctor`:
 
 ```
-new release 0.4.0: https://github.com/numikel/klobuk/releases/tag/v0.4.0
+new release 0.5.0: https://github.com/numikel/klobuk/releases/tag/v0.5.0
 ```
 
 Klobuk downloads and replaces nothing. Draft releases and pre-releases are not named.
@@ -1378,8 +1378,9 @@ gh run download <run-id> --name release-files --dir trial
 
    A failure names the breaking changes: raise the version far enough, or undo the change.
 2. Merge to `main` and wait for green CI, the `audit` job included.
-3. Tag the merge commit and push the tag: `git tag v0.1.2 && git push origin v0.1.2`. In Windows
-   PowerShell 5.1, which has no `&&`: `git tag v0.1.2; if ($LASTEXITCODE -eq 0) { git push origin v0.1.2 }`.
+3. Tag the merge commit and push the tag, with the version of step 1 in place of `<version>`:
+   `git tag v<version> && git push origin v<version>`. In Windows PowerShell 5.1, which has no `&&`:
+   `git tag v<version>; if ($LASTEXITCODE -eq 0) { git push origin v<version> }`.
 4. The run checks that the tag equals the workspace version, runs the gates on Windows and
    Linux, the dependency audit and the semver check, builds the archives (the `binaries` job), then
    waits for a required reviewer of the `release` environment: approve it in the Actions tab. A failed
