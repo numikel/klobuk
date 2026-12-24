@@ -1,0 +1,11 @@
+# Prometheus only receives here (--web.enable-otlp-receiver): it scrapes nothing.
+storage:
+  tsdb:
+    out_of_order_time_window: 30m
+
+otlp:
+  # labels on every series; the others stay on `target_info`
+  promote_resource_attributes:
+    - service.name
+    - service.instance.id
+    - vcs.repository.name

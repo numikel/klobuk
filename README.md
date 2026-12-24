@@ -468,90 +468,10 @@ from the loop, or from another such call. `--log-format json` cannot be combined
 
 #### Telemetry over OTLP
 
-`klobuk serve` can send its logs, metrics and traces to a receiver that speaks OTLP over HTTP: the
-OpenTelemetry Collector, Prometheus, Loki, Langfuse and others. It is off by default:
-
-```toml
-[telemetry]
-enabled = false
-include_content = false  # also send the texts of events and messages, filtered
-workers = false          # also turn on Claude Code's telemetry in worker and reviewer sessions
-```
-
-The receiver is named by the standard variables only, never in `config.toml`, which is committed:
-`OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._LOGS_ENDPOINT`, `..._METRICS_ENDPOINT` and `..._TRACES_ENDPOINT`),
-`..._HEADERS`, `..._PROTOCOL` (`http/protobuf`, the default, or `http/json`; gRPC is not spoken) and
-`..._TIMEOUT`.
-
-```sh
-OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 klobuk serve --dispatch
-```
-
-A kind of data goes out only when a variable names its address: the default local address is never
-used. `OTEL_LOGS_EXPORTER=none`, `OTEL_METRICS_EXPORTER=none`, `OTEL_TRACES_EXPORTER=none` and `OTEL_SDK_DISABLED=true` are
-respected. `klobuk repo doctor` says, for the variables of its own shell, which kinds are on, the host
-each goes to and when the receiver last took it.
-
-- **Logs** are the events and messages of [the JSON output](#the-output-of-the-loop), whatever
-  `--log-format` is. Each event carries `klobuk.event.seq`. The first start with telemetry on begins at
-  the current event; after that, what the receiver did not take is sent again, so an event can arrive
-  twice. What it refuses for what it holds (HTTP 400, 413 or 422, for example an entry older than the
-  receiver accepts) would be refused again: the loop sends the page in halves to find it, leaves it
-  behind and warns once. Switching telemetry off in a running loop sends nothing more and forgets the
-  position.
-- **Metrics**: `klobuk.run.cost` (USD) and `klobuk.run.duration` (s) by `role` and `result`,
-  `klobuk.gate.duration` (s) by `gate`, `stage` and `result`, `klobuk.review.verdicts` by `verdict`,
-  the gauges `klobuk.workers.active`, `klobuk.queue.size` (items of the merge queue on their way) and
-  `klobuk.waiting_for_owner`, and `klobuk.limit.used` (%) by `window`. No metric carries an issue
-  number. A run that is sent back and ends again is counted once in `klobuk.run.duration`, with the
-  time to its first end; its later cost is added to `klobuk.run.cost`.
-- **Traces**: one for each worker run, with the run as the root span and under it `work`, `waiting for owner`,
-  `gate <name>`, `review` and `merge`, with the times of the stored events. Work and waits are sent when the
-  run succeeds, fails or is aborted; a gate, a review and a turn in the merge queue when it is over. The root
-  is sent when the run is merged, skipped, failed, aborted or replaced by a new attempt
-  (`klobuk.run.outcome`), so a run that is still going has none. The ids come from the run and its events: a
-  restarted loop adds to the same trace. Every span has `session.id`, the name of the repository's directory
-  and the issue (`my-project/asf-12`). `work` and `review` also have `gen_ai.request.model`, the model of the
-  config at the time of sending (none for `work` when `[worker] model` is unset), and `gen_ai.usage.cost` in
-  USD; a loop that reads two ends of a run at once puts its whole cost on the work before the first.
-- Every record has `service.name=klobuk`, `service.version`, `service.instance.id` (new at each start)
-  and `vcs.repository.name`, the name of the repository's directory.
-
-Without `include_content` no text somebody wrote leaves: an event carries the fields listed for its
-kind, and a message only its level, issue and run. With it, texts are added after the home paths are
-rewritten and the watched words of the [private file](#what-the-export-keeps-out-of-git) are replaced.
-When that file cannot be read, the texts stay in. Of a trace, these are the title of the issue and the
-reason the run ended, on the root span.
-
-[Langfuse](https://langfuse.com/integrations/native/opentelemetry) takes traces only, so name the
-address of the traces and leave the general one unset:
-
-```sh
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://cloud.langfuse.com/api/public/otel/v1/traces
-export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer <secret key>,langfuse-project-id=<project id>,x-langfuse-ingestion-version=4"
-klobuk serve --dispatch
-```
-
-A receiver that is down or slow does not hold up the loop: it warns once and goes on. Stopping the loop
-waits at most 5 seconds for what is still to be sent.
-
-**Worker and reviewer sessions.** With `workers = true` as well, every session started from then on
-sends Claude Code's own [metrics and events](https://code.claude.com/docs/en/monitoring-usage) (tokens,
-cost, tools used); traces stay off. It sends them to the address the `OTEL_EXPORTER_OTLP_*` variables
-of the process that starts it name for metrics and logs, with the resource attributes `klobuk.issue`
-(of a reviewer: the reviewed issue), `klobuk.run`, `klobuk.run.attempt`, `klobuk.role` (`worker` or
-`reviewer`) and `vcs.repository.name`, after those of your own `OTEL_RESOURCE_ATTRIBUTES`. Prompts,
-answers, tool input and tool output are not sent, whatever `include_content` says. Claude Code adds
-attributes of its own, among them your account's, such as the e-mail address; drop what you do not want
-in the Collector. Do not add the cost the sessions report to `klobuk.run.cost`: both count the same money.
-
-An agent can read the environment of its session, so no key of the receiver goes there: the header and
-client key variables are set to nothing. An address with a user, password, query or fragment is not
-passed on, and neither is one of another computer with a path other than `/v1/metrics` or `/v1/logs`,
-since such a path can be a token. Point the sessions at a Collector on your computer that adds the key itself, for example
-`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:4318/v1/metrics` and the same for `LOGS`. With
-`workers = true`, `klobuk repo doctor` says where the sessions send and warns when that address needs a
-key.
+With `[telemetry] enabled = true` (off by default), `klobuk serve` sends its logs, metrics and traces over
+OpenTelemetry to a receiver you name in the environment; it needs klobuk 0.4.0 or newer. See
+[Telemetry](https://github.com/numikel/klobuk/blob/main/docs/OPENTELEMETRY.md) for how to turn it on, what is
+never sent and an example with a dashboard.
 
 #### Keeping the computer awake
 

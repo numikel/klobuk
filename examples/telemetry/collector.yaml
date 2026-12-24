@@ -1,0 +1,40 @@
+# The Collector takes all three kinds of data. Metrics go on to Prometheus. Logs and traces are
+# only counted on the Collector's own output, so you can see that they arrive.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Claude Code adds these about your account by default; they are not stored.
+  attributes/drop_account:
+    actions:
+      - { key: user.email, action: delete }
+      - { key: user.id, action: delete }
+      - { key: user.account_uuid, action: delete }
+      - { key: user.account_id, action: delete }
+      - { key: organization.id, action: delete }
+  # Claude Code sends its counters as deltas, and Prometheus takes totals.
+  delta_to_cumulative:
+
+exporters:
+  otlp_http/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [attributes/drop_account, delta_to_cumulative]
+      exporters: [otlp_http/prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [attributes/drop_account]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [attributes/drop_account]
+      exporters: [debug]
