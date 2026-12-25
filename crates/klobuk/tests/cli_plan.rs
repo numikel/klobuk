@@ -549,3 +549,160 @@ fn the_shipped_prd_prompt_asks_for_the_marker_that_is_counted() {
         assert!(prompt.contains(marker), "the prompt does not ask for {marker}");
     }
 }
+
+/// One problem of each kind: task 1 has no criteria and names a file that is neither tracked nor new;
+/// tasks 1 and 2 share a new file and neither depends on the other.
+const FLAWED_PLAN: &str = r#"# Tea Plan
+
+### Task 1: Brew
+
+**Files:**
+- Create: `src/brew.rs`
+- Modify: `src/kettel.rs`
+
+### Task 2: Serve [parallel]
+
+**Files:**
+- Modify: `src/brew.rs`
+
+- [ ] the cup is served
+"#;
+
+fn flawed_warnings() -> serde_json::Value {
+    serde_json::json!([
+        { "kind": "no_criteria", "tasks": [1] },
+        { "kind": "unmatched_pattern", "tasks": [1], "pattern": "src/kettel.rs" },
+        { "kind": "shared_files", "tasks": [1, 2] },
+    ])
+}
+
+const WARNING_LINES: [&str; 3] = [
+    "warning: task 1 has no acceptance criteria",
+    "warning: task 1: `src/kettel.rs` matches no tracked file and is not listed as new",
+    "warning: tasks 1 and 2 share files and neither depends on the other",
+];
+
+fn warning_lines(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| l.starts_with("warning: ")).collect()
+}
+
+fn printed(mut klobuk: std::process::Command, args: &[&str]) -> String {
+    let out = klobuk.args(args).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn import_warns_in_the_dry_run_and_still_creates_every_issue() {
+    let r = Repo::initialised();
+    let file = r.path().join("tea.md");
+    std::fs::write(&file, FLAWED_PLAN).unwrap();
+    let plan = file.to_str().unwrap();
+
+    let text = printed(r.klobuk(), &["plan", "import", plan, "--dry-run"]);
+    assert_eq!(warning_lines(&text), WARNING_LINES, "{text}");
+    let dry = r.ok(&["plan", "import", plan, "--dry-run"]);
+    assert_eq!(dry["warnings"], flawed_warnings(), "{dry}");
+    assert_eq!(r.ok(&["issue", "list"]).as_array().unwrap().len(), 0);
+
+    let res = r.ok(&["plan", "import", plan]);
+    assert_eq!(res["warnings"], flawed_warnings(), "{res}");
+    assert_eq!(res["created"].as_array().unwrap().len(), 2, "{res}");
+    // the run that only skips says it again
+    let text = printed(r.klobuk(), &["plan", "import", plan]);
+    assert_eq!(warning_lines(&text), WARNING_LINES, "{text}");
+}
+
+#[test]
+fn import_of_a_plan_without_problems_has_no_warning() {
+    let r = Repo::initialised();
+    let file = r.path().join("tea.md");
+    let md = "### Task 1: Brew\n**Files:**\n- Create: `src/brew.rs`\n- Modify: `README.txt`\n- [ ] brewed\n";
+    std::fs::write(&file, md).unwrap();
+    let plan = file.to_str().unwrap();
+    for args in [
+        &["plan", "import", plan, "--dry-run"][..],
+        &["plan", "import", plan],
+    ] {
+        let res = r.ok(args);
+        assert!(res.get("warnings").is_none(), "{res}");
+        let text = printed(r.klobuk(), args);
+        assert!(warning_lines(&text).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn import_dry_run_outside_a_repository_leaves_the_patterns_unchecked() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tea.md");
+    std::fs::write(&file, FLAWED_PLAN).unwrap();
+    let text = printed(
+        common::klobuk_at(dir.path(), dir.path()),
+        &["plan", "import", file.to_str().unwrap(), "--dry-run"],
+    );
+    assert_eq!(
+        warning_lines(&text),
+        [WARNING_LINES[0], WARNING_LINES[2]],
+        "{text}"
+    );
+}
+
+#[test]
+fn plan_new_warns_from_the_planner_output_and_still_creates_the_issues() {
+    let mut v = canned();
+    v["issues"]["tasks"] = serde_json::json!([
+        { "number": 1, "title": "Brew", "body": "", "file_scope": ["src/brew.rs", "src/kettel.rs"],
+          "new_files": ["src/brew.rs"], "acceptance": [], "depends_on": [] },
+        { "number": 2, "title": "Serve", "body": "", "file_scope": ["src/brew.rs"],
+          "acceptance": ["the cup is served"], "depends_on": [] }
+    ]);
+    let r = Repo::initialised();
+    fake_llm(&r, v);
+
+    let text = plan_new_text(&r, &["--dry-run"]);
+    assert_eq!(warning_lines(&text), WARNING_LINES, "{text}");
+    let text = plan_new_text(&r, &[]);
+    assert_eq!(warning_lines(&text), WARNING_LINES, "{text}");
+    assert!(text.contains("2 issue(s) created"), "{text}");
+
+    let idea = r.path().join("idea.md");
+    let res = r.ok(&["plan", "new", "--from", idea.to_str().unwrap()]);
+    assert_eq!(res["warnings"], flawed_warnings(), "{res}");
+    assert_eq!(res["skipped"].as_array().unwrap().len(), 2, "{res}");
+}
+
+#[test]
+fn the_shipped_prompts_name_no_outside_methodology_or_tool() {
+    for file in ["idea-to-prd.md", "prd-to-issues.md"] {
+        let prompt = shipped_prompt(file).to_ascii_lowercase();
+        for name in [
+            "superpowers",
+            "spec-kit",
+            "speckit",
+            "bmad",
+            "openspec",
+            "taskmaster",
+            "kiro",
+            "10x",
+        ] {
+            assert!(!prompt.contains(name), "{file} names {name}");
+        }
+    }
+}
+
+#[test]
+fn the_issues_stage_asks_for_the_new_files_it_has_a_field_for() {
+    let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("methodologies/klobuk-default/schemas/issues.json");
+    let schema: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(schema).unwrap()).unwrap();
+    assert_eq!(
+        schema["properties"]["tasks"]["items"]["properties"]["new_files"]["type"],
+        "array"
+    );
+    assert!(shipped_prompt("prd-to-issues.md").contains("`new_files`"));
+}

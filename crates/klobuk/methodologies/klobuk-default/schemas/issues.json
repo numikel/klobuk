@@ -21,6 +21,7 @@
           "title": { "type": "string" },
           "body": { "type": "string" },
           "file_scope": { "type": "array", "items": { "type": "string" } },
+          "new_files": { "type": "array", "items": { "type": "string" } },
           "acceptance": { "type": "array", "items": { "type": "string" } },
           "depends_on": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
           "estimate": { "type": "string", "enum": ["XS", "S", "M", "L"] }

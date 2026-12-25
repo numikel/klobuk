@@ -294,6 +294,20 @@ form the `klobuk-default` prompt asks for: a `### Q1: …` heading and a `Blocks
 line. A question without a readable `Blocks:` line counts as blocking. A methodology you copied
 earlier keeps its old prompt, so add that form there if you want the note.
 
+`plan new` and `plan import` (both also with `--dry-run`) warn about what can be seen without a
+model. A warning stops nothing: the issues and the exit code are the same. `--json` carries them in
+`warnings`, each with `kind`, `tasks` and, for a pattern, `pattern`.
+
+- `warning: task 2 has no acceptance criteria`
+- ``warning: task 2: `src/x.rs` matches no tracked file and is not listed as new``
+- `warning: tasks 1 and 3 share files and neither depends on the other`
+
+A task names the files it creates in `new_files` (the `klobuk-default` prompt and schema ask for it);
+an imported task list names them with the `Create:` and `Add:` labels of its `**Files:**` block, and a
+`spec-kit` list has no such label. A methodology you copied earlier keeps its old schema, so every new
+file is warned about until you add `new_files` to it. `plan import --dry-run` outside a git repository
+does not check the patterns.
+
 Fix what the planner got wrong:
 
 ```bash

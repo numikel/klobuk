@@ -5,8 +5,9 @@
 //! lines as acceptance, `[parallel]` to drop the implicit dependency on the previous task and
 //! `**Depends on:** Task 1, Task 2` for explicit ones.
 
+use crate::scheduler::scopes_conflict;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub struct DraftTask {
     pub title: String,
     pub body: String,
     pub file_scope: Vec<String>,
+    /// The entries of `file_scope` that the task creates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_files: Vec<String>,
     pub acceptance: Vec<String>,
     /// Task numbers this task depends on (explicit, or the implicit previous task).
     pub depends_on: Vec<u32>,
@@ -184,6 +188,13 @@ fn item_paths(item: &str) -> Vec<String> {
     }
 }
 
+/// Whether the label of a Files item says that its paths do not exist yet.
+fn names_new_files(item: &str) -> bool {
+    let body = item.trim_start_matches('*').to_ascii_lowercase();
+    (body.starts_with("create") || body.starts_with("add"))
+        && (is_labelled_item(item) || paths_after_keyword(item).is_some())
+}
+
 /// `**Files:**`, or a bare `**Files**` / `Files to touch` heading; `files/list.txt` and
 /// `files.toml` are paths: a heading has a colon, a space or the end of the line after "files".
 fn is_files_line(bare: &str) -> bool {
@@ -308,6 +319,7 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
                 title: t,
                 body: String::new(),
                 file_scope: Vec::new(),
+                new_files: Vec::new(),
                 acceptance: Vec::new(),
                 depends_on: Vec::new(),
                 parallel,
@@ -385,7 +397,11 @@ pub fn parse_md_tasks(md: &str) -> Result<ParsedPlan, PlanParseError> {
         }
         if files_mode && trimmed.starts_with("- ") {
             let item = trimmed.trim_start_matches("- ");
-            task.file_scope.extend(item_paths(item));
+            let paths = item_paths(item);
+            if names_new_files(item) {
+                task.new_files.extend(paths.iter().cloned());
+            }
+            task.file_scope.extend(paths);
             continue;
         }
         files_mode = false;
@@ -600,6 +616,7 @@ pub fn parse_spec_kit(md: &str) -> Result<ParsedPlan, PlanParseError> {
             title: title_txt.clone(),
             body: phase_name.clone(),
             file_scope: scope,
+            new_files: Vec::new(),
             acceptance: vec![format!("T{number:03} done: {title_txt}")],
             depends_on: deps,
             parallel,
@@ -635,6 +652,111 @@ pub fn parse_spec_kit(md: &str) -> Result<ParsedPlan, PlanParseError> {
         tasks,
         ignored: Vec::new(),
     })
+}
+
+/// What can be wrong with a plan and found without a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanWarningKind {
+    NoCriteria,
+    UnmatchedPattern,
+    SharedFiles,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanWarning {
+    pub kind: PlanWarningKind,
+    /// Task numbers of the plan: one, or the two that share files.
+    pub tasks: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+impl std::fmt::Display for PlanWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tasks: Vec<String> = self.tasks.iter().map(u32::to_string).collect();
+        let tasks = tasks.join(" and ");
+        match self.kind {
+            PlanWarningKind::NoCriteria => write!(f, "task {tasks} has no acceptance criteria"),
+            PlanWarningKind::UnmatchedPattern => write!(
+                f,
+                "task {tasks}: `{}` matches no tracked file and is not listed as new",
+                self.pattern.as_deref().unwrap_or_default()
+            ),
+            PlanWarningKind::SharedFiles => {
+                write!(f, "tasks {tasks} share files and neither depends on the other")
+            }
+        }
+    }
+}
+
+/// Whether task `from` depends on task `on`, directly or through other tasks.
+fn depends_on(tasks: &[DraftTask], from: u32, on: u32) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![from];
+    while let Some(number) = stack.pop() {
+        for t in tasks.iter().filter(|t| t.number == number) {
+            for &d in &t.depends_on {
+                if d == on {
+                    return true;
+                }
+                if seen.insert(d) {
+                    stack.push(d);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks `plan` against the `tracked` files of the repository; `None` when there is no repository to
+/// ask, which leaves the patterns unchecked. Patterns are compared as the scheduler compares scopes,
+/// over the tracked files and the new files of every task.
+pub fn check_plan(plan: &ParsedPlan, tracked: Option<&[String]>) -> Vec<PlanWarning> {
+    let new_files: BTreeSet<&String> = plan.tasks.iter().flat_map(|t| &t.new_files).collect();
+    let mut files: Vec<String> = tracked.unwrap_or_default().to_vec();
+    files.extend(new_files.iter().map(|f| (*f).clone()));
+    let everything = ["**".to_string()];
+    let warning = |kind, tasks: &[u32], pattern: Option<&String>| PlanWarning {
+        kind,
+        tasks: tasks.to_vec(),
+        pattern: pattern.cloned(),
+    };
+
+    let mut out = Vec::new();
+    for t in &plan.tasks {
+        if t.acceptance.iter().all(|a| a.trim().is_empty()) {
+            out.push(warning(PlanWarningKind::NoCriteria, &[t.number], None));
+        }
+        if tracked.is_none() {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for p in t.file_scope.iter().filter(|p| seen.insert(*p)) {
+            // a glob the scheduler cannot read matches nothing
+            let matched = new_files.contains(p)
+                || scopes_conflict(std::slice::from_ref(p), &everything, &files, &[]).unwrap_or(false);
+            if !matched {
+                out.push(warning(PlanWarningKind::UnmatchedPattern, &[t.number], Some(p)));
+            }
+        }
+    }
+    for (i, a) in plan.tasks.iter().enumerate() {
+        for b in &plan.tasks[i + 1..] {
+            // an empty scope conflicts with everything for the scheduler, but names no file
+            if a.file_scope.is_empty()
+                || b.file_scope.is_empty()
+                || depends_on(&plan.tasks, a.number, b.number)
+                || depends_on(&plan.tasks, b.number, a.number)
+            {
+                continue;
+            }
+            if scopes_conflict(&a.file_scope, &b.file_scope, &files, &[]).unwrap_or(false) {
+                out.push(warning(PlanWarningKind::SharedFiles, &[a.number, b.number], None));
+            }
+        }
+    }
+    out
 }
 
 /// What the PRD's open questions add up to.

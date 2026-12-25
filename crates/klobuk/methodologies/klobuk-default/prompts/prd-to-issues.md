@@ -42,6 +42,8 @@ Before writing tasks, read the repository with Read, Glob and Grep: the layout, 
 
 `file_scope`: repository-relative paths and globs (`src/plan.rs`, `tests/**`, `assets/screenshots/**`), complete in the sense above. A `*` or `**` that means a glob stays in the path.
 
+`new_files`: the entries of `file_scope` that the task creates, written the same way. Every other entry must match a file the repository already tracks, or one that another task creates.
+
 `acceptance`: 2–6 statements, each settled by one of the reviewer's three ways. Write each as an observable result: a command that passes (name it, for example `cargo test -p core --test plan`), a behaviour with concrete input and output, or a file or text that must exist. Include the key edge cases and security behaviours from the body, and one criterion for the test evidence, for example "tests cover every changed behaviour, and the report lists each mutation tried and the test that caught it". Leave out criteria nobody can check from the diff or a command, such as "the code is clean" or "performance is good".
 
 `depends_on`: numbers of the tasks that must merge first; empty for tasks that can start at once.

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use klobuk_core::config::PlannerCfg;
-use klobuk_core::plan::{count_open_questions, IgnoredCheckboxes, OpenQuestions};
+use klobuk_core::plan::{check_plan, count_open_questions, IgnoredCheckboxes, OpenQuestions, PlanWarning};
 use klobuk_core::*;
 use klobuk_runtime::llm::{planner_from_config, Structured, StructuredRequest};
 use serde::Serialize;
@@ -15,7 +15,8 @@ use serde_json::Value;
 
 use super::method::{active_prompts, ActivePrompts};
 use crate::cli::{Cli, PlanCmd};
-use crate::ctx::{Ctx, FACTORY_DIR};
+use crate::ctx::{start_dir, Ctx, FACTORY_DIR};
+use crate::git;
 use crate::output::{AppError, ErrorCode, Rendered};
 
 #[derive(Serialize)]
@@ -26,6 +27,8 @@ struct DryRun {
     tasks: Vec<DraftTask>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ignored_checkboxes: Vec<IgnoredCheckboxes>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<PlanWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prd_path: Option<String>,
     /// `plan new` only: what the PRD leaves open.
@@ -40,6 +43,8 @@ struct ImportResult {
     skipped: Vec<IssueId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ignored_checkboxes: Vec<IgnoredCheckboxes>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<PlanWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +92,18 @@ fn ignored_notes(ignored: &[IgnoredCheckboxes]) -> String {
         .collect()
 }
 
+/// What a reader of the plan should look at; none of it stops the plan. `root` is the repository whose
+/// tracked files the file scopes are held against, when there is one.
+fn warnings_of(plan: &ParsedPlan, root: Option<&Path>) -> Vec<PlanWarning> {
+    let tracked = root.and_then(|r| git::tracked_files(r).ok());
+    check_plan(plan, tracked.as_deref())
+}
+
+/// One line per warning; empty when there is none.
+fn warning_notes(warnings: &[PlanWarning]) -> String {
+    warnings.iter().map(|w| format!("\nwarning: {w}")).collect()
+}
+
 /// Asks the owner to deal with the PRD's open questions before the loop starts the tasks; empty when
 /// it has none.
 fn questions_note(questions: OpenQuestions, prd_path: &str) -> String {
@@ -108,14 +125,18 @@ fn questions_note(questions: OpenQuestions, prd_path: &str) -> String {
 }
 
 /// `prd` is the PRD path and its open questions: `plan new` has them, `plan import` does not.
-fn dry_run_view(plan: &ParsedPlan, prd: Option<(String, OpenQuestions)>) -> Result<Rendered, AppError> {
+fn dry_run_view(
+    plan: &ParsedPlan,
+    warnings: Vec<PlanWarning>,
+    prd: Option<(String, OpenQuestions)>,
+) -> Result<Rendered, AppError> {
     let note = prd
         .as_ref()
         .map(|(path, questions)| questions_note(*questions, path))
         .unwrap_or_default();
     let (prd_path, questions) = prd.unzip();
     let text = format!(
-        "{}\n{}\n{}{}{note}",
+        "{}\n{}\n{}{}{}{note}",
         plan.title,
         plan.goal.as_deref().unwrap_or(""),
         plan.tasks
@@ -126,7 +147,8 @@ fn dry_run_view(plan: &ParsedPlan, prd: Option<(String, OpenQuestions)>) -> Resu
             ))
             .collect::<Vec<_>>()
             .join("\n"),
-        ignored_notes(&plan.ignored)
+        ignored_notes(&plan.ignored),
+        warning_notes(&warnings)
     );
     Rendered::new(
         &DryRun {
@@ -135,6 +157,7 @@ fn dry_run_view(plan: &ParsedPlan, prd: Option<(String, OpenQuestions)>) -> Resu
             goal: plan.goal.clone(),
             tasks: plan.tasks.clone(),
             ignored_checkboxes: plan.ignored.clone(),
+            warnings,
             prd_path,
             questions,
         },
@@ -213,6 +236,7 @@ fn create_from_plan(
         created,
         skipped,
         ignored_checkboxes: plan.ignored.clone(),
+        warnings: Vec::new(),
         slug: None,
         prd_path: None,
         cost_usd: None,
@@ -230,13 +254,17 @@ fn import(
     let text = read_md(file)?;
     let plan = parse_plan(&text, format).map_err(|e| AppError::validation(e.to_string()))?;
     if dry_run {
-        return dry_run_view(&plan, None);
+        // a dry run needs no factory, so it finds the repository on its own
+        let root = start_dir(cli).and_then(|dir| git::locate_root(&dir)).ok();
+        return dry_run_view(&plan, warnings_of(&plan, root.as_deref()), None);
     }
     let ctx = Ctx::load(cli)?;
+    let warnings = warnings_of(&plan, Some(&ctx.root));
     let prefix = file.to_string_lossy().replace('\\', "/");
-    let res = create_from_plan(&ctx, &plan, &prefix, no_epic)?;
+    let mut res = create_from_plan(&ctx, &plan, &prefix, no_epic)?;
+    res.warnings = warnings;
     let text = format!(
-        "imported {}: {} created, {} skipped{}{}",
+        "imported {}: {} created, {} skipped{}{}{}",
         plan.title,
         res.created.len(),
         res.skipped.len(),
@@ -244,7 +272,8 @@ fn import(
             .as_ref()
             .map(|e| format!(", epic {e}"))
             .unwrap_or_default(),
-        ignored_notes(&res.ignored_checkboxes)
+        ignored_notes(&res.ignored_checkboxes),
+        warning_notes(&res.warnings)
     );
     Rendered::new(&res, text)
 }
@@ -303,6 +332,7 @@ fn tasks_from_value(v: &Value) -> Result<ParsedPlan, AppError> {
                 .to_string(),
             body: t.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
             file_scope: strs(t.get("file_scope")),
+            new_files: strs(t.get("new_files")),
             acceptance: strs(t.get("acceptance")),
             depends_on: t
                 .get("depends_on")
@@ -521,22 +551,25 @@ fn new(
         last,
     } = run_stages(llm.as_ref(), &ctx.root, cfg, &method, &idea, slug)?;
     let plan = tasks_from_value(&last)?;
+    let warnings = warnings_of(&plan, Some(&ctx.root));
     if dry_run {
-        return dry_run_view(&plan, Some((prd_path, questions)));
+        return dry_run_view(&plan, warnings, Some((prd_path, questions)));
     }
     let mut res = create_from_plan(&ctx, &plan, &format!("plan:{slug}"), no_epic)?;
     res.slug = Some(slug.clone());
     res.prd_path = Some(prd_path.clone());
     res.cost_usd = Some(cost);
     res.questions = Some(questions);
+    res.warnings = warnings;
     let text = format!(
-        "plan `{slug}`: PRD at {prd_path}; {} issue(s) created, {} skipped{}; llm cost ${cost:.3}{}",
+        "plan `{slug}`: PRD at {prd_path}; {} issue(s) created, {} skipped{}; llm cost ${cost:.3}{}{}",
         res.created.len(),
         res.skipped.len(),
         res.epic
             .as_ref()
             .map(|e| format!(", epic {e}"))
             .unwrap_or_default(),
+        warning_notes(&res.warnings),
         questions_note(questions, &prd_path)
     );
     Rendered::new(&res, text)
