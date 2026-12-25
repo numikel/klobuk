@@ -1166,7 +1166,7 @@ your own". The folder `.worktrees/tet-4` holds the copy of the project in which 
 
 | What you see | What it means | With a helper | On your own |
 | --- | --- | --- | --- |
-| `over_budget` | The agent used up its cost limit and stands still. | Ask the helper whether to raise the limit or split the task. | Raise the limit of this task, for example to 8 USD: press `b`, or type `klobuk run budget tet-4 8`. |
+| `over_budget` | The agent used up its cost limit and stands still. | Ask the helper whether to raise the limit or split the task. | Raise the limit of this task, for example to 8 USD: press `b`, clear the old number with `Ctrl+U`, type 8 and press `Enter`. Or type `klobuk run budget tet-4 8`. |
 | `merge failed` | The tests failed after joining with the rest, and the rounds of fixes ran out, or the reviewer could not be run. | Paste the prompt above. | See the reason: `klobuk merge history tet-4`. Fix the code in `.worktrees/tet-4`, commit there and type `klobuk merge retry tet-4`. |
 | `merge blocked` | Two changes touched the same place and the agent could not sort it out. | Paste the prompt above. | In `.worktrees/tet-4` type `git rebase main`, fix the files it names, then `git add` them and `git rebase --continue`. At the end, in the folder of the game: `klobuk merge retry tet-4`. |
 | `raise limit` | The reviewer rejected the change as many times as allowed. | Read the findings: Board, the task, `v`. Then allow one more round, as below, or make the task more precise. | The same. |
@@ -1180,12 +1180,13 @@ you. The Now view shows `raise limit`. The example is about task `tet-4`:
 1. **Read the findings.** Press `2` (Board), select the task, press `v`. If the findings are small
    and concrete, another round makes sense. If new ones keep coming, it is better to simplify or
    split the task.
-2. **Raise the limit by one.** Press `7` (Config), go down to `review.max_rounds` with `j`, press
-   `Enter`, type a number one higher, press `Enter`.
+2. **Raise the limit by one.** Press `7` (Config), go down to the row `Review rounds` with `j` and
+   press `Enter`. The field opens with the current number in it. Clear it with `Ctrl+U`, type a number
+   one higher and press `Enter`.
 3. **Send the agent back to fix them.** Press `4` (Inbox), select the row of the task, press `r`,
    paste the text below and press `Enter`. The rest happens by itself: the fixes, the tests and a new
    review.
-4. **After the merge, put the old limit back**, because it applies to every task.
+4. **After the merge, put the old limit back** the same way, because it applies to every task.
 
 ```text
 The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4 --dossier), fix all of them with tests, then finish again.
