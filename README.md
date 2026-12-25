@@ -988,9 +988,21 @@ klobuk lane clean mp-3 --dry-run
 klobuk lane clean mp-3           # removes .worktrees/mp-3 once merged; refuses dirty or unmerged lanes
 ```
 
-A removal that could not finish can leave a folder under `.worktrees/` that git no longer lists as a
-worktree. `klobuk repo doctor` names such folders; look inside, delete the folder and run
-`git worktree prune`.
+The clean-up after a merge (`[merge] clean_after`) removes worktrees the same way, without force.
+On Windows it also copes with two things that stop a plain `git worktree remove`:
+
+- **Paths over 260 characters** (a build inside the worktree can make them): git gets
+  `core.longpaths=true` for that one call. No git config file is changed.
+- **A directory still in use:** git drops the worktree from its list and cannot delete all of it.
+  `klobuk serve` (and `klobuk merge tick`) tries again after 1, 2, 5, 15, 30 and 60 minutes, also
+  after a restart, without holding up other work. Each try first closes the terminals of the task and of its reviews that are still open. When the tries are used up you get a BLOCKER
+  comment naming the directory and the reason; close what uses it and run `klobuk lane clean <id>`.
+
+Junctions inside a worktree (`npm link` and pnpm make them) are removed as links before git runs,
+because Git for Windows would otherwise delete what they point to.
+
+Any other folder under `.worktrees/` that git no longer lists as a worktree is never deleted.
+`klobuk repo doctor` names it; look inside, delete the folder and run `git worktree prune`.
 
 ## How a worker runs
 

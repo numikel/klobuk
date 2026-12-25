@@ -256,7 +256,7 @@ fn worktrees_check(ctx: &Ctx) -> Check {
                     r.reason, r.id
                 )
             } else {
-                "klobuk is still trying to remove it".to_string()
+                "klobuk tries again while `klobuk serve` runs".to_string()
             };
             *entry = format!("{target} ({note})");
         }

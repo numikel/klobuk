@@ -4795,6 +4795,61 @@ mod in_use {
         assert!(!wt_dir(&f, &f.issue).exists() && removals(&f).is_empty());
     }
 
+    /// A merge whose first close of the worker's terminal fails, while the terminal holds a file.
+    fn merged_with_a_terminal_that_will_not_close(times: usize) -> (F, std::fs::File) {
+        let f = setup();
+        ignore_target(&f);
+        finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+        let fail = vec![serde_json::json!({ "error": "socket closed" }); times];
+        fake(&f)
+            .script(serde_json::json!({ "close_workspace": fail }))
+            .unwrap();
+        let handle = hold(&f, &f.issue);
+        let res = f.repo.ok(&["merge", "tick", "--once"]);
+        assert_eq!(res["items"][0]["state"], "merged", "{res}");
+        (f, handle)
+    }
+
+    fn blocker(f: &F) -> String {
+        let comments = store(f).comments(&f.issue.parse().unwrap()).unwrap();
+        comments
+            .into_iter()
+            .find(|c| c.kind == CommentType::Blocker)
+            .expect("a BLOCKER for the owner")
+            .body
+    }
+
+    #[test]
+    fn a_later_try_closes_the_terminal_that_stayed_open_and_then_removes_the_directory() {
+        let (f, handle) = merged_with_a_terminal_that_will_not_close(1);
+        assert_eq!(fake(&f).open_workspaces(), ["f:w1"], "the first close failed");
+
+        // still held: the try closes the terminal before it fails at the file
+        tick_when_due(&f);
+        assert_eq!(fake(&f).open_workspaces(), Vec::<String>::new());
+        assert_eq!(removals(&f)[0]["tries"], 2);
+
+        drop(handle);
+        tick_when_due(&f);
+        assert!(!wt_dir(&f, &f.issue).exists() && removals(&f).is_empty());
+    }
+
+    #[test]
+    fn the_message_to_the_owner_tells_of_a_terminal_that_is_still_open() {
+        let (f, _handle) = merged_with_a_terminal_that_will_not_close(20);
+        for _ in 0..6 {
+            tick_when_due(&f);
+        }
+        assert!(blocker(&f).contains("terminal"), "{}", blocker(&f));
+
+        // and not when the terminal was closed
+        let (f, _handle, _) = merged_while_held();
+        for _ in 0..6 {
+            tick_when_due(&f);
+        }
+        assert!(!blocker(&f).contains("terminal"), "{}", blocker(&f));
+    }
+
     #[test]
     fn another_directory_under_the_same_name_is_not_deleted() {
         let (f, handle, _) = merged_while_held();

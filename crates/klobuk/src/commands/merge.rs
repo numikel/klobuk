@@ -2390,6 +2390,38 @@ fn close_reviews_as(ctx: &Ctx, id: &IssueId, reason: &str, run_state: RunState, 
     }
 }
 
+/// Every run of the merged `issue` and of its reviews.
+fn merged_runs(ctx: &Ctx, issue: &IssueId) -> Vec<Run> {
+    let mut issues = vec![issue.clone()];
+    issues.extend(review_children(ctx, issue).unwrap_or_default());
+    let mut runs = ctx.store.runs(None, false).unwrap_or_default();
+    runs.retain(|r| issues.contains(&r.issue_id));
+    runs
+}
+
+/// Before a later try to remove a directory of the merged `issue`: closes the terminals of its
+/// finished runs and of those of its reviews that are still open (a live run's is its worker's).
+/// `true` when one could not be closed or looked at, so it may still be open.
+pub(crate) fn close_merged_terminals(ctx: &Ctx, issue: &IssueId) -> bool {
+    let Ok(rt) = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root) else {
+        return false;
+    };
+    let mut runs = merged_runs(ctx, issue);
+    runs.retain(|r| r.state.is_terminal());
+    // `close_run_workspaces` says which it closed; a failure it only records
+    let failures = || -> Vec<Option<u64>> {
+        runs.iter()
+            .map(|r| {
+                let last = ctx.store.last_run_event(&r.id, "workspace.close_failed");
+                last.ok().flatten().map(|e| e.seq)
+            })
+            .collect()
+    };
+    let before = failures();
+    close_run_workspaces(ctx, &*rt, &runs, &mut || {});
+    failures() != before
+}
+
 /// `merged`: issue `done`, claim released, workspace closed, FYI to all, event.
 fn finalize_merged(
     ctx: &Ctx,
@@ -2415,11 +2447,7 @@ fn finalize_merged(
     close_reviews(ctx, &item.issue_id, "review approved, branch merged");
     if let Ok(rt) = klobuk_runtime::from_config(&ctx.config.worker.runtime, &ctx.root) {
         // every run, not only the item's: an aborted one may have left its pane, as may a reviewer
-        let mut issues = vec![item.issue_id.clone()];
-        issues.extend(review_children(ctx, &item.issue_id).unwrap_or_default());
-        let mut runs = ctx.store.runs(None, false).unwrap_or_default();
-        runs.retain(|r| issues.contains(&r.issue_id));
-        close_run_workspaces(ctx, &*rt, &runs, &mut || {});
+        close_run_workspaces(ctx, &*rt, &merged_runs(ctx, &item.issue_id), &mut || {});
         if run.as_ref().is_some_and(|r| r.workspace_id.is_some()) {
             let _ = rt.notify(
                 &format!("klobuk {} merged", item.issue_id),
@@ -2654,8 +2682,16 @@ pub fn retry_removals(ctx: &Ctx) -> Result<(), AppError> {
         let (event, reason) = match outcome {
             lane::Retried::Removed => (CLEANED, None),
             lane::Retried::Refused(why) => (CLEAN_REFUSED, Some(why)),
-            lane::Retried::GaveUp(why) => {
+            lane::Retried::GaveUp { why, terminal_open } => {
                 let why = format!("gave up after {} tries: {why}", record.tries);
+                let why = if terminal_open {
+                    format!(
+                        "{why}; a terminal of the task or of a review could not be closed and may be what \
+                         holds it"
+                    )
+                } else {
+                    why
+                };
                 comment(
                     ctx,
                     &record.issue,

@@ -7,6 +7,7 @@ use klobuk_core::{Claim, IssueId, IssueStore, Vcs, VcsError};
 use klobuk_vcs::GitCli;
 use serde::{Deserialize, Serialize};
 
+use super::merge::close_merged_terminals;
 use crate::cli::{Cli, LaneCmd};
 use crate::ctx::{write_json, Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
@@ -171,8 +172,12 @@ pub(crate) enum Retried {
     Removed,
     /// Final: the checks refuse the lane now, or the directory is another one.
     Refused(String),
-    /// The tries are used up; the record stays for `repo doctor` and `lane clean`.
-    GaveUp(String),
+    /// The tries are used up; the record stays for `repo doctor` and `lane clean`. With
+    /// `terminal_open`, a terminal of the task could not be closed before the last try.
+    GaveUp {
+        why: String,
+        terminal_open: bool,
+    },
 }
 
 /// One try for every unfinished removal that is due. A claimed lane or one with an active run waits.
@@ -196,6 +201,7 @@ pub(crate) fn retry_removals(ctx: &Ctx) -> Result<Vec<(Removal, Retried)>, AppEr
             keep_removal(ctx, &id, Some(record));
             continue;
         }
+        let terminal_open = close_merged_terminals(ctx, &record.issue);
         // still listed: the process died or the removal did not start, so every check is made again
         let outcome = match GitCli.worktree_listed(&ctx.root, &wt) {
             Ok(true) => clean_lane(ctx, &id, false, Some((&record.issue, record.kind))).map(drop),
@@ -220,7 +226,7 @@ pub(crate) fn retry_removals(ctx: &Ctx) -> Result<Vec<(Removal, Retried)>, AppEr
                     }
                     if kept.gave_up {
                         let why = kept.reason.clone();
-                        done.push((kept, Retried::GaveUp(why)));
+                        done.push((kept, Retried::GaveUp { why, terminal_open }));
                     }
                 }
             },
