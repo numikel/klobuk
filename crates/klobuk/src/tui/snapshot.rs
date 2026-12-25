@@ -148,6 +148,8 @@ pub struct Snapshot {
     pub queue: Vec<MergeItem>,
     /// Newest first.
     pub events: Vec<Event>,
+    /// Every planning run the store holds, oldest first; read from all events, not only the kept ones.
+    pub plans: Vec<PlanView>,
     /// One row per editable config key, read from `.factory/config.toml`.
     pub config: Vec<ConfigRow>,
     /// When the snapshot was taken, RFC 3339 UTC (the clock of the ages).
@@ -219,6 +221,46 @@ pub struct Snapshot {
     pub updates_check: bool,
     /// The newer release an earlier look found.
     pub update: Option<Newer>,
+}
+
+/// A run of `klobuk plan new` and whether its process ended without saying how it went.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanView {
+    pub run: PlanRun,
+    pub cut_off: bool,
+}
+
+/// The planning runs of `events` (oldest first). One with no end whose process no longer holds its
+/// lock was cut off.
+fn load_plans(ctx: &Ctx, events: &[Event]) -> Result<Vec<PlanView>, AppError> {
+    let mut runs = plan_runs(events);
+    let dead: BTreeSet<String> = runs
+        .iter()
+        .filter(|r| r.end.is_none() && serve_pulse::plan_alive(&ctx.root, &r.id) == Some(false))
+        .map(|r| r.id.clone())
+        .collect();
+    if !dead.is_empty() {
+        // a plan stores its end before it lets go of the lock: read what arrived since `events`
+        let newer = ctx
+            .store
+            .events_since(events.last().map_or(0, |e| e.seq), usize::MAX)?;
+        runs = plan_runs(events.iter().chain(&newer));
+    }
+    Ok(runs
+        .into_iter()
+        .map(|run| PlanView {
+            cut_off: run.end.is_none() && dead.contains(&run.id),
+            run,
+        })
+        .collect())
+}
+
+/// `40 s`, `1 min 12 s`.
+pub fn span_of(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds} s"),
+        _ => format!("{} min {} s", seconds / 60, seconds % 60),
+    }
 }
 
 /// The loop as [`serve_pulse::liveness`] sees it, with the mode its restart command is shown in and what
@@ -1279,6 +1321,7 @@ pub fn load_snapshot(
         .collect(); // ordered by seq: the last (newest) round of an issue wins
     let issues = store.list_issues(&IssueFilter::default())?;
     let review_rounds = review_rounds(&issues, &events);
+    let plans = load_plans(ctx, &events)?;
     let mut older: Vec<Event> = Vec::new();
     if events.len() > LOG_LIMIT {
         let newest = events.split_off(events.len() - LOG_LIMIT);
@@ -1479,6 +1522,7 @@ pub fn load_snapshot(
             .cloned()
             .collect(),
         events,
+        plans,
         config: config_rows(config_text.as_deref().unwrap_or_default()),
         now,
         utc_offset_secs,

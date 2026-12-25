@@ -18,13 +18,14 @@ use klobuk_core::run::{
     ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, PERMISSION_ANSWERED, PERMISSION_ASKED, RUN_LOST,
 };
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
+use klobuk_core::{PLAN_FAILED, PLAN_FINISHED, PLAN_STARTED, PLAN_STEP_ENDED, PLAN_STEP_STARTED};
 
 use crate::commands::config::display;
 use crate::commands::merge::{GATES_REUSED, GATE_RERUN, PARKED, REVIEW_LINE_UNREAD, UNPARKED};
 use crate::commands::repo::listed_first;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::{b, Binding, Group, Slot, HELP_MOVE, HELP_OPEN, NORMAL};
-use crate::tui::snapshot::{move_selection, offset_of, parse_time, text_width, trunc, Snapshot};
+use crate::tui::snapshot::{move_selection, offset_of, parse_time, span_of, text_width, trunc, Snapshot};
 use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
@@ -582,6 +583,53 @@ fn permission_answered(e: &Event) -> Option<Said> {
     said(sym, format!("permission request #{n} {what}"), &[])
 }
 
+/// The sentence of an event of `klobuk plan new`; a dry run says so on every line.
+fn planning(e: &Event) -> Option<Said> {
+    let dry = (e.payload["dry_run"] == true).then(|| "dry run, no issues".to_string());
+    let step = || {
+        format!(
+            "planning step {}/{} {}",
+            count(e, "number").unwrap_or(0),
+            count(e, "of").unwrap_or(0),
+            text(e, "step").unwrap_or("?")
+        )
+    };
+    let cost = e.payload["cost_usd"].as_f64().map(|c| format!("${c:.3}"));
+    let time = e.payload["seconds"].as_u64().map(span_of);
+    match e.kind.as_str() {
+        PLAN_STARTED => {
+            let steps = count(e, "steps").map(|n| plural(n, "step", "steps"));
+            said(Sym::Working, "planning started", &[dry, steps])
+        }
+        PLAN_STEP_STARTED => said(Sym::Working, format!("{} started", step()), &[dry]),
+        PLAN_STEP_ENDED => {
+            let (sym, how) = if e.payload["ok"] == true {
+                (Sym::Done, "done")
+            } else {
+                (Sym::Failed, "failed")
+            };
+            said(sym, format!("{} {how}", step()), &[dry, time, cost])
+        }
+        PLAN_FINISHED => {
+            let epic = text(e, "epic").map(|id| format!("epic {id}"));
+            let issues = dry
+                .is_none()
+                .then(|| count(e, "created").map(|n| plural(n, "new issue", "new issues")))
+                .flatten();
+            said(Sym::Done, "planning finished", &[dry, epic, issues, time, cost])
+        }
+        _ => said(
+            Sym::Failed,
+            "planning failed",
+            &[
+                dry,
+                text(e, "reason").map(str::to_string),
+                text(e, "command").map(str::to_string),
+            ],
+        ),
+    }
+}
+
 /// `gate <name> <what> · <why>`, for a gate run that the infrastructure stopped.
 fn rerun_line(e: &Event, what: &str) -> Option<Said> {
     let gate = text(e, "gate").unwrap_or("?");
@@ -632,6 +680,7 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             ),
             &[text(e, "error").and_then(first_line)],
         ),
+        PLAN_STARTED | PLAN_STEP_STARTED | PLAN_STEP_ENDED | PLAN_FINISHED | PLAN_FAILED => planning(e),
         "run.state" => run_state(snap, idx, e),
         "run.stop" | "claim.taken" | "claim.released" => None,
         PERMISSION_ASKED => permission_asked(e),

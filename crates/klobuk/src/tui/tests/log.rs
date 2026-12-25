@@ -1406,3 +1406,57 @@ fn a_verdict_line_that_was_not_read_is_told_with_its_round_and_text() {
         )]
     );
 }
+
+#[test]
+fn every_planning_event_has_its_sentence_and_a_dry_run_says_so() {
+    use serde_json::json;
+    let plan = |seq: u64, kind: &str, epic: Option<&str>, payload: serde_json::Value| {
+        ev(seq, "2026-11-06T11:00:00Z", kind, epic, payload)
+    };
+    let s = log_desk(vec![
+        plan(
+            6,
+            "plan.failed",
+            None,
+            json!({ "dry_run": true, "reason": "step `prd` ran out of turns",
+                    "command": "klobuk config set planner.max_turns 30" }),
+        ),
+        plan(
+            5,
+            "plan.finished",
+            Some("asf-40"),
+            json!({ "dry_run": false, "epic": "asf-40", "created": 3, "seconds": 95, "cost_usd": 1.5 }),
+        ),
+        plan(
+            4,
+            "plan.step_ended",
+            None,
+            json!({ "dry_run": false, "step": "issues", "number": 2, "of": 2, "ok": false, "seconds": 4 }),
+        ),
+        plan(
+            3,
+            "plan.step_ended",
+            None,
+            json!({ "dry_run": false, "step": "prd", "number": 1, "of": 2, "ok": true,
+                    "seconds": 72, "cost_usd": 0.412 }),
+        ),
+        plan(
+            2,
+            "plan.step_started",
+            None,
+            json!({ "dry_run": false, "step": "prd", "number": 1, "of": 2 }),
+        ),
+        plan(1, "plan.started", None, json!({ "dry_run": true, "steps": 2 })),
+    ]);
+    assert_eq!(
+        lines(&s),
+        [
+            "✗ planning failed · dry run, no issues · step `prd` ran out of turns · klobuk config set planner.max_turns 30",
+            "✓ planning finished · epic asf-40 · 3 new issues · 1 min 35 s · $1.500",
+            "✗ planning step 2/2 issues failed · 4 s",
+            "✓ planning step 1/2 prd done · 1 min 12 s · $0.412",
+            "● planning step 1/2 prd started",
+            "● planning started · dry run, no issues · 2 steps",
+        ]
+    );
+}
