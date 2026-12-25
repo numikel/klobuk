@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use klobuk_core::config::PlannerCfg;
 use klobuk_core::plan::{check_plan, count_open_questions, IgnoredCheckboxes, OpenQuestions, PlanWarning};
 use klobuk_core::*;
 use klobuk_runtime::llm::{planner_from_config, Structured, StructuredRequest};
+use klobuk_store::serve_pulse;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -410,7 +412,6 @@ fn step_error(
     };
     let (n, of) = position;
     let artifacts = artifacts_note(plan_dir);
-    let raised = |current: f64, floor: f64| if current > 0.0 { current * 2.0 } else { floor };
     let (code, text) = match run.subtype {
         "error_max_budget_usd" => (
             ErrorCode::BudgetExceeded,
@@ -444,6 +445,158 @@ fn step_error(
     AppError::new(code, text)
 }
 
+/// What one `klobuk plan new` says while it runs: events in the store, for the TUI and the log, and
+/// the start and end of each step on stderr. A store that cannot take an event does not stop a plan
+/// that costs money.
+struct Progress<'a> {
+    store: &'a dyn IssueStore,
+    plan: String,
+    dry_run: bool,
+    quiet: bool,
+    since: Instant,
+    /// What the steps that ended cost.
+    cost: f64,
+    /// The step that failed: its name, and the error code its failure has.
+    failed_step: Option<(String, ErrorCode)>,
+}
+
+impl<'a> Progress<'a> {
+    fn new(store: &'a dyn IssueStore, plan: String, dry_run: bool, quiet: bool) -> Self {
+        Progress {
+            store,
+            plan,
+            dry_run,
+            quiet,
+            since: Instant::now(),
+            cost: 0.0,
+            failed_step: None,
+        }
+    }
+
+    fn record(&self, event: PlanEvent) {
+        if let Err(e) = self
+            .store
+            .append_event(&event.to_new_event(&self.plan, self.dry_run))
+        {
+            eprintln!("warning: the progress of the plan was not stored: {e}");
+        }
+    }
+
+    fn say(&self, line: &str) {
+        if !self.quiet {
+            eprintln!("plan: {line}");
+        }
+    }
+
+    fn step_started(&self, name: &str, (number, of): (usize, usize)) {
+        self.say(&format!("step {number}/{of} `{name}` started"));
+        self.record(PlanEvent::StepStarted {
+            name: name.into(),
+            number,
+            of,
+        });
+    }
+
+    fn step_ended(
+        &mut self,
+        name: &str,
+        (number, of): (usize, usize),
+        since: Instant,
+        ok: bool,
+        cost_usd: Option<f64>,
+    ) {
+        let seconds = since.elapsed().as_secs();
+        self.cost += cost_usd.unwrap_or_default();
+        let how = if ok { "done" } else { "failed" };
+        let cost = cost_usd.map(|c| format!(", ${c:.3}")).unwrap_or_default();
+        self.say(&format!("step {number}/{of} `{name}` {how} in {seconds} s{cost}"));
+        self.record(PlanEvent::StepEnded {
+            name: name.into(),
+            number,
+            of,
+            ok,
+            seconds,
+            cost_usd,
+        });
+    }
+
+    /// Stores how the plan ended. The text of an error may quote the planner, and so the idea: the
+    /// event holds a sentence of its own and the command that helps.
+    fn ended(&self, outcome: &Result<Planned, AppError>, cfg: &PlannerCfg) {
+        let event = match outcome {
+            Ok(done) => PlanEvent::Finished {
+                epic: done.epic.clone(),
+                created: done.created,
+                skipped: done.skipped,
+                seconds: self.since.elapsed().as_secs(),
+                cost_usd: self.cost,
+            },
+            Err(e) => {
+                let step = self.failed_step.as_ref();
+                let (reason, command) = failure_words(e.code, step.map(|(name, _)| name.as_str()), cfg);
+                PlanEvent::Failed {
+                    code: serde_json::to_value(e.code)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default(),
+                    reason,
+                    command,
+                }
+            }
+        };
+        self.record(event);
+    }
+}
+
+/// The limit a step that ran out is given next.
+fn raised(current: f64, floor: f64) -> f64 {
+    if current > 0.0 {
+        current * 2.0
+    } else {
+        floor
+    }
+}
+
+/// Why a plan failed, in words that quote nothing, and the command that helps.
+fn failure_words(code: ErrorCode, step: Option<&str>, cfg: &PlannerCfg) -> (String, String) {
+    let at = step.map(|s| format!("step `{s}` ")).unwrap_or_default();
+    let (reason, command) = match code {
+        ErrorCode::BudgetExceeded => (
+            format!("{at}ran out of budget"),
+            format!(
+                "klobuk config set planner.budget_usd {}",
+                raised(cfg.budget_usd, 5.0)
+            ),
+        ),
+        ErrorCode::TurnsExceeded => (
+            format!("{at}ran out of turns"),
+            format!(
+                "klobuk config set planner.max_turns {}",
+                raised(f64::from(cfg.max_turns), 15.0)
+            ),
+        ),
+        ErrorCode::OutputRetriesExceeded => (
+            format!("{at}never produced output of its schema"),
+            "klobuk config set planner.model opus".into(),
+        ),
+        _ if step.is_some() => (format!("{at}failed in the planner"), "klobuk doctor".into()),
+        ErrorCode::Validation => (
+            "the task list of the planner cannot be used".into(),
+            "klobuk plan new".into(),
+        ),
+        _ => ("the plan could not be written".into(), "klobuk doctor".into()),
+    };
+    (reason, command)
+}
+
+/// What a plan that succeeded made.
+struct Planned {
+    rendered: Rendered,
+    epic: Option<IssueId>,
+    created: usize,
+    skipped: usize,
+}
+
 /// What the prompt stages produced.
 struct Staged {
     slug: String,
@@ -465,6 +618,7 @@ fn run_stages(
     method: &ActivePrompts,
     idea: &str,
     slug: Option<&str>,
+    progress: &mut Progress<'_>,
 ) -> Result<Staged, AppError> {
     let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
     let mut input = idea.to_string();
@@ -484,10 +638,24 @@ fn run_stages(
             budget_usd: cfg.budget_usd,
             add_dirs: vec![],
         };
-        let out = llm.run(&request).map_err(|e| {
-            let finished = dir.as_ref().map(|(_, d)| d.as_path());
-            step_error(&stage.schema_name, (i + 1, method.stages.len()), cfg, finished, e)
-        })?;
+        let position = (i + 1, method.stages.len());
+        progress.step_started(&stage.schema_name, position);
+        let since = Instant::now();
+        let out = match llm.run(&request) {
+            Ok(out) => out,
+            Err(e) => {
+                let spent = match &e {
+                    RuntimeError::Protocol(m) => stopped_run(m).and_then(|run| run.cost.parse().ok()),
+                    _ => None,
+                };
+                progress.step_ended(&stage.schema_name, position, since, false, spent);
+                let finished = dir.as_ref().map(|(_, d)| d.as_path());
+                let error = step_error(&stage.schema_name, position, cfg, finished, e);
+                progress.failed_step = Some((stage.schema_name.clone(), error.code));
+                return Err(error);
+            }
+        };
+        progress.step_ended(&stage.schema_name, position, since, true, Some(out.cost_usd));
         cost += out.cost_usd;
         let (_, plan_dir) = match &dir {
             Some(d) => d,
@@ -543,19 +711,57 @@ fn new(
     let cfg = &ctx.config.planner;
     let llm = planner_from_config(&cfg.runner, &ctx.root)
         .map_err(|e| AppError::new(ErrorCode::Backend, e.to_string()))?;
+    // the lock comes first: a stored start without it would read as a plan that was cut off
+    let (plan, _lock) = serve_pulse::lock_plan(&ctx.root).map_err(AppError::io)?;
+    let mut progress = Progress::new(&ctx.store, plan, dry_run, cli.quiet);
+    progress.record(PlanEvent::Started {
+        steps: method.stages.iter().map(|s| s.schema_name.clone()).collect(),
+    });
+    let outcome = plan_and_create(
+        &ctx,
+        llm.as_ref(),
+        &method,
+        &idea,
+        dry_run,
+        no_epic,
+        slug,
+        &mut progress,
+    );
+    progress.ended(&outcome, cfg);
+    outcome.map(|done| done.rendered)
+}
+
+/// The part of `plan new` whose start and end the store holds.
+#[allow(clippy::too_many_arguments)]
+fn plan_and_create(
+    ctx: &Ctx,
+    llm: &dyn Structured,
+    method: &ActivePrompts,
+    idea: &str,
+    dry_run: bool,
+    no_epic: bool,
+    slug: Option<&str>,
+    progress: &mut Progress<'_>,
+) -> Result<Planned, AppError> {
+    let cfg = &ctx.config.planner;
     let Staged {
         slug,
         prd_path,
         questions,
         cost,
         last,
-    } = run_stages(llm.as_ref(), &ctx.root, cfg, &method, &idea, slug)?;
+    } = run_stages(llm, &ctx.root, cfg, method, idea, slug, progress)?;
     let plan = tasks_from_value(&last)?;
     let warnings = warnings_of(&plan, Some(&ctx.root));
     if dry_run {
-        return dry_run_view(&plan, warnings, Some((prd_path, questions)));
+        return Ok(Planned {
+            rendered: dry_run_view(&plan, warnings, Some((prd_path, questions)))?,
+            epic: None,
+            created: 0,
+            skipped: 0,
+        });
     }
-    let mut res = create_from_plan(&ctx, &plan, &format!("plan:{slug}"), no_epic)?;
+    let mut res = create_from_plan(ctx, &plan, &format!("plan:{slug}"), no_epic)?;
     res.slug = Some(slug.clone());
     res.prd_path = Some(prd_path.clone());
     res.cost_usd = Some(cost);
@@ -572,7 +778,12 @@ fn new(
         warning_notes(&res.warnings),
         questions_note(questions, &prd_path)
     );
-    Rendered::new(&res, text)
+    Ok(Planned {
+        rendered: Rendered::new(&res, text)?,
+        epic: res.epic.clone(),
+        created: res.created.len(),
+        skipped: res.skipped.len(),
+    })
 }
 
 #[cfg(test)]
@@ -631,12 +842,22 @@ mod tests {
             "issues": { "tasks": [] },
         }});
         std::fs::write(&state, canned.to_string()).unwrap();
+        let store = klobuk_store::SqliteStore::open(&root.path().join("factory.db")).unwrap();
+        let mut progress = Progress::new(&store, "p".into(), false, true);
         let llm = StopsAt {
             fake: FakeLlm::new(&state),
             failing,
             stdout,
         };
-        let res = run_stages(&llm, root.path(), cfg, &two_stages(), "an idea", None);
+        let res = run_stages(
+            &llm,
+            root.path(),
+            cfg,
+            &two_stages(),
+            "an idea",
+            None,
+            &mut progress,
+        );
         (root, res)
     }
 

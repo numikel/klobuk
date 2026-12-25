@@ -1,6 +1,8 @@
 mod common;
 
 use common::Repo;
+use klobuk_core::IssueStore;
+use klobuk_store::SqliteStore;
 
 const PLAN: &str = r#"# Greeting Feature Implementation Plan
 
@@ -705,4 +707,202 @@ fn the_issues_stage_asks_for_the_new_files_it_has_a_field_for() {
         "array"
     );
     assert!(shipped_prompt("prd-to-issues.md").contains("`new_files`"));
+}
+
+/// The planning events of the store, oldest first: kind and payload.
+fn plan_events(repo: &Repo) -> Vec<(String, serde_json::Value)> {
+    let store = SqliteStore::open(&repo.path().join(".factory/factory.db")).unwrap();
+    store
+        .events_since(0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("plan."))
+        .map(|e| (e.kind, e.payload))
+        .collect()
+}
+
+/// An idea with a word nothing else in the repository holds.
+fn secret_idea(repo: &Repo) -> String {
+    let idea = repo.path().join("idea.md");
+    std::fs::write(&idea, "Build the zebrafinch exporter.\n").unwrap();
+    idea.to_str().unwrap().to_string()
+}
+
+fn assert_no_idea(repo: &Repo) {
+    let store = SqliteStore::open(&repo.path().join(".factory/factory.db")).unwrap();
+    for e in store.events_since(0, usize::MAX).unwrap() {
+        let text = serde_json::to_string(&e).unwrap();
+        assert!(!text.contains("zebrafinch"), "the idea is in {}", e.kind);
+    }
+}
+
+#[test]
+fn plan_new_stores_the_start_the_steps_and_the_epic_of_the_plan() {
+    let r = Repo::initialised();
+    fake_llm(&r, canned());
+    let res = r.ok(&["plan", "new", "--from", &secret_idea(&r)]);
+    let events = plan_events(&r);
+    let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "plan.started",
+            "plan.step_started",
+            "plan.step_ended",
+            "plan.step_started",
+            "plan.step_ended",
+            "plan.finished"
+        ]
+    );
+    let plan = &events[0].1["plan"];
+    assert!(events
+        .iter()
+        .all(|(_, p)| &p["plan"] == plan && p["dry_run"] == false));
+    assert_eq!(events[0].1["steps"], 2);
+    assert_eq!(events[0].1["names"], serde_json::json!(["prd", "issues"]));
+    let end = &events[4].1;
+    assert_eq!(
+        (&end["step"], &end["number"], &end["of"], &end["ok"]),
+        (
+            &serde_json::json!("issues"),
+            &serde_json::json!(2),
+            &serde_json::json!(2),
+            &serde_json::json!(true)
+        )
+    );
+    assert!(end["seconds"].is_u64() && end["cost_usd"].is_f64(), "{end}");
+    let finished = &events[5].1;
+    assert_eq!(finished["epic"], res["epic"]);
+    assert_eq!(finished["created"], 2);
+    // the epic names its plan: the event belongs to it
+    let store = SqliteStore::open(&r.path().join(".factory/factory.db")).unwrap();
+    let last = store.events_since(0, usize::MAX).unwrap();
+    let last = last.iter().rfind(|e| e.kind == "plan.finished").unwrap();
+    assert_eq!(last.issue_id.as_ref().unwrap().as_str(), "asf-1");
+    assert_no_idea(&r);
+    assert!(
+        std::fs::read_dir(r.path().join(".factory/runs"))
+            .unwrap()
+            .all(|f| !f.unwrap().file_name().to_string_lossy().starts_with("plan-")),
+        "a plan that ended leaves no lock file"
+    );
+}
+
+#[test]
+fn plan_new_dry_run_is_marked_in_its_events() {
+    let r = Repo::initialised();
+    fake_llm(&r, canned());
+    r.ok(&["plan", "new", "--from", &secret_idea(&r), "--dry-run"]);
+    let events = plan_events(&r);
+    assert_eq!(events.len(), 6);
+    assert!(events.iter().all(|(_, p)| p["dry_run"] == true));
+    assert!(events[5].1["epic"].is_null());
+    assert_eq!(events[5].1["created"], 0);
+    assert_no_idea(&r);
+}
+
+#[test]
+fn a_failed_plan_stores_the_reason_and_a_command_and_not_what_the_planner_said() {
+    let r = Repo::initialised();
+    let mut only_prd = canned();
+    only_prd.as_object_mut().unwrap().remove("issues");
+    fake_llm(&r, only_prd);
+    r.err(&["plan", "new", "--from", &secret_idea(&r)]);
+    let events = plan_events(&r);
+    let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds[3..],
+        ["plan.step_started", "plan.step_ended", "plan.failed"]
+    );
+    assert_eq!(events[4].1["ok"], false);
+    let failed = &events[5].1;
+    assert_eq!(failed["code"], "backend");
+    assert_eq!(failed["reason"], "step `issues` failed in the planner");
+    assert_eq!(failed["command"], "klobuk doctor");
+    assert_no_idea(&r);
+
+    // a task list the planner got wrong fails after the steps
+    let mut bad = canned();
+    bad["issues"]["tasks"][0]["depends_on"] = serde_json::json!([9]);
+    fake_llm(&r, bad);
+    r.err(&["plan", "new", "--from", &secret_idea(&r)]);
+    let events = plan_events(&r);
+    let (kind, failed) = events.last().unwrap();
+    assert_eq!(kind, "plan.failed");
+    assert_eq!(failed["code"], "validation");
+    assert_eq!(failed["reason"], "the task list of the planner cannot be used");
+    assert_eq!(failed["command"], "klobuk plan new");
+    assert_no_idea(&r);
+}
+
+#[test]
+fn progress_goes_to_stderr_and_stdout_is_as_before() {
+    let r = Repo::initialised();
+    fake_llm(&r, canned());
+    let idea = secret_idea(&r);
+    let run = |extra: &[&str]| {
+        let out = r
+            .klobuk()
+            .args(["plan", "new", "--from", &idea, "--dry-run"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (stdout, stderr) = run(&[]);
+    for line in [
+        "plan: step 1/2 `prd` started",
+        "plan: step 1/2 `prd` done in 0 s, $0.000",
+        "plan: step 2/2 `issues` started",
+        "plan: step 2/2 `issues` done in 0 s, $0.000",
+    ] {
+        assert!(stderr.contains(line), "missing `{line}` in: {stderr}");
+    }
+    assert!(!stdout.contains("plan: step"), "{stdout}");
+    assert!(stdout.starts_with("Greeting feature\n"), "{stdout}");
+    let (json, stderr) = run(&["--json"]);
+    assert_eq!(json.lines().count(), 1, "{json}");
+    assert!(json.starts_with("{\"ok\":true"), "{json}");
+    assert!(stderr.contains("plan: step 1/2"), "{stderr}");
+    for extra in [&["--quiet"][..], &["--quiet", "--json"][..]] {
+        let (stdout, stderr) = run(extra);
+        assert!(!stderr.contains("plan: step"), "{stderr}");
+        assert_eq!(stdout.is_empty(), !extra.contains(&"--json"), "{stdout}");
+    }
+}
+
+#[test]
+fn the_steps_of_a_plan_are_those_of_the_methodology() {
+    let r = Repo::initialised();
+    let mut three = canned();
+    three["review"] = serde_json::json!({ "note": "fine" });
+    fake_llm(&r, three);
+    local_methodology(&r, "three", "PRD please.\n");
+    let manifest = r.path().join(".factory/methodologies/three/manifest.toml");
+    let s = std::fs::read_to_string(&manifest).unwrap().replace("\r\n", "\n");
+    let middle = "[[stage]]\nid = \"prd-review\"\ntitle = \"Review\"\nkind = \"prompt\"\n\
+                  prompt = \"prompts/idea-to-prd.md\"\nschema = \"schemas/review.json\"\n\n\
+                  [[stage]]\nid = \"prd-to-issues\"";
+    let s = s.replace("[[stage]]\nid = \"prd-to-issues\"", middle);
+    std::fs::write(&manifest, s).unwrap();
+    std::fs::write(
+        manifest.with_file_name("schemas").join("review.json"),
+        "{\"type\":\"object\"}",
+    )
+    .unwrap();
+    r.ok(&["plan", "new", "--from", &secret_idea(&r), "--dry-run"]);
+    let events = plan_events(&r);
+    assert_eq!(
+        events[0].1["names"],
+        serde_json::json!(["prd", "review", "issues"])
+    );
+    assert_eq!(events.len(), 8);
+    assert_eq!(
+        (&events[5].1["number"], &events[5].1["of"]),
+        (&serde_json::json!(3), &serde_json::json!(3))
+    );
 }
