@@ -24,6 +24,9 @@ real project.
 Watch the promo film, under two minutes: [English subtitles](https://klobuk.michalsk.pl/media/klobuk_promo_en.mp4)
 ([Polish](https://klobuk.michalsk.pl/media/klobuk_promo_pl.mp4)). Project site: [klobuk.michalsk.pl](https://klobuk.michalsk.pl/).
 
+**Not a programmer?** The [user guide](https://github.com/numikel/klobuk/blob/main/docs/USER_GUIDE.md)
+goes step by step from an idea to a working game.
+
 ## Why Klobuk
 
 A *kłobuk* is a household spirit from the folklore of Warmia and Masuria, usually seen as a black
