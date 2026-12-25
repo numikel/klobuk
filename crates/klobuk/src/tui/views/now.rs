@@ -547,12 +547,34 @@ fn row_step(snap: &Snapshot, need: &Need) -> (String, Option<String>) {
     }
 }
 
-/// The planning runs the view lists: those that still run.
+/// How long a plan that failed or was cut off stays listed when no newer plan starts.
+const PLAN_KEPT_SECS: u64 = 24 * 60 * 60;
+
+/// The planning runs the view lists: those that still run, and those that failed or were cut off
+/// until a newer plan starts, for [`PLAN_KEPT_SECS`] at most.
 fn shown_plans(snap: &Snapshot) -> Vec<&PlanView> {
+    let superseded = |p: &PlanView| {
+        snap.plans
+            .iter()
+            .any(|o| o.run.id != p.run.id && o.run.started_at > p.run.last_at)
+    };
     snap.plans
         .iter()
-        .filter(|p| p.run.end.is_none() && !p.cut_off)
+        .filter(|p| match &p.run.end {
+            Some((_, PlanEnd::Finished { .. })) => false,
+            None if !p.cut_off => true,
+            _ => !superseded(p) && seconds_since(snap, &p.run.last_at) < PLAN_KEPT_SECS,
+        })
         .collect()
+}
+
+/// Why `plan` stopped and the command that helps; `None` while it runs.
+fn trouble(plan: &PlanView) -> Option<(&str, &str)> {
+    match &plan.run.end {
+        Some((_, PlanEnd::Failed { reason, command })) => Some((reason, command)),
+        None if plan.cut_off => Some(("the plan was cut off: its process ended", "klobuk plan new")),
+        _ => None,
+    }
 }
 
 /// Seconds from `then` to the time of the snapshot.
@@ -581,6 +603,9 @@ fn planning_lines(snap: &Snapshot, width: usize, theme: &Theme) -> Vec<Line<'sta
             let cost = |c: &Option<f64>| c.map(|c| format!("${c:.3}")).unwrap_or_default();
             let (mark, time, cost, style) = match &step.state {
                 PlanStepState::Waiting => ("[ ]", "waiting".to_string(), String::new(), theme.dim()),
+                PlanStepState::Running(_) if plan.cut_off => {
+                    ("[!]", "cut off".to_string(), String::new(), theme.warn())
+                }
                 PlanStepState::Running(since) => (
                     "[ ]",
                     format!("running {}", span_of(seconds_since(snap, since))),
@@ -604,6 +629,16 @@ fn planning_lines(snap: &Snapshot, width: usize, theme: &Theme) -> Vec<Line<'sta
                 fit(&time, STEP_TIME_W)
             );
             lines.push(Line::styled(trunc(row.trim_end(), width), style));
+        }
+        if let Some((reason, command)) = trouble(plan) {
+            for (i, part) in wrap_text(reason, width.saturating_sub(10))
+                .into_iter()
+                .enumerate()
+            {
+                let lead = if i == 0 { "[!] " } else { "    " };
+                lines.push(Line::styled(format!("     {lead}{part}"), theme.warn()));
+            }
+            lines.push(Line::raw(format!("         {command}")));
         }
     }
     lines.push(Line::raw(""));

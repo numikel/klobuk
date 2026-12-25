@@ -497,6 +497,8 @@ pub struct PlanRun {
     pub id: String,
     pub dry_run: bool,
     pub started_at: String,
+    /// When it last stored an event: for a failed run, when it failed.
+    pub last_at: String,
     pub steps: Vec<PlanStep>,
     /// `None` while it runs, and for a run that was cut off.
     pub end: Option<(String, PlanEnd)>,
@@ -519,6 +521,7 @@ pub fn plan_runs<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<PlanRun
                 id: id.to_string(),
                 dry_run: p["dry_run"] == true,
                 started_at: e.ts.clone(),
+                last_at: e.ts.clone(),
                 steps: names
                     .filter_map(|n| n.as_str())
                     .map(|n| PlanStep {
@@ -533,6 +536,7 @@ pub fn plan_runs<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<PlanRun
         let Some(run) = runs.iter_mut().find(|r| r.id == id) else {
             continue;
         };
+        run.last_at.clone_from(&e.ts);
         let text = |key: &str| p[key].as_str().unwrap_or_default().to_string();
         let step = p["number"]
             .as_u64()

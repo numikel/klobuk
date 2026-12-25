@@ -1,9 +1,9 @@
 mod common;
 
 use common::{git, Repo};
-use klobuk_core::{now_rfc3339, IssueStore, MergePatch, MergeState, RunPatch, RunState};
+use klobuk_core::{now_rfc3339, IssueStore, MergePatch, MergeState, PlanEvent, RunPatch, RunState};
 use klobuk_runtime::FakeRuntime;
-use klobuk_store::SqliteStore;
+use klobuk_store::{serve_pulse, SqliteStore};
 
 fn fake_repo() -> Repo {
     let repo = Repo::initialised();
@@ -831,4 +831,50 @@ fn tui_once_shows_the_newer_release_found_earlier_and_never_asks_itself() {
     repo.set_config("updates.check", "false");
     assert!(!frame().contains("new release"));
     assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_plan_whose_process_is_gone_is_not_shown_as_running_and_two_plans_are_two() {
+    let repo = fake_repo();
+    let store = repo.store();
+    let start = |plan: &str| {
+        for event in [
+            PlanEvent::Started {
+                steps: vec!["prd".into(), "issues".into()],
+            },
+            PlanEvent::StepStarted {
+                name: "prd".into(),
+                number: 1,
+                of: 2,
+            },
+        ] {
+            store.append_event(&event.to_new_event(plan, false)).unwrap();
+        }
+    };
+    let (one, first) = serve_pulse::lock_plan(repo.path()).unwrap();
+    let (two, second) = serve_pulse::lock_plan(repo.path()).unwrap();
+    start(&one);
+    start(&two);
+    let now = tui_once_view(&repo, "now");
+    assert!(now.contains("PLANNING (2)"), "{now}");
+    assert_eq!(
+        now.matches("[ ] 1/2 prd               running").count(),
+        2,
+        "{now}"
+    );
+    assert!(!now.contains("cut off"), "{now}");
+
+    // both end without a word; a killed process leaves its lock file behind, which nothing holds
+    drop((first, second));
+    std::fs::write(repo.path().join(format!(".factory/runs/plan-{one}.lock")), "").unwrap();
+    let now = tui_once_view(&repo, "now");
+    assert_eq!(now.matches("[!] the plan was cut off").count(), 2, "{now}");
+    assert!(!now.contains("1/2 prd               running"), "{now}");
+    let board = tui_once_view(&repo, "board");
+    assert!(
+        !board.contains("PLANNING") && !board.contains("1/2 prd"),
+        "{board}"
+    );
+    let log = tui_once_view(&repo, "log");
+    assert!(log.contains("planning step 1/2 prd started"), "{log}");
 }

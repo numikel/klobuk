@@ -1119,6 +1119,7 @@ fn plan_run(id: &str, started: &str, steps: &[(&str, PlanStepState)]) -> PlanVie
             id: id.into(),
             dry_run: false,
             started_at: started.into(),
+            last_at: started.into(),
             steps: steps
                 .iter()
                 .map(|(name, state)| PlanStep {
@@ -1172,4 +1173,67 @@ fn running_plans_are_listed_step_by_step_at_80_columns() {
             assert!(row.contains(part), "{step}: {part:?} missing in {row:?}");
         }
     }
+}
+
+#[test]
+fn a_failed_or_cut_off_plan_stays_until_a_newer_one_starts_or_a_day_passes() {
+    let text = |plans: Vec<PlanView>| {
+        let mut s = desk(Vec::new());
+        s.plans = plans;
+        render_to_text(&App::new(s), 80, 30)
+    };
+    let failed = |id: &str, at: &str| {
+        let step = PlanStepState::Failed {
+            seconds: 5,
+            cost_usd: None,
+        };
+        let mut p = plan_run(id, at, &[("prd", step)]);
+        let end = PlanEnd::Failed {
+            reason: "step `prd` ran out of budget".into(),
+            command: "klobuk config set planner.budget_usd 10".into(),
+        };
+        p.run.end = Some((at.into(), end));
+        p
+    };
+    let cut_off = |id: &str, at: &str| {
+        let mut p = plan_run(id, at, &[("prd", PlanStepState::Running(at.into()))]);
+        p.cut_off = true;
+        p
+    };
+
+    let t = text(vec![failed("a", "2026-11-06T11:00:00Z")]);
+    for part in [
+        "PLANNING (1)",
+        "[!] 1/1 prd",
+        "failed, 5 s",
+        "[!] step `prd` ran out of budget",
+        "klobuk config set planner.budget_usd 10",
+    ] {
+        assert!(t.contains(part), "{part:?} missing: {t}");
+    }
+    let t = text(vec![cut_off("a", "2026-11-06T11:00:00Z")]);
+    for part in ["cut off", "[!] the plan was cut off", "klobuk plan new"] {
+        assert!(t.contains(part), "{part:?} missing: {t}");
+    }
+    assert!(
+        !t.lines().any(|l| l.contains("1/1 prd") && l.contains("running")),
+        "{t}"
+    );
+
+    let old = "2026-11-05T11:00:00Z";
+    for gone in [failed("a", old), cut_off("a", old)] {
+        let t = text(vec![gone]);
+        assert!(!t.contains("PLANNING"), "{t}");
+    }
+    let newer = plan_run("b", "2026-11-06T11:30:00Z", &[("prd", PlanStepState::Waiting)]);
+    let t = text(vec![failed("a", "2026-11-06T11:00:00Z"), newer.clone()]);
+    assert!(t.contains("PLANNING (1)") && !t.contains("[!]"), "{t}");
+    // one that failed after the other started is still news
+    let t = text(vec![newer, failed("a", "2026-11-06T11:45:00Z")]);
+    assert!(t.contains("PLANNING (2)") && t.contains("[!]"), "{t}");
+
+    let mut finished = plan_run("c", "2026-11-06T11:59:00Z", &[("prd", PlanStepState::Waiting)]);
+    finished.run.end = Some(("2026-11-06T11:59:30Z".into(), PlanEnd::Finished { epic: None }));
+    let t = text(vec![finished]);
+    assert!(!t.contains("PLANNING"), "{t}");
 }
