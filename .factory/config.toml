@@ -90,3 +90,4 @@ forbidden_trailers = ["Co-Authored-By:*Claude*", "Co-Authored-By:*@anthropic.com
 
 [telemetry]
 enabled = true
+workers = true
