@@ -129,9 +129,16 @@ fn unlink_junctions(worktree: &Path) -> Result<(), VcsError> {
 }
 
 impl GitCli {
-    /// The checks before a worktree is removed: nothing uncommitted and the branch merged into the
-    /// `HEAD` of `root`.
+    /// The checks before a worktree is removed: git lists it, nothing is uncommitted and the branch is
+    /// merged into the `HEAD` of `root`.
     pub fn worktree_check(&self, root: &Path, path: &Path) -> Result<(), VcsError> {
+        // first: asked inside a folder without its `.git`, git answers for the repository around it
+        if !self.worktree_listed(root, path)? {
+            return Err(VcsError::NotFound(format!(
+                "{} is not a git worktree",
+                path.display()
+            )));
+        }
         // long paths here too: what git cannot open it does not report, and would then delete
         let dirty = lines(&run(
             path,

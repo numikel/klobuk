@@ -4870,3 +4870,41 @@ mod in_use {
         assert!(!wt_dir(&f, &second).exists(), "{res}");
     }
 }
+
+/// The folder klobuk would take for a review worktree, but git does not list it and no removal of
+/// klobuk's left it: a removal before the merge, or a person, did.
+#[test]
+fn a_merge_leaves_alone_a_review_folder_git_does_not_list() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    let folder = wt_dir(&f, &rid);
+    // a clean main checkout: git, asked inside the folder, answers for it and would pass every check
+    let ignored = ".factory/\n.gitignore\n.worktrees/\n";
+    std::fs::write(f.repo.path().join(".git/info/exclude"), ignored).unwrap();
+    std::fs::remove_file(folder.join(".git")).unwrap();
+    git(f.repo.path(), &["worktree", "prune"]);
+    std::fs::write(folder.join("mine.txt"), "x").unwrap();
+    decide_as(&f, &rid, "approve");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert!(
+        removals(&f).iter().all(|r| r["id"] != rid.as_str()),
+        "a record was written"
+    );
+    let refused = res["cleanup"]["refused"].as_array().unwrap();
+    let reason = refused
+        .iter()
+        .find(|e| e["kind"] == "review_worktrees")
+        .and_then(|e| e["reason"].as_str())
+        .unwrap_or_else(|| panic!("the folder is not reported: {res}"));
+    assert!(reason.contains("not a git worktree"), "{reason}");
+    // as if a minute had passed
+    let mut list = removals(&f);
+    for r in &mut list {
+        r["next_at"] = 0.into();
+    }
+    std::fs::create_dir_all(removals_file(&f).parent().unwrap()).unwrap();
+    std::fs::write(removals_file(&f), serde_json::to_string(&list).unwrap()).unwrap();
+    f.repo.ok(&["merge", "tick", "--once"]);
+    assert!(folder.join("mine.txt").exists(), "the folder was deleted");
+}

@@ -266,13 +266,19 @@ pub(crate) fn clean_lane(
         removed,
     };
     let pending = removal_of(ctx, id);
-    if let Some(record) = &pending {
-        if !vcs.worktree_listed(&ctx.root, &wt).map_err(vcs_err)? {
-            if !dry_run {
-                finish_leftover(ctx, record)?;
-            }
-            return Ok(done(!dry_run));
+    // asked before any check: inside a folder without its `.git`, git answers for the repository
+    // around it, so no check would be about the folder
+    if !vcs.worktree_listed(&ctx.root, &wt).map_err(vcs_err)? {
+        let Some(record) = &pending else {
+            return Err(AppError::conflict(format!(
+                "{rel} is not a git worktree; left alone (look inside, then delete the folder and run \
+                 `git worktree prune`)"
+            )));
+        };
+        if !dry_run {
+            finish_leftover(ctx, record)?;
         }
+        return Ok(done(!dry_run));
     }
     let dirty = vcs.status_porcelain(&wt).map_err(vcs_err)?;
     if !dirty.is_empty() {

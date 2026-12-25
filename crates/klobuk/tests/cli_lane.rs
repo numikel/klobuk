@@ -284,3 +284,39 @@ fn lane_help_lists_all_for_clean() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("--all") && help.contains("--dry-run"), "{help}");
 }
+
+#[test]
+fn clean_leaves_a_folder_git_does_not_list_and_everything_in_it() {
+    let (r, id, wt) = finished_lane();
+    // a clean main checkout: git, asked inside the folder, answers for it and would pass every check
+    let ignored = ".factory/\n.gitignore\n.worktrees/\n";
+    std::fs::write(r.path().join(".git/info/exclude"), ignored).unwrap();
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    git(r.path(), &["worktree", "prune"]);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+    let link = wt.join("link");
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+    for args in [
+        vec!["lane", "clean", &id],
+        vec!["lane", "clean", &id, "--dry-run"],
+    ] {
+        let (code, ecode, msg) = r.err(&args);
+        assert_eq!((code, ecode.as_str()), (3, "conflict"), "{msg}");
+        assert!(msg.contains("not a git worktree"), "{msg}");
+    }
+    r.ok(&["lane", "clean", "--all"]);
+    assert!(link.join("keep.txt").exists(), "the link is still there");
+}

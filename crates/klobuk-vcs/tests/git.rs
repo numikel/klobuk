@@ -672,3 +672,18 @@ fn a_locked_worktree_is_refused_and_keeps_its_links() {
     assert!(GitCli.worktree_remove(&root, &wt).is_err());
     assert!(link.join("keep.txt").exists(), "the link is still there");
 }
+
+#[test]
+fn a_folder_git_does_not_list_is_refused_before_anything_in_it_is_touched() {
+    let (_d, root) = repo();
+    // a clean main checkout: git, asked inside the folder, answers for it and passes every check
+    std::fs::write(root.join(".git").join("info").join("exclude"), ".worktrees/\n").unwrap();
+    let outside = outside_dir();
+    let stray = root.join(".worktrees").join("stray");
+    std::fs::create_dir_all(&stray).unwrap();
+    let link = stray.join("link");
+    link_dir(&link, outside.path());
+    assert!(GitCli.worktree_check(&root, &stray).is_err());
+    assert!(GitCli.worktree_remove(&root, &stray).is_err());
+    assert!(link.join("keep.txt").exists(), "the link is still there");
+}
