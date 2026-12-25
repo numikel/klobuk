@@ -135,7 +135,7 @@ impl ClaudeCli {
 
 impl Structured for ClaudeCli {
     fn run(&self, req: &StructuredRequest) -> Result<StructuredResult, RuntimeError> {
-        let mut child = Command::new(&self.bin)
+        let mut child = klobuk_core::otel::withhold_keys(&mut Command::new(&self.bin))
             .args(claude_args(req))
             .current_dir(&self.cwd)
             .stdin(Stdio::piped())

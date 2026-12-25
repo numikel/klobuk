@@ -35,7 +35,10 @@ struct Report {
 }
 
 fn version_of(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let out = klobuk_core::otel::withhold_keys(&mut Command::new(bin))
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -91,7 +94,10 @@ fn github_check(ctx: &Ctx) -> Check {
     }
     let gh_bin = std::env::var(GH_BIN_ENV).unwrap_or_else(|_| "gh".into());
     let remote = &ctx.config.merge.github.remote;
-    let auth = match Command::new(&gh_bin).args(["auth", "status"]).output() {
+    let auth = match klobuk_core::otel::withhold_keys(&mut Command::new(&gh_bin))
+        .args(["auth", "status"])
+        .output()
+    {
         Ok(out) if out.status.success() => Ok(first_line(&out)),
         Ok(out) => {
             let line = first_line(&out);
@@ -107,7 +113,7 @@ fn github_check(ctx: &Ctx) -> Check {
         }
         Err(_) => Err(format!("{gh_bin} not found on PATH")),
     };
-    let url = match Command::new("git")
+    let url = match klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(["remote", "get-url", remote])
         .current_dir(&ctx.root)
         .output()
@@ -213,7 +219,7 @@ fn worktrees_check(ctx: &Ctx) -> Check {
         required: false,
         detail,
     };
-    let listed = match Command::new("git")
+    let listed = match klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(["worktree", "list", "--porcelain"])
         .current_dir(&ctx.root)
         .output()
@@ -413,7 +419,7 @@ fn is_executable(file: &Path) -> bool {
 /// `None` when cargo cannot be asked.
 fn cargo_commands(root: &Path) -> Option<HashSet<String>> {
     // the flag beats CARGO_TERM_COLOR=always, which wraps every name in ANSI codes
-    let out = Command::new("cargo")
+    let out = klobuk_core::otel::withhold_keys(&mut Command::new("cargo"))
         .args(["--color", "never", "--list"])
         .current_dir(root)
         .output()

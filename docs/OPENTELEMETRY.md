@@ -94,6 +94,35 @@ receiver did not take are sent again, so a line can arrive twice. What it refuse
 
 To stop sending: `klobuk config set telemetry.enabled false`, or start the loop without the variables.
 
+### Who gets the key
+
+A key of a receiver is what the header, client key and client certificate variables hold:
+`OTEL_EXPORTER_OTLP_HEADERS`, `..._CLIENT_KEY`, `..._CLIENT_CERTIFICATE` and the same for one kind
+(`OTEL_EXPORTER_OTLP_<KIND>_HEADERS` and so on).
+
+| Program | What it gets |
+|---|---|
+| `klobuk serve`, and the one tick the TUI runs with `t` | everything: it sends the data |
+| a loop started from the TUI with `S` | the environment of the Herdr server, in whose pane it runs, not that of the TUI: set the variables where Herdr starts |
+| gates (verification, merge queue, `main`) | **no `OTEL_*` variable at all** |
+| what Klobuk starts besides: git and so its hooks, `gh`, the `herdr` command, the planner, the `/usage` probe, `[notify] command`, the checks of `repo doctor` | no key; the other variables, the addresses included |
+
+An address that carries a key itself (a user and password, a token in the query or path) is not
+recognised as one, so only gates and sessions are kept from it. Put keys into the header variables.
+
+A gate runs code a worker has just written, such as tests and build scripts, so it starts without the
+`OTEL_*` variables of the loop. A project whose own tests need one sets it in the command of the gate,
+here with a value made up for the tests:
+
+```toml
+[[gate]]
+name = "test"
+shell = "sh"   # in PowerShell: shell = "pwsh" and cmd = ["$env:OTEL_EXPORTER_OTLP_HEADERS='x-key=test';", "cargo", "test"]
+cmd = ["OTEL_EXPORTER_OTLP_HEADERS=x-key=test", "cargo", "test"]
+```
+
+`config.toml` is committed: never write a real key there.
+
 ### Worker and reviewer sessions
 
 With `klobuk config set telemetry.workers true` as well, every session started from then on sends

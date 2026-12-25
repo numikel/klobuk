@@ -7,6 +7,8 @@
 
 use std::net::IpAddr;
 
+use klobuk_core::otel::{key_variables, key_variables_of};
+
 use super::{address, host, records, Address};
 
 /// What a session is, as its resource attributes say it.
@@ -21,9 +23,6 @@ pub struct Session<'a> {
 
 /// The kinds Claude Code sends: its events are OTLP logs. Traces are a beta there and stay off.
 const SIGNALS: [&str; 2] = ["METRICS", "LOGS"];
-
-/// The variables that carry a key of the receiver, as `OTEL_EXPORTER_OTLP_[<kind>_]<what>`.
-const KEYS: [&str; 3] = ["HEADERS", "CLIENT_KEY", "CLIENT_CERTIFICATE"];
 
 /// Everything that would put text of a session into what it sends.
 const CONTENT: [&str; 8] = [
@@ -75,10 +74,8 @@ pub fn environment(env: Env<'_>, session: &Session<'_>) -> Vec<(String, String)>
     let mut vars: Vec<(String, String)> = Vec::new();
     let mut set = |name: String, value: &str| vars.push((name, value.to_string()));
     set("CLAUDE_CODE_ENABLE_TELEMETRY".into(), "1");
-    for signal in ["", "METRICS_", "LOGS_", "TRACES_"] {
-        for what in KEYS {
-            set(format!("OTEL_EXPORTER_OTLP_{signal}{what}"), "");
-        }
+    for name in key_variables() {
+        set(name, "");
     }
     // an inherited address can hold a key too: every one of them is set
     set("OTEL_EXPORTER_OTLP_ENDPOINT".into(), "");
@@ -161,10 +158,10 @@ pub fn check(env: Env<'_>) -> (bool, Vec<String>) {
             continue;
         }
         let host = host(&a.url);
-        let keyed = KEYS.iter().any(|what| {
-            env(&format!("OTEL_EXPORTER_OTLP_{signal}_{what}")).is_some()
-                || env(&format!("OTEL_EXPORTER_OTLP_{what}")).is_some()
-        });
+        let keyed = key_variables_of(&format!("{signal}_"))
+            .iter()
+            .chain(&key_variables_of(""))
+            .any(|name| env(name).is_some());
         if keyed {
             ok = false;
             said.push(format!(

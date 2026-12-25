@@ -243,7 +243,7 @@ impl GitHub for FakeGitHub {
                 }
                 // GitHub would advance the base branch; do it on the remote for real.
                 let refspec = format!("{}:{}", pr.head, pr.base);
-                let out = Command::new("git")
+                let out = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
                     .args(["push", &remote, &refspec])
                     .current_dir(dir)
                     .output()

@@ -128,7 +128,7 @@ pub(crate) fn clean_finished_lane(ctx: &Ctx, id: &IssueId, dry_run: bool) -> Res
 /// A git failure counts as "not merged", the safe answer for a preview.
 fn merged_into_head(root: &std::path::Path, branch: &str) -> bool {
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        klobuk_core::otel::withhold_keys(&mut std::process::Command::new("git"))
             .args(args)
             .current_dir(root)
             .stdin(std::process::Stdio::null())

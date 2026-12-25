@@ -618,7 +618,7 @@ pub fn recover_orphans(ctx: &Ctx) -> Result<Vec<IssueId>, AppError> {
 /// Best effort: a rebase that a dying process left half done in `wt` would make the next one fail.
 fn abort_rebase(wt: &std::path::Path) {
     use std::process::{Command, Stdio};
-    let _ = Command::new("git")
+    let _ = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(["rebase", "--abort"])
         .current_dir(wt)
         .stdin(Stdio::null())
@@ -2640,7 +2640,7 @@ fn delete_branch(ctx: &Ctx, issue: &IssueId) {
     use std::process::{Command, Stdio};
     let branch = format!("feat/{issue}");
     let git = |args: &[&str]| {
-        Command::new("git")
+        klobuk_core::otel::withhold_keys(&mut Command::new("git"))
             .args(args)
             .current_dir(&ctx.root)
             .stdin(Stdio::null())

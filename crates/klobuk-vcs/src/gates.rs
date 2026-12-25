@@ -79,8 +79,25 @@ fn shell_program(shell: &str, windows: bool) -> Option<&'static str> {
     }
 }
 
-/// The command that runs `spec` on Windows (`windows`) or elsewhere; [`build`] picks the real one.
+/// Takes the loop's `OTEL_*` variables out of a gate: it runs code a worker has just written, which
+/// must neither read the key of the receiver nor find the receiver. A gate that needs one of them
+/// sets it in its own command.
+fn withhold_telemetry(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().to_ascii_uppercase().starts_with("OTEL_") {
+            command.env_remove(name);
+        }
+    }
+}
+
 fn build_for(spec: &GateSpec, windows: bool) -> Option<Command> {
+    let mut command = command_for(spec, windows)?;
+    withhold_telemetry(&mut command);
+    Some(command)
+}
+
+/// The command that runs `spec` on Windows (`windows`) or elsewhere; [`build`] picks the real one.
+fn command_for(spec: &GateSpec, windows: bool) -> Option<Command> {
     let line = spec.cmd.join(" ");
     match spec
         .shell
@@ -372,7 +389,7 @@ fn kill_tree(child: &mut Child) {
         c.args(["-KILL", "--", &format!("-{pid}")]);
         c
     };
-    let _ = tree
+    let _ = klobuk_core::otel::withhold_keys(&mut tree)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -22,6 +22,7 @@ pub mod lane;
 pub mod limits;
 pub mod method;
 pub mod model;
+pub mod otel;
 pub mod plan;
 pub mod ports;
 pub mod redact;

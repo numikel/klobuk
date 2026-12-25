@@ -3767,3 +3767,108 @@ fn a_run_counted_again_after_telemetry_was_off_adds_only_what_it_cost_since() {
     let durations = after.points("klobuk.run.duration");
     assert!(durations.is_empty(), "{durations:?}");
 }
+
+// ---- the telemetry key of the loop stays in the loop (asf-437) ----
+
+/// What a loop that sends to a receiver with a key has in its environment. All of it is invented.
+const LOOP_OTEL: [(&str, &str); 4] = [
+    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://receiver.invalid:4318"),
+    ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=INVENTED-KEY"),
+    (
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "authorization=INVENTED-LOGS-KEY",
+    ),
+    ("OTEL_SERVICE_NAME", "invented-service"),
+];
+
+/// Appends its label and the `OTEL_*` variables it was started with to the log.
+const DUMP_OTEL: &str = "import os, sys\n\
+label = sys.argv[2] if sys.argv[2] in ('shelled', 'notify', 'hook') else 'plain'\n\
+seen = sorted(f'{k}={v}' for k, v in os.environ.items() if k.upper().startswith('OTEL_'))\n\
+open(sys.argv[1], 'a').write(f'{label} {seen}\\n')\n";
+
+#[test]
+fn gates_get_no_otel_variable_and_other_programs_no_key() {
+    let g = gated(DUMP_OTEL, r#"["verify", "merge", "main"]"#, true);
+    let fwd = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+    let script = fwd(&g.log.with_file_name("gate.py"));
+    let log = fwd(&g.log);
+    let shell = if cfg!(windows) { "pwsh" } else { "sh" };
+    let cfg = g.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    assert!(s.contains("on_new = true"), "template carries on_new");
+    s = s.replacen(
+        "on_new = true",
+        &format!("on_new = true\ncommand = ['python', '{script}', '{log}', 'notify']\n"),
+        1,
+    );
+    s.push_str(&format!(
+        "\n[[gate]]\nname = \"shelled\"\ncmd = ['python', '{script}', '{log}', 'shelled']\nshell = \"{shell}\"\nwhen = [\"verify\", \"merge\", \"main\"]\n"
+    ));
+    std::fs::write(&cfg, s).unwrap();
+    git(g.repo.path(), &["add", ".factory/config.toml"]);
+    git(g.repo.path(), &["commit", "-q", "-m", "shelled gate"]);
+    finished_worker(&g.repo, "src/**", "src/a.rs");
+    // the hooks see what klobuk's own git sees
+    for hook in ["post-checkout", "post-merge"] {
+        let path = g.repo.path().join(".git/hooks").join(hook);
+        std::fs::write(&path, format!("#!/bin/sh\npython '{script}' '{log}' hook\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let looped = |args: &[&str]| {
+        let mut klobuk = g.repo.klobuk();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("OTEL_") {
+                klobuk.env_remove(name);
+            }
+        }
+        let out = klobuk.envs(LOOP_OTEL).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    looped(&["run", "watch", "--once"]);
+    // the default branch moves, so the merge queue runs its own gates
+    commit_in(g.repo.path(), "moved.txt", "x\n");
+    // something new to tell the owner about, so that the notification command runs
+    let other = g.repo.create_issue("Oil the gate", &[]);
+    looped(&[
+        "--lane",
+        "orchestrator",
+        "issue",
+        "comment",
+        &other,
+        "--type",
+        "QUESTION",
+        "--to",
+        "human",
+        "--body",
+        "Which oil?",
+    ]);
+    looped(&["serve", "--once"]);
+    looped(&["serve", "--once"]);
+
+    let lines = g.runs();
+    let of = |label: &str| {
+        lines
+            .iter()
+            .filter(|l| l.split(' ').next() == Some(label))
+            .collect::<Vec<_>>()
+    };
+    for label in ["plain", "shelled"] {
+        assert_eq!(of(label).len(), 3, "verify, merge and main: {lines:#?}");
+        for line in of(label) {
+            assert_eq!(**line, format!("{label} []"));
+        }
+    }
+    for label in ["notify", "hook"] {
+        assert!(!of(label).is_empty(), "no `{label}` ran: {lines:#?}");
+        for line in of(label) {
+            assert!(!line.contains("INVENTED-"), "{line}");
+            assert!(
+                line.contains("receiver.invalid"),
+                "only the keys are withheld: {line}"
+            );
+        }
+    }
+}

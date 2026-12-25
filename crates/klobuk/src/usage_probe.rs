@@ -178,7 +178,10 @@ fn reading_of(stdout: &str, now: i64) -> Result<Reading, (String, bool)> {
 /// `claude -p /usage` in `cwd`, asked for its times in UTC.
 fn claude_command(program: OsString, cwd: &Path) -> Command {
     let mut command = Command::new(program);
-    command.args(ARGS).env("TZ", "UTC").current_dir(cwd);
+    klobuk_core::otel::withhold_keys(&mut command)
+        .args(ARGS)
+        .env("TZ", "UTC")
+        .current_dir(cwd);
     command
 }
 

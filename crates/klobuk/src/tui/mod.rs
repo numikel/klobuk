@@ -201,6 +201,11 @@ impl BgKind {
         }
     }
 
+    /// Whether the child sends telemetry, so needs the key of the receiver: only a tick of the loop.
+    fn needs_telemetry_key(&self) -> bool {
+        matches!(self, BgKind::Tick)
+    }
+
     fn args(&self, root: &Path) -> Vec<OsString> {
         let mut a: Vec<OsString> = vec!["--repo".into(), root.as_os_str().to_owned()];
         match self {
@@ -331,7 +336,11 @@ impl Background {
     fn spawn(kind: BgKind, root: &Path) -> Result<Background, AppError> {
         let exe = std::env::current_exe()
             .map_err(|e| AppError::io(format!("cannot find the klobuk executable: {e}")))?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        if !kind.needs_telemetry_key() {
+            klobuk_core::otel::withhold_keys(&mut command);
+        }
+        let mut child = command
             .args(kind.args(root))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

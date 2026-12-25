@@ -19,7 +19,7 @@ impl GhCli {
         if !dir.is_dir() {
             return Err(GitHubError::Io(format!("{} is not a directory", dir.display())));
         }
-        let out = Command::new(&self.bin)
+        let out = klobuk_core::otel::withhold_keys(&mut Command::new(&self.bin))
             .args(args)
             .current_dir(dir)
             .env("GH_PROMPT_DISABLED", "1")

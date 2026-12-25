@@ -1875,7 +1875,7 @@ fn session_name(prefix: &str, title: &str) -> String {
 /// Run `git` in `dir` and return trimmed stdout (for what `klobuk_vcs::GitCli` does not offer).
 #[allow(dead_code)] // wired into the merge flow by asf-21
 fn git_out(dir: &Path, args: &[&str]) -> Result<String, AppError> {
-    let out = std::process::Command::new("git")
+    let out = klobuk_core::otel::withhold_keys(&mut std::process::Command::new("git"))
         .args(args)
         .current_dir(dir)
         .output()

@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use crate::output::AppError;
 
 fn run(cwd: &Path, args: &[&str]) -> Result<String, AppError> {
-    let out = Command::new("git")
+    let out = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(args)
         .current_dir(cwd)
         .output()
@@ -35,7 +35,7 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String, AppError> {
 /// program (`diff.external`) leave `patch-id` nothing to read, hence `--no-color --no-ext-diff`.
 pub fn patch_id(cwd: &Path, base: &str, branch: &str) -> Result<Option<String>, AppError> {
     let range = format!("{base}...{branch}");
-    let diff = Command::new("git")
+    let diff = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(["diff", "--no-color", "--no-ext-diff", &range])
         .current_dir(cwd)
         .output()
@@ -47,7 +47,7 @@ pub fn patch_id(cwd: &Path, base: &str, branch: &str) -> Result<Option<String>, 
             String::from_utf8_lossy(&diff.stderr).trim()
         )));
     }
-    let mut child = Command::new("git")
+    let mut child = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(["patch-id", "--verbatim"])
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -110,7 +110,7 @@ pub struct Change {
 /// ignored files are never listed. It runs in the background (the TUI refresh, the loop), so it must not
 /// take `index.lock` from the owner's own git: `--no-optional-locks`.
 pub fn uncommitted_tracked(root: &Path) -> Result<Vec<Change>, AppError> {
-    let out = Command::new("git")
+    let out = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args([
             "--no-optional-locks",
             "status",

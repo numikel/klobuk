@@ -436,7 +436,7 @@ pub(crate) fn run_command(
     let Some((program, args)) = argv.split_first() else {
         return Err("no command".into());
     };
-    let mut child = Command::new(program)
+    let mut child = klobuk_core::otel::withhold_keys(&mut Command::new(program))
         .args(args)
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .current_dir(cwd)

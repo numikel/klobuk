@@ -36,6 +36,18 @@ fn the_header_shows_a_spinner_and_label_while_busy_and_every_key_still_works() {
 }
 
 #[test]
+fn only_a_tick_keeps_the_telemetry_key() {
+    assert!(BgKind::Tick.needs_telemetry_key());
+    for kind in [
+        BgKind::Start(id("asf-25")),
+        BgKind::Verify(id("asf-25")),
+        BgKind::Retry(id("asf-25")),
+    ] {
+        assert!(!kind.needs_telemetry_key(), "{}", kind.noun());
+    }
+}
+
+#[test]
 fn child_output_becomes_a_check_or_a_cross_with_the_envelope_message() {
     let tick = r#"{"ok":true,"result":{"promoted":["asf-3"],"closed_epics":[],"watch":{"checked":2,"transitions":[{"x":1}]},"merge":{"items":[{"id":1},{"id":2}]},"started":[],"start_errors":[]}}"#;
     assert_eq!(

@@ -16,7 +16,7 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, VcsError> {
             dir.display()
         )));
     }
-    let out = Command::new("git")
+    let out = klobuk_core::otel::withhold_keys(&mut Command::new("git"))
         .args(args)
         .current_dir(dir)
         .output()

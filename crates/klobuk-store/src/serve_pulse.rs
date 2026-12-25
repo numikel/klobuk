@@ -523,14 +523,14 @@ pub fn pid_alive(pid: u32) -> Option<bool> {
         return Some(true);
     }
     if cfg!(windows) {
-        let out = Command::new("tasklist")
+        let out = klobuk_core::otel::withhold_keys(&mut Command::new("tasklist"))
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         Some(text.contains(&format!("\"{pid}\"")))
     } else {
-        let status = Command::new("kill")
+        let status = klobuk_core::otel::withhold_keys(&mut Command::new("kill"))
             .args(["-0", &pid.to_string()])
             .output()
             .ok()?;

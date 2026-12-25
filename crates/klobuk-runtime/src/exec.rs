@@ -19,7 +19,7 @@ pub struct SystemExec;
 
 impl Exec for SystemExec {
     fn run(&self, program: &str, args: &[String]) -> Result<ExecOutput, RuntimeError> {
-        let out = Command::new(program)
+        let out = klobuk_core::otel::withhold_keys(&mut Command::new(program))
             .args(args)
             .output()
             .map_err(|e| RuntimeError::Io(format!("cannot run {program}: {e}")))?;
