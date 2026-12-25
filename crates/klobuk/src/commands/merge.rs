@@ -297,6 +297,7 @@ fn retry_step(ctx: &Ctx, item: &MergeItem) -> Result<String, AppError> {
 /// functions, which hand the gates to a `GateSlot`.
 pub fn tick_all(ctx: &Ctx, once: bool) -> Result<TickResult, AppError> {
     let mut items = Vec::new();
+    retry_removals(ctx)?;
     let queue = ctx.store.merge_queue()?;
     let mut main_red = false;
     for next in queue
@@ -2550,6 +2551,9 @@ const CLEANED: &str = "merge.cleaned";
 /// Event for one thing the clean-up left alone; the payload adds the `reason`.
 const CLEAN_REFUSED: &str = "merge.clean_refused";
 
+/// Event for a removal that could not finish and is tried again; payload as [`CLEAN_REFUSED`].
+const CLEAN_DEFERRED: &str = "merge.clean_deferred";
+
 /// One removed or refused thing of a clean-up: a worktree directory or a branch of `issue`.
 #[derive(Serialize, Clone, Debug)]
 pub struct CleanEntry {
@@ -2589,11 +2593,14 @@ pub fn take_cleanup() -> CleanReport {
 }
 
 /// Records one thing the clean-up did or refused: an event for the history, an entry for the tick report.
-fn record_clean(ctx: &Ctx, issue: &IssueId, kind: CleanKind, target: String, outcome: Result<(), String>) {
-    let (event, reason) = match &outcome {
-        Ok(()) => (CLEANED, None),
-        Err(why) => (CLEAN_REFUSED, Some(why.clone())),
-    };
+fn record_clean(
+    ctx: &Ctx,
+    issue: &IssueId,
+    kind: CleanKind,
+    target: String,
+    event: &str,
+    reason: Option<String>,
+) {
     let mut payload = serde_json::json!({ "kind": kind, "target": target });
     if let Some(why) = &reason {
         payload["reason"] = serde_json::Value::String(why.clone());
@@ -2628,10 +2635,44 @@ fn clean_worktree_of(ctx: &Ctx, issue: &IssueId, id: &IssueId, kind: CleanKind) 
     if !ctx.root.join(&rel).is_dir() {
         return;
     }
-    let outcome = lane::clean_finished_lane(ctx, id, false)
-        .map(|_| ())
-        .map_err(|e| e.message);
-    record_clean(ctx, issue, kind, rel, outcome);
+    let (event, reason) = match lane::clean_finished_lane(ctx, id, false, Some((issue, kind))) {
+        Ok(_) => (CLEANED, None),
+        Err(e) if lane::removal_of(ctx, id).is_some() => (
+            CLEAN_DEFERRED,
+            Some(format!("{}; klobuk tries again later", e.message)),
+        ),
+        Err(e) => (CLEAN_REFUSED, Some(e.message)),
+    };
+    record_clean(ctx, issue, kind, rel, event, reason);
+}
+
+/// Tries the removals that could not finish and are due, and records how those ended that did: a
+/// removed directory, a final refusal, or the tries used up, which the owner is told about.
+pub fn retry_removals(ctx: &Ctx) -> Result<(), AppError> {
+    for (record, outcome) in lane::retry_removals(ctx)? {
+        let rel = lane::lane_rel(ctx, &record.id);
+        let (event, reason) = match outcome {
+            lane::Retried::Removed => (CLEANED, None),
+            lane::Retried::Refused(why) => (CLEAN_REFUSED, Some(why)),
+            lane::Retried::GaveUp(why) => {
+                let why = format!("gave up after {} tries: {why}", record.tries);
+                comment(
+                    ctx,
+                    &record.issue,
+                    CommentType::Blocker,
+                    LANE_HUMAN,
+                    format!(
+                        "{rel} could not be removed, {why}\n\nClose what still uses it, then run `klobuk \
+                         lane clean {}`.",
+                        record.id
+                    ),
+                )?;
+                (CLEAN_REFUSED, Some(why))
+            }
+        };
+        record_clean(ctx, &record.issue, record.kind, rel, event, reason);
+    }
+    Ok(())
 }
 
 /// `git branch -d <branch>` in the repo root: lowercase `-d`, so git itself refuses a branch that is not
@@ -2661,7 +2702,11 @@ fn delete_branch(ctx: &Ctx, issue: &IssueId) {
         Ok(o) => Err(last_lines(String::from_utf8_lossy(&o.stderr).trim(), 2)),
         Err(e) => Err(format!("cannot run git: {e}")),
     };
-    record_clean(ctx, issue, CleanKind::Branch, branch, outcome);
+    let (event, reason) = match outcome {
+        Ok(()) => (CLEANED, None),
+        Err(why) => (CLEAN_REFUSED, Some(why)),
+    };
+    record_clean(ctx, issue, CleanKind::Branch, branch, event, reason);
 }
 
 /// Removes what `[merge] clean_after` lists for the merged `issue`, once the merge stands (and, with

@@ -32,6 +32,7 @@ pub(super) const ALLOWED: &[(&str, Level, &[&str])] = &[
     ("issue.updated", Info, &[]),
     ("limits.paused", Warn, &[]),
     ("limits.resumed", Info, &[]),
+    ("merge.clean_deferred", Warn, &["kind"]),
     ("merge.clean_refused", Warn, &["kind"]),
     ("merge.cleaned", Info, &["kind"]),
     ("merge.enqueued", Info, &["merge_id", "branch"]),

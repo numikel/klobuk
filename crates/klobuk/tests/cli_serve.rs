@@ -3875,3 +3875,24 @@ fn gates_get_no_otel_variable_and_other_programs_no_key() {
         }
     }
 }
+
+#[test]
+fn the_loop_finishes_a_removal_that_an_earlier_process_left() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    let left = repo.path().join(".worktrees").join("asf-1");
+    std::fs::create_dir_all(left.join("target")).unwrap();
+    std::fs::write(left.join("target").join("out.bin"), "x").unwrap();
+    // the record a `klobuk` process wrote before git dropped the worktree and then could not go on
+    let runs = repo.path().join(".factory").join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("removals.json"),
+        r#"[{"id":"asf-1","issue":"asf-1","kind":"worktree","tries":1,"next_at":0}]"#,
+    )
+    .unwrap();
+
+    let mut live = LiveServe::start(&repo, &LOOP);
+    live.wait_until(|_| !left.exists());
+    live.stop();
+}

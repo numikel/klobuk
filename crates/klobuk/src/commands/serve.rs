@@ -495,6 +495,8 @@ fn tick_background(
         conclude(ctx, &worker, finished, &mut transitions, &mut items)?;
     }
     let main_red = items.iter().any(merge::is_main_red);
+    // a directory a clean-up could not remove is tried again when its pause is over
+    merge::retry_removals(ctx)?;
     // what the clean-up did for the merges concluded above; poll and start_next report their own
     let mut cleanup = merge::take_cleanup();
 

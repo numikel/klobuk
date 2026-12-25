@@ -12,6 +12,7 @@ use klobuk_store::serve_pulse;
 use klobuk_vcs::gates::gate_program;
 use serde::Serialize;
 
+use super::lane;
 use super::repo::{uncommitted, Uncommitted, IGNORE_LINES};
 use crate::cli::Cli;
 use crate::ctx::{Ctx, Private, CONFIG_FILE, FACTORY_DIR};
@@ -245,6 +246,21 @@ fn worktrees_check(ctx: &Ctx) -> Check {
         .map(|e| format!("{rel}/{}", e.file_name().to_string_lossy()))
         .collect();
     left.sort();
+    // one klobuk was removing: say how far it got
+    for r in lane::removals(ctx) {
+        let target = lane::lane_rel(ctx, &r.id);
+        for entry in left.iter_mut().filter(|l| **l == target) {
+            let note = if r.gave_up {
+                format!(
+                    "klobuk gave up removing it: {}; close what uses it, then `klobuk lane clean {}`",
+                    r.reason, r.id
+                )
+            } else {
+                "klobuk is still trying to remove it".to_string()
+            };
+            *entry = format!("{target} ({note})");
+        }
+    }
     if left.is_empty() {
         return check(true, format!("no leftover folders in {rel}/"));
     }

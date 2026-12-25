@@ -4631,3 +4631,187 @@ fn the_command_saved_on_a_review_issue_is_redacted_in_the_export() {
     );
     assert!(!export.contains("Users/anna"), "a home path reached the export");
 }
+
+// ---- a removal that cannot finish: long paths, directories in use ----------------------------------
+
+fn removals_file(f: &F) -> std::path::PathBuf {
+    f.repo.path().join(".factory/runs/removals.json")
+}
+
+fn removals(f: &F) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(removals_file(f))
+        .map(|t| serde_json::from_str(&t).unwrap())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_directory_klobuk_never_started_to_remove_is_left_alone_and_named() {
+    let f = setup();
+    let stray = wt_dir(&f, "asf-99");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(stray.join("mine.txt"), "x").unwrap();
+    f.repo.ok(&["merge", "tick", "--once"]);
+    f.repo.ok(&["lane", "clean", "--all"]);
+    assert!(stray.join("mine.txt").exists());
+    let doctor = f.repo.ok(&["repo", "doctor"]).to_string();
+    assert!(doctor.contains(".worktrees/asf-99"), "doctor names it");
+}
+
+#[test]
+fn a_removal_that_was_cut_off_is_taken_up_again_with_the_checks() {
+    let f = setup();
+    set_clean_after(&f, "[]");
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let wt = wt_dir(&f, &f.issue);
+    // what a process that died inside the removal leaves: the record, and a worktree still listed
+    std::fs::create_dir_all(removals_file(&f).parent().unwrap()).unwrap();
+    let record = serde_json::json!([{ "id": f.issue, "issue": f.issue, "kind": "worktree" }]);
+    std::fs::write(removals_file(&f), record.to_string()).unwrap();
+
+    std::fs::write(wt.join("scratch.txt"), "wip\n").unwrap();
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["cleanup"]["refused"][0]["kind"], "worktree", "{res}");
+    assert!(wt.join("scratch.txt").exists(), "a dirty lane is never forced");
+    assert!(removals(&f).is_empty(), "a refusal is final");
+
+    std::fs::remove_file(wt.join("scratch.txt")).unwrap();
+    std::fs::write(removals_file(&f), record.to_string()).unwrap();
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(
+        cleanup(&res, "cleaned"),
+        [("worktree".to_string(), format!(".worktrees/{}", f.issue))],
+        "{res}"
+    );
+    assert!(!wt.exists() && removals(&f).is_empty());
+}
+
+#[cfg(windows)]
+mod in_use {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// Sets one field of every recorded removal, as time passing (or another directory) would.
+    fn set_removals(f: &F, field: &str, value: u64) {
+        let mut list = removals(f);
+        for r in &mut list {
+            r[field] = value.into();
+        }
+        std::fs::write(removals_file(f), serde_json::to_string(&list).unwrap()).unwrap();
+    }
+
+    fn ignore_target(f: &F) {
+        std::fs::write(
+            f.repo.path().join(".git/info/exclude"),
+            "target/\n.factory/runs/\n",
+        )
+        .unwrap();
+    }
+
+    /// A file in an ignored folder of `id`'s worktree that nobody may delete while this is held.
+    fn hold(f: &F, id: &str) -> std::fs::File {
+        let dir = wt_dir(f, id).join("target");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("held.log"), "x").unwrap();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join("held.log"))
+            .unwrap()
+    }
+
+    fn merged_while_held() -> (F, std::fs::File, serde_json::Value) {
+        let f = setup();
+        ignore_target(&f);
+        finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+        let handle = hold(&f, &f.issue);
+        let res = f.repo.ok(&["merge", "tick", "--once"]);
+        assert_eq!(res["items"][0]["state"], "merged", "{res}");
+        (f, handle, res)
+    }
+
+    fn tick_when_due(f: &F) -> serde_json::Value {
+        set_removals(f, "next_at", 0);
+        f.repo.ok(&["merge", "tick", "--once"])
+    }
+
+    #[test]
+    fn it_is_tried_again_later_with_one_line_in_the_log_and_goes_once_let_go() {
+        let (f, handle, res) = merged_while_held();
+        let wt = wt_dir(&f, &f.issue);
+        let refused = &res["cleanup"]["refused"][0];
+        assert!(
+            refused["reason"].as_str().unwrap().contains("tries again"),
+            "{res}"
+        );
+        assert_eq!(events_of(&f, "merge.clean_deferred").len(), 1);
+
+        // not due yet: nothing is tried
+        f.repo.ok(&["merge", "tick", "--once"]);
+        assert_eq!(removals(&f)[0]["tries"], 1);
+        // due and still held: tried, silently
+        let res = tick_when_due(&f);
+        assert_eq!(removals(&f)[0]["tries"], 2);
+        assert!(cleanup(&res, "refused").is_empty(), "{res}");
+        assert_eq!(events_of(&f, "merge.clean_deferred").len(), 1);
+
+        drop(handle);
+        let res = tick_when_due(&f);
+        assert_eq!(
+            cleanup(&res, "cleaned"),
+            [("worktree".to_string(), format!(".worktrees/{}", f.issue))],
+            "{res}"
+        );
+        assert!(!wt.exists() && removals(&f).is_empty());
+        assert_eq!(events_of(&f, "merge.cleaned").len(), 1);
+    }
+
+    #[test]
+    fn when_the_tries_are_used_up_the_owner_is_told_and_lane_clean_finishes_it() {
+        let (f, handle, _) = merged_while_held();
+        let rel = format!(".worktrees/{}", f.issue);
+        for _ in 0..5 {
+            tick_when_due(&f);
+        }
+        let last = tick_when_due(&f);
+        let reason = last["cleanup"]["refused"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("gave up after 7 tries"), "{last}");
+        assert_eq!(events_of(&f, "merge.clean_refused").len(), 1);
+        let comments = store(&f).comments(&f.issue.parse().unwrap()).unwrap();
+        assert!(
+            comments
+                .iter()
+                .any(|c| c.kind == CommentType::Blocker && c.body.contains(&rel)),
+            "no BLOCKER naming the directory"
+        );
+        let res = tick_when_due(&f);
+        assert!(cleanup(&res, "refused").is_empty(), "{res}");
+        assert_eq!(removals(&f)[0]["tries"], 7, "no more tries");
+        let doctor = f.repo.ok(&["repo", "doctor"]).to_string();
+        assert!(doctor.contains(&rel) && doctor.contains("gave up"), "{doctor}");
+
+        drop(handle);
+        f.repo.ok(&["lane", "clean", &f.issue]);
+        assert!(!wt_dir(&f, &f.issue).exists() && removals(&f).is_empty());
+    }
+
+    #[test]
+    fn another_directory_under_the_same_name_is_not_deleted() {
+        let (f, handle, _) = merged_while_held();
+        drop(handle);
+        set_removals(&f, "created", 1);
+        tick_when_due(&f);
+        assert!(wt_dir(&f, &f.issue).join("target/held.log").exists());
+        assert!(removals(&f).is_empty());
+    }
+
+    #[test]
+    fn a_directory_in_use_does_not_hold_up_the_next_merge() {
+        let (f, _handle, _) = merged_while_held();
+        let second = f.repo.create_issue("second", &["--ready", "--scope", "src/**"]);
+        finished_run_of(&f, &second, &[("src/two.rs", "pub fn two() {}\n")]);
+        let res = f.repo.ok(&["merge", "tick", "--once"]);
+        assert_eq!(res["items"][0]["state"], "merged", "{res}");
+        assert!(!wt_dir(&f, &second).exists(), "{res}");
+    }
+}
