@@ -3814,7 +3814,10 @@ fn gates_get_no_otel_variable_and_other_programs_no_key() {
         let path = g.repo.path().join(".git/hooks").join(hook);
         std::fs::write(&path, format!("#!/bin/sh\npython '{script}' '{log}' hook\n")).unwrap();
         #[cfg(unix)]
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     let looped = |args: &[&str]| {
         let mut klobuk = g.repo.klobuk();

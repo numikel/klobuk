@@ -2941,7 +2941,11 @@ impl<'a> Worker<'a> {
         ];
         env.extend(telemetry.iter().cloned());
         // the pane takes its variables from the runtime's server, the settings win over them
-        if !telemetry.is_empty() {
+        if telemetry.is_empty() {
+            // the server may hold the key of the receiver; in the pane only, so that an `env` of the
+            // owner's own Claude Code settings still applies
+            env.extend(klobuk_core::otel::key_variables().map(|name| (name, String::new())));
+        } else {
             if let Err(e) = add_to_settings_env(&l.settings_path, &telemetry) {
                 telemetry::warn(&format!(
                     "klobuk: cannot add the telemetry to the settings of {id}: {e}"

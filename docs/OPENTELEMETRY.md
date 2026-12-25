@@ -105,6 +105,7 @@ A key of a receiver is what the header, client key and client certificate variab
 | `klobuk serve`, and the one tick the TUI runs with `t` | everything: it sends the data |
 | a loop started from the TUI with `S` | the environment of the Herdr server, in whose pane it runs, not that of the TUI: set the variables where Herdr starts |
 | gates (verification, merge queue, `main`) | **no `OTEL_*` variable at all** |
+| worker and reviewer sessions | no key, whether `workers` is on or off: the key variables of their pane are set to nothing. With `workers` off, an `env` in your own Claude Code settings still applies over that, so a key for your own Claude Code telemetry belongs there, not in the environment of Herdr |
 | what Klobuk starts besides: git and so its hooks, `gh`, the `herdr` command, the planner, the `/usage` probe, `[notify] command`, the checks of `repo doctor` | no key; the other variables, the addresses included |
 
 An address that carries a key itself (a user and password, a token in the query or path) is not

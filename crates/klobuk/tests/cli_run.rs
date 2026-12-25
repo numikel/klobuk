@@ -4496,11 +4496,24 @@ fn worker_and_reviewer_sessions_send_their_telemetry_without_a_key() {
 }
 
 #[test]
-fn without_both_switches_the_environment_of_a_session_is_unchanged() {
-    let f = setup();
-    telemetry_on(&f, "false");
-    in_loop_env(&f, &["run", "start", &f.issue]);
-    let pane: Vec<String> = pane_env(&f, 0).into_keys().collect();
-    assert_eq!(pane, ["KLOBUK_ISSUE", "KLOBUK_RUN"]);
-    assert!(settings_env(&f, &f.issue).is_empty());
+fn without_both_switches_a_session_gets_no_telemetry_and_no_key() {
+    // telemetry off altogether, and on for the loop only
+    for enabled in [false, true] {
+        let f = setup();
+        if enabled {
+            telemetry_on(&f, "false");
+        }
+        in_loop_env(&f, &["run", "start", &f.issue]);
+        // the pane takes the rest from the runtime's server, which may hold the key of a receiver
+        let mut pane = pane_env(&f, 0);
+        for signal in ["", "METRICS_", "LOGS_", "TRACES_"] {
+            for what in ["HEADERS", "CLIENT_KEY", "CLIENT_CERTIFICATE"] {
+                let name = format!("OTEL_EXPORTER_OTLP_{signal}{what}");
+                assert_eq!(pane.remove(&name).as_deref(), Some(""), "{name}");
+            }
+        }
+        let rest: Vec<String> = pane.into_keys().collect();
+        assert_eq!(rest, ["KLOBUK_ISSUE", "KLOBUK_RUN"], "enabled: {enabled}");
+        assert!(settings_env(&f, &f.issue).is_empty(), "enabled: {enabled}");
+    }
 }
