@@ -28,12 +28,12 @@ comment #1 on asf-1 by orchestrator BLOCKER to human reply_to=None resolved=fals
    | ```
    | Inspect the pane (`klobuk run show asf-1`), answer with `klobuk run keys asf-1 <key>` / `klobuk run reply asf-1 <text>`, or `klobuk run abort asf-1`.
 call health {}
-call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"],["OTEL_EXPORTER_OTLP_HEADERS",""],["OTEL_EXPORTER_OTLP_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_LOGS_HEADERS",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_METRICS_HEADERS",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_TRACES_HEADERS",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",""]],"label":"asf-1 add greeting"}
 call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
 call info {"name":"asf-1"}
 call close_workspace {"workspace_id":"f:w1"}
-call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"],["OTEL_EXPORTER_OTLP_HEADERS",""],["OTEL_EXPORTER_OTLP_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_LOGS_HEADERS",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_METRICS_HEADERS",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_TRACES_HEADERS",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",""]],"label":"asf-1 add greeting"}
 call report {"pane_id":"f:p2","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session2>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p2"}
 call info {"name":"asf-1"}

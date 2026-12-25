@@ -10,7 +10,7 @@ event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,
 run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
 issue asf-1 status=in-progress scope=src/**
 call health {}
-call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"],["OTEL_EXPORTER_OTLP_HEADERS",""],["OTEL_EXPORTER_OTLP_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_LOGS_HEADERS",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_METRICS_HEADERS",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_TRACES_HEADERS",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",""]],"label":"asf-1 add greeting"}
 call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
 call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
@@ -48,7 +48,7 @@ merge #1 issue=asf-1 state=reviewing error="-"
 call info {"name":"asf-1"}
 call notify {"body":"add greeting queued for merge","sound":"done","title":"klobuk asf-1 verified"}
 call health {}
-call open_workspace {"cwd":"<repo>/.worktrees/asf-2","env":[["KLOBUK_ISSUE","asf-2"],["KLOBUK_RUN","<run2>"]],"label":"asf-2 Review asf-1: add greeting"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-2","env":[["KLOBUK_ISSUE","asf-2"],["KLOBUK_RUN","<run2>"],["OTEL_EXPORTER_OTLP_HEADERS",""],["OTEL_EXPORTER_OTLP_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_LOGS_HEADERS",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_METRICS_HEADERS",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_TRACES_HEADERS",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",""]],"label":"asf-2 Review asf-1: add greeting"}
 call report {"pane_id":"f:p2","title":"asf-2","tokens":[["issue","asf-2"],["budget","5.00"]]}
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-2/.factory/runs/asf-2/settings.json","--session-id","<session2>","--name","review-asf-1-add-greeting","--model","opus"],"name":"asf-2","pane_id":"f:p2"}
 call prompt {"name":"asf-2","text":"Start asf-2: read .factory/runs/asf-2/brief.md and follow it.","until":["working"]}
@@ -194,7 +194,7 @@ call command_lines {"pane_id":"f:p2"}
 call info {"name":"asf-1"}
 call notify {"body":"add greeting queued for merge","sound":"done","title":"klobuk asf-1 verified"}
 call health {}
-call open_workspace {"cwd":"<repo>/.worktrees/asf-3","env":[["KLOBUK_ISSUE","asf-3"],["KLOBUK_RUN","<run3>"]],"label":"asf-3 Review asf-1: add greeting"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-3","env":[["KLOBUK_ISSUE","asf-3"],["KLOBUK_RUN","<run3>"],["OTEL_EXPORTER_OTLP_HEADERS",""],["OTEL_EXPORTER_OTLP_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_LOGS_HEADERS",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_METRICS_HEADERS",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_TRACES_HEADERS",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",""]],"label":"asf-3 Review asf-1: add greeting"}
 call report {"pane_id":"f:p3","title":"asf-3","tokens":[["issue","asf-3"],["budget","5.00"]]}
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-3/.factory/runs/asf-3/settings.json","--session-id","<session3>","--name","review-asf-1-add-greeting","--model","opus"],"name":"asf-3","pane_id":"f:p3"}
 call prompt {"name":"asf-3","text":"Start asf-3: read .factory/runs/asf-3/brief.md and follow it.","until":["working"]}
