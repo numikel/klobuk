@@ -88,6 +88,12 @@ impl F {
         let dirs = std::iter::once(bin).chain(std::env::split_paths(&path));
         c.env("PATH", std::env::join_paths(dirs).unwrap());
         c.env(ENV_PRIVATE_FILE, self.home.path().join("private.toml"));
+        // a loop with telemetry on hands these to its gates, and so to this test
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().to_ascii_uppercase().starts_with("OTEL_") {
+                c.env_remove(name);
+            }
+        }
         c
     }
 
