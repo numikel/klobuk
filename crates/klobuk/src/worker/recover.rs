@@ -92,12 +92,12 @@ pub(crate) fn limit_stop(ctx: &Ctx, run: &Run) -> Result<Option<WindowKind>, App
 }
 
 /// The wait before the resend that follows `resends` earlier ones.
-pub(super) fn api_backoff_s(resends: u32) -> u64 {
+fn api_backoff_s(resends: u32) -> u64 {
     API_BACKOFF_S.saturating_mul(1 << resends.min(16))
 }
 
 /// `secs` from now, as an RFC 3339 string.
-pub(super) fn rfc3339_in(secs: u64) -> String {
+fn rfc3339_in(secs: u64) -> String {
     (OffsetDateTime::now_utc() + time::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 2)))
         .replace_nanosecond(0)
         .ok()
@@ -359,6 +359,44 @@ impl<'a> Worker<'a> {
             }),
         )?;
         Ok(resume)
+    }
+
+    fn limit_event(&self, kind: &str, run: &Run, payload: serde_json::Value) -> Result<(), AppError> {
+        self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload,
+        })?;
+        Ok(())
+    }
+
+    /// Writes the [`API_ERROR`] or [`API_RESEND`] event that the next tick reads its state from.
+    fn api_event(
+        &self,
+        kind: &str,
+        run: &Run,
+        error: &str,
+        resends: u32,
+        what: &str,
+        gave_up: bool,
+    ) -> Result<(), AppError> {
+        self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload: json!({
+                "error": error,
+                "tool_calls": run.tool_calls,
+                "resends": resends,
+                "what": what,
+                "due_at": rfc3339_in(api_backoff_s(resends)),
+                "gave_up": gave_up,
+            }),
+        })?;
+        Ok(())
     }
 }
 

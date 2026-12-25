@@ -397,6 +397,22 @@ impl<'a> Worker<'a> {
         self.end_reopening(run, &session, go_on, outcome)
     }
 
+    pub(super) fn run_event(
+        &self,
+        kind: &str,
+        run: &Run,
+        payload: serde_json::Value,
+    ) -> Result<(), AppError> {
+        self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload,
+        })?;
+        Ok(())
+    }
+
     fn resume_in_new_workspace(&self, run: &Run, session: &str) -> Result<Result<(), String>, AppError> {
         let store = &self.ctx.store;
         let issue = store

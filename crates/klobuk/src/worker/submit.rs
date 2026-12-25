@@ -204,6 +204,17 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// A line for the Log. A store that cannot take it must not fail a prompt that was typed.
+    fn prompt_event(&self, kind: &str, run: &Run, payload: serde_json::Value) {
+        let _ = self.ctx.store.append_event(&NewEvent {
+            kind: kind.into(),
+            issue_id: Some(run.issue_id.clone()),
+            run_id: Some(run.id.clone()),
+            actor: Some(LANE_ORCHESTRATOR.into()),
+            payload,
+        });
+    }
+
     pub(super) fn deliver(&self, run: &Run, h: &AgentHandle, text: &str) -> Result<(), AppError> {
         match self.rt.prompt(
             h,

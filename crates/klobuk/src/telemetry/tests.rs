@@ -15,7 +15,10 @@ use super::*;
 /// that take the kind and the constants the variable is set from.
 #[rustfmt::skip]
 const VARIABLE: &[(&str, usize, &[&str], &[&str])] = &[
-    ("klobuk/src/worker.rs", 5, &["record_workspace", "prompt_event", "run_event", "limit_event", "api_event"], &[]),
+    ("klobuk/src/worker.rs", 1, &["record_workspace"], &[]),
+    ("klobuk/src/worker/recover.rs", 2, &["limit_event", "api_event"], &[]),
+    ("klobuk/src/worker/resume.rs", 1, &["run_event"], &[]),
+    ("klobuk/src/worker/submit.rs", 1, &["prompt_event"], &[]),
     ("klobuk/src/commands/merge.rs", 1, &[], &["CLEANED", "CLEAN_REFUSED"]),
     ("klobuk/src/commands/remind.rs", 1, &[], &["LIMITS_PAUSED", "LIMITS_RESUMED"]),
     ("klobuk-store/src/lib.rs", 1, &["event"], &[]),
