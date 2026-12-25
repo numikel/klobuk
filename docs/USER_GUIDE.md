@@ -703,6 +703,7 @@ Not sure what to answer? Paste into Claude Code:
 ```text
 A question or a permission request is waiting for me in Klobuk. Find it
 (klobuk issue inbox --peek and klobuk run permit), read the task it belongs to
+with its comments (klobuk issue show with --dossier)
 and explain in plain words what it is about, what happens with each answer and
 what to choose. Do not answer for me.
 ```
@@ -1187,14 +1188,14 @@ you. The Now view shows `raise limit`. The example is about task `tet-4`:
 4. **After the merge, put the old limit back**, because it applies to every task.
 
 ```text
-The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4), fix all of them with tests, then finish again.
+The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4 --dossier), fix all of them with tests, then finish again.
 ```
 
 The same from the terminal, with 3 as the new limit:
 
 ```powershell
 klobuk config set review.max_rounds 3
-klobuk run reply tet-4 "The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4), fix all of them with tests, then finish again."
+klobuk run reply tet-4 "The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4 --dossier), fix all of them with tests, then finish again."
 ```
 
 > **Warning:** do not press `r` in the Queue view and do not type `klobuk merge retry` before the
