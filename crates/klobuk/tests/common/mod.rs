@@ -304,7 +304,8 @@ pub fn set_questions(root: &Path, mode: &str) {
 }
 
 /// A `klobuk` command that runs in `cwd` and cannot see the real user: no worker variables, the
-/// private file pointed at a file under `root` that does not exist, and no account variables. So no
+/// private file pointed at a file under `root` that does not exist, no account variables and no
+/// `OTEL_*` variables. So no
 /// test reads a real private file or watches the real account name; a test that needs either sets it
 /// again on the command it gets. Use it for every command a test spawns by hand (threads, `'static`
 /// closures) instead of `Command::new(env!("CARGO_BIN_EXE_klobuk"))`.
@@ -321,6 +322,13 @@ pub fn klobuk_at(cwd: &Path, root: &Path) -> Command {
     c.env(ENV_UPDATE_URL, "off");
     for account in ["USERNAME", "USER", "LOGNAME"] {
         c.env_remove(account);
+    }
+    // the shell or the loop that runs the tests may export telemetry: a variable for one signal
+    // would win over the general one a test sets
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().to_ascii_uppercase().starts_with("OTEL_") {
+            c.env_remove(name);
+        }
     }
     c
 }
