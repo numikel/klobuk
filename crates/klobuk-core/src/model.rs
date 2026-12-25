@@ -354,6 +354,213 @@ pub struct IssueFilter {
     pub parent: Option<IssueId>,
 }
 
+/// The events of `klobuk plan new`. They never carry the idea, the task list or an error text the
+/// planner wrote: everything in them is a number, an id, a name from the methodology or a fixed
+/// sentence.
+pub const PLAN_STARTED: &str = "plan.started";
+pub const PLAN_STEP_STARTED: &str = "plan.step_started";
+pub const PLAN_STEP_ENDED: &str = "plan.step_ended";
+pub const PLAN_FINISHED: &str = "plan.finished";
+pub const PLAN_FAILED: &str = "plan.failed";
+
+/// One event of one planning run, `plan` being its id.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanEvent {
+    Started {
+        steps: Vec<String>,
+    },
+    StepStarted {
+        name: String,
+        number: usize,
+        of: usize,
+    },
+    StepEnded {
+        name: String,
+        number: usize,
+        of: usize,
+        ok: bool,
+        seconds: u64,
+        /// `None` when a failed step did not say what it cost.
+        cost_usd: Option<f64>,
+    },
+    Finished {
+        /// The epic of the plan; `None` with `--no-epic` and `--dry-run`.
+        epic: Option<IssueId>,
+        created: usize,
+        skipped: usize,
+        seconds: u64,
+        cost_usd: f64,
+    },
+    Failed {
+        code: String,
+        reason: String,
+        command: String,
+    },
+}
+
+impl PlanEvent {
+    /// The store event. It belongs to the epic of a finished plan, which is how the epic names it.
+    pub fn to_new_event(&self, plan: &str, dry_run: bool) -> NewEvent {
+        let mut payload = serde_json::json!({ "plan": plan, "dry_run": dry_run });
+        let mut issue_id = None;
+        let fields = match self {
+            PlanEvent::Started { steps } => {
+                serde_json::json!({ "steps": steps.len(), "names": steps })
+            }
+            PlanEvent::StepStarted { name, number, of } => {
+                serde_json::json!({ "step": name, "number": number, "of": of })
+            }
+            PlanEvent::StepEnded {
+                name,
+                number,
+                of,
+                ok,
+                seconds,
+                cost_usd,
+            } => serde_json::json!({
+                "step": name, "number": number, "of": of, "ok": ok,
+                "seconds": seconds, "cost_usd": cost_usd,
+            }),
+            PlanEvent::Finished {
+                epic,
+                created,
+                skipped,
+                seconds,
+                cost_usd,
+            } => {
+                issue_id = epic.clone();
+                serde_json::json!({
+                    "epic": epic, "created": created, "skipped": skipped,
+                    "seconds": seconds, "cost_usd": cost_usd,
+                })
+            }
+            PlanEvent::Failed { code, reason, command } => {
+                serde_json::json!({ "code": code, "reason": reason, "command": command })
+            }
+        };
+        if let (Some(all), serde_json::Value::Object(more)) = (payload.as_object_mut(), fields) {
+            all.extend(more);
+        }
+        NewEvent {
+            kind: match self {
+                PlanEvent::Started { .. } => PLAN_STARTED,
+                PlanEvent::StepStarted { .. } => PLAN_STEP_STARTED,
+                PlanEvent::StepEnded { .. } => PLAN_STEP_ENDED,
+                PlanEvent::Finished { .. } => PLAN_FINISHED,
+                PlanEvent::Failed { .. } => PLAN_FAILED,
+            }
+            .into(),
+            issue_id,
+            run_id: None,
+            actor: None,
+            payload,
+        }
+    }
+}
+
+/// Where one step of a planning run has got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanStepState {
+    Waiting,
+    /// Since the RFC 3339 time it started.
+    Running(String),
+    Done {
+        seconds: u64,
+        cost_usd: Option<f64>,
+    },
+    Failed {
+        seconds: u64,
+        cost_usd: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanStep {
+    pub name: String,
+    pub state: PlanStepState,
+}
+
+/// How a planning run ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanEnd {
+    Finished { epic: Option<IssueId> },
+    Failed { reason: String, command: String },
+}
+
+/// One planning run: an entry of its own, neither an issue nor an epic, read back from its events.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRun {
+    pub id: String,
+    pub dry_run: bool,
+    pub started_at: String,
+    pub steps: Vec<PlanStep>,
+    /// `None` while it runs, and for a run that was cut off.
+    pub end: Option<(String, PlanEnd)>,
+}
+
+/// The planning runs of `events`, which are oldest first, in the order they started.
+pub fn plan_runs<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<PlanRun> {
+    let mut runs: Vec<PlanRun> = Vec::new();
+    for e in events {
+        if !e.kind.starts_with("plan.") {
+            continue;
+        }
+        let p = &e.payload;
+        let Some(id) = p["plan"].as_str() else {
+            continue;
+        };
+        if e.kind == PLAN_STARTED {
+            let names = p["names"].as_array().into_iter().flatten();
+            runs.push(PlanRun {
+                id: id.to_string(),
+                dry_run: p["dry_run"] == true,
+                started_at: e.ts.clone(),
+                steps: names
+                    .filter_map(|n| n.as_str())
+                    .map(|n| PlanStep {
+                        name: n.to_string(),
+                        state: PlanStepState::Waiting,
+                    })
+                    .collect(),
+                end: None,
+            });
+            continue;
+        }
+        let Some(run) = runs.iter_mut().find(|r| r.id == id) else {
+            continue;
+        };
+        let text = |key: &str| p[key].as_str().unwrap_or_default().to_string();
+        let step = p["number"].as_u64().and_then(|n| usize::try_from(n).ok()?.checked_sub(1));
+        let state = match e.kind.as_str() {
+            PLAN_STEP_STARTED => Some(PlanStepState::Running(e.ts.clone())),
+            PLAN_STEP_ENDED => {
+                let seconds = p["seconds"].as_u64().unwrap_or_default();
+                let cost_usd = p["cost_usd"].as_f64();
+                Some(if p["ok"] == true {
+                    PlanStepState::Done { seconds, cost_usd }
+                } else {
+                    PlanStepState::Failed { seconds, cost_usd }
+                })
+            }
+            PLAN_FINISHED => {
+                let epic = p["epic"].as_str().and_then(|s| s.parse().ok());
+                run.end = Some((e.ts.clone(), PlanEnd::Finished { epic }));
+                None
+            }
+            PLAN_FAILED => {
+                let (reason, command) = (text("reason"), text("command"));
+                run.end = Some((e.ts.clone(), PlanEnd::Failed { reason, command }));
+                None
+            }
+            _ => None,
+        };
+        if let (Some(state), Some(step)) = (state, step.and_then(|n| run.steps.get_mut(n))) {
+            step.state = state;
+        }
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +622,86 @@ mod tests {
         let s = now_rfc3339();
         assert!(s.ends_with('Z'), "{s}");
         assert!(s.len() >= 20);
+    }
+
+    fn stored(seq: u64, e: NewEvent) -> Event {
+        Event {
+            seq,
+            ts: format!("2026-01-15T14:00:{seq:02}Z"),
+            kind: e.kind,
+            issue_id: e.issue_id,
+            run_id: e.run_id,
+            actor: e.actor,
+            payload: e.payload,
+        }
+    }
+
+    #[test]
+    fn two_planning_runs_are_read_back_apart_with_their_steps() {
+        let started = |steps: &[&str]| PlanEvent::Started {
+            steps: steps.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let step = |number, ok| PlanEvent::StepEnded {
+            name: "a".into(),
+            number,
+            of: 3,
+            ok,
+            seconds: 7,
+            cost_usd: Some(0.5),
+        };
+        let second = PlanEvent::StepStarted {
+            name: "b".into(),
+            number: 2,
+            of: 3,
+        };
+        let events = [
+            stored(1, started(&["a", "b", "c"]).to_new_event("one", false)),
+            stored(2, started(&["x"]).to_new_event("two", true)),
+            stored(3, step(1, true).to_new_event("one", false)),
+            stored(4, second.to_new_event("one", false)),
+            stored(
+                5,
+                PlanEvent::Failed {
+                    code: "backend".into(),
+                    reason: "it broke".into(),
+                    command: "klobuk doctor".into(),
+                }
+                .to_new_event("two", true),
+            ),
+        ];
+        let runs = plan_runs(&events);
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].id.as_str(), runs[0].dry_run), ("one", false));
+        assert_eq!(
+            runs[0].steps.iter().map(|s| s.state.clone()).collect::<Vec<_>>(),
+            [
+                PlanStepState::Done {
+                    seconds: 7,
+                    cost_usd: Some(0.5)
+                },
+                PlanStepState::Running("2026-01-15T14:00:04Z".into()),
+                PlanStepState::Waiting,
+            ]
+        );
+        assert_eq!(runs[0].end, None);
+        assert!(runs[1].dry_run);
+        assert!(matches!(&runs[1].end, Some((_, PlanEnd::Failed { reason, .. })) if reason == "it broke"));
+    }
+
+    #[test]
+    fn the_finished_event_belongs_to_the_epic_of_the_plan() {
+        let epic: IssueId = "asf-7".parse().unwrap();
+        let e = PlanEvent::Finished {
+            epic: Some(epic.clone()),
+            created: 2,
+            skipped: 0,
+            seconds: 9,
+            cost_usd: 1.0,
+        }
+        .to_new_event("one", false);
+        assert_eq!(e.kind, PLAN_FINISHED);
+        assert_eq!(e.issue_id, Some(epic));
+        assert_eq!(e.payload["epic"], "asf-7");
+        assert_eq!(e.payload["plan"], "one");
     }
 }

@@ -392,28 +392,68 @@ fn is_busy(e: &rusqlite::Error) -> bool {
 
 /// Takes the lock of the one loop of this repository; `Ok(None)` when a running loop holds it.
 pub fn acquire_lock(root: &Path) -> Result<Option<LoopLock>, String> {
-    let path = runs_file(root, LOCK_FILE);
-    let fail = |e: rusqlite::Error| format!("{}: {e}", path.display());
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let conn = Connection::open(&path).map_err(fail)?;
-    conn.busy_timeout(LOCK_WAIT).map_err(fail)?;
-    match conn.execute_batch("BEGIN EXCLUSIVE") {
-        Ok(()) => Ok(Some(LoopLock { _conn: conn })),
-        Err(e) if is_busy(&e) => Ok(None),
-        Err(e) => Err(fail(e)),
-    }
+    Ok(lock_at(&runs_file(root, LOCK_FILE))?.map(|conn| LoopLock { _conn: conn }))
 }
 
 /// Whether a running loop holds the lock; `None` when it cannot be told. Looking only reads, so any
 /// number of lookers can look at once, and it costs no child process (unlike [`pid_alive`]).
 pub fn lock_held(root: &Path) -> Option<bool> {
-    let path = runs_file(root, LOCK_FILE);
+    held_at(&runs_file(root, LOCK_FILE))
+}
+
+/// Held by one `klobuk plan new` for its whole life. The operating system releases it when the process
+/// ends however it ends, so a reused process id cannot make a plan look alive.
+pub struct PlanLock {
+    conn: Option<Connection>,
+    path: PathBuf,
+}
+
+impl Drop for PlanLock {
+    fn drop(&mut self) {
+        // closed first: Windows does not remove an open file
+        self.conn.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn plan_lock_path(root: &Path, plan: &str) -> PathBuf {
+    runs_file(root, &format!("plan-{plan}.lock"))
+}
+
+/// Takes the lock of the planning run `plan`, under an id of its own.
+pub fn lock_plan(root: &Path) -> Result<(String, PlanLock), String> {
+    let plan = ulid::Ulid::generate().to_string();
+    let path = plan_lock_path(root, &plan);
+    match lock_at(&path)? {
+        Some(conn) => Ok((plan, PlanLock { conn: Some(conn), path })),
+        None => Err(format!("{}: already locked", path.display())),
+    }
+}
+
+/// Whether the process of the planning run `plan` still runs; `None` when it cannot be told.
+pub fn plan_alive(root: &Path, plan: &str) -> Option<bool> {
+    held_at(&plan_lock_path(root, plan))
+}
+
+fn lock_at(path: &Path) -> Result<Option<Connection>, String> {
+    let fail = |e: rusqlite::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let conn = Connection::open(path).map_err(fail)?;
+    conn.busy_timeout(LOCK_WAIT).map_err(fail)?;
+    match conn.execute_batch("BEGIN EXCLUSIVE") {
+        Ok(()) => Ok(Some(conn)),
+        Err(e) if is_busy(&e) => Ok(None),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+fn held_at(path: &Path) -> Option<bool> {
     if !path.exists() {
         return Some(false);
     }
-    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).ok()?;
     conn.busy_timeout(std::time::Duration::ZERO).ok()?;
     match conn.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master; ROLLBACK") {
         Ok(()) => Some(false),
@@ -931,5 +971,20 @@ mod tests {
             .explain_with("press S", None)
             .unwrap()
             .ends_with("Start it again: press S"));
+    }
+
+    #[test]
+    fn a_plan_is_alive_only_while_its_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, first) = lock_plan(dir.path()).unwrap();
+        let (two, _second) = lock_plan(dir.path()).unwrap();
+        assert_ne!(one, two);
+        assert_eq!(plan_alive(dir.path(), &one), Some(true));
+        drop(first);
+        assert_eq!(plan_alive(dir.path(), &one), Some(false));
+        assert_eq!(plan_alive(dir.path(), &two), Some(true));
+        // a killed process leaves its file behind: nothing holds it
+        std::fs::write(plan_lock_path(dir.path(), &one), "").unwrap();
+        assert_eq!(plan_alive(dir.path(), &one), Some(false));
     }
 }
