@@ -730,6 +730,46 @@ fn a_run_that_never_started_stays_blocked_across_a_restart_of_the_loop() {
     no_start(true).check("no_start_restarted");
 }
 
+#[test]
+fn a_loop_killed_while_it_starts_an_agent_leaves_the_run_starting() {
+    let mut f = setup();
+    f.config(|s| {
+        let long = s.replace("start_timeout_ms = 180000", "start_timeout_ms = 600000");
+        let long = if long == s {
+            s.replace(
+                "auto_trust = true",
+                "start_timeout_ms = 600000\nauto_trust = true",
+            )
+        } else {
+            long
+        };
+        assert_ne!(long, s, "the config template has a place for the start window");
+        long
+    });
+    // the shell of the pane is never ready, so the start is still going on when the loop dies
+    f.fake()
+        .script(json!({ "start_agent": vec![json!({ "error": "pane_busy" }); 5_000] }))
+        .unwrap();
+    let l = Loop(
+        f.klobuk(f.repo.path())
+            .args(["serve", "--json", "--dispatch", "--interval", "600"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    until("the loop to ask for the agent", || {
+        f.fake().log().iter().any(|e| e.op == "start_agent")
+    });
+    drop(l);
+    f.rec
+        .step("a loop that dispatches, killed while it starts the agent");
+    f.ok(&["serve", "--once", "--dispatch"]);
+    f.rec.step("one tick of a new loop");
+    f.restart();
+    f.check("no_start_loop_killed");
+}
+
 // ---- a pane that disappears --------------------------------------------------------------------------
 
 /// Closes the worker's workspace behind the program's back.

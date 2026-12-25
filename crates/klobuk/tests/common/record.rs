@@ -181,7 +181,9 @@ impl Recorder {
         let mut before: Option<&LogEntry> = None;
         for e in log.iter().skip(self.calls) {
             let look = LOOKS.contains(&e.op.as_str());
-            if look && (looks_left_out || before == Some(e)) {
+            // a start is asked again while the shell of the new pane is not ready
+            let asked_again = (look || e.op == "start_agent") && before == Some(e);
+            if (look && looks_left_out) || asked_again {
                 continue;
             }
             before = Some(e);

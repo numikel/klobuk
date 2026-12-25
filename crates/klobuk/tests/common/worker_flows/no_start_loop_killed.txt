@@ -1,0 +1,26 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== a loop that dispatches, killed while it starts the agent
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+
+== one tick of a new loop
+run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+
+== a loop, killed after its first tick
+run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+
+== the loop started again
+run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
