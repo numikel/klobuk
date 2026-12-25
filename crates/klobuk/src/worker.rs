@@ -3585,6 +3585,8 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    /// A directory holding a file that stands for a `klobuk` binary; returns the dir and the file's
+    /// forward-slash path (what `ctx::klobuk_bin` would give).
     fn fake_klobuk(prefix: &str) -> (tempfile::TempDir, String) {
         let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let exe = dir.path().join("klobuk.exe");

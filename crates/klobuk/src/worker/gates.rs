@@ -1064,8 +1064,6 @@ mod tests {
         }
     }
 
-    /// A directory holding a file that stands for a `klobuk` binary; returns the dir and the file's
-    /// forward-slash path (what `ctx::klobuk_bin` would give).
     #[test]
     fn only_a_timeout_or_a_linker_lock_is_not_the_workers_to_fix() {
         let lock = "LINK : fatal error LNK1104: cannot open file \"D:/x/deps/a.exe\"";
