@@ -59,8 +59,9 @@ Before writing tasks, read the repository with Read, Glob and Grep: the layout, 
 <check_before_returning>
 Check the plan before you return it and fix whatever fails:
 - Coverage: every goal, user story and must-have requirement of the PRD is delivered by at least one task, and no task does work the PRD does not ask for.
-- Scopes: every existing path in a scope exists (Glob); new files sit where the conventions put them; each scope contains the tests, fixtures, snapshots, generated files, module roots and docs its change reaches.
-- Criteria: each can be settled from the diff, by a named command, or by the gates.
+- Scopes: every existing path in a scope exists (Glob); new files sit where the conventions put them; each scope contains the callers of what the task changes (search for their names with Grep), and the tests, fixtures, snapshots, generated files, module roots and docs its change reaches.
+- Criteria: each can be checked with a command or a test; reading the diff is enough only for a file or a text that must exist.
+- Decisions: what the owner has already decided about a task (a name, a format, a default, a limit, a wording) is written in its body; a pointer to the PRD is not enough.
 - Dependencies: no cycles; every number refers to a task in the list; tasks with no dependency between them have disjoint scopes; shared files sit in one foundation task.
 - Open questions: each is carried by the task that implements it or listed under "Not planned yet"; you answered none.
 - Size: no task looks larger than one worker session.
