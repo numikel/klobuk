@@ -304,9 +304,10 @@ model. A warning stops nothing: the issues and the exit code are the same. `--js
 
 A task names the files it creates in `new_files` (the `klobuk-default` prompt and schema ask for
 it); an imported task list names them with the `Create:` and `Add:` labels of its `**Files:**`
-block, and a `spec-kit` list has no such label, so each file it creates is warned about. A
-methodology you copied earlier keeps its old schema, so every new file is warned about until you add
-`new_files` to it. `plan import --dry-run` outside a git repository does not check the patterns.
+block, and a `spec-kit` list has no such label, so each file it creates is warned about. A glob
+listed as new covers the paths it matches. A methodology you copied earlier keeps its old schema, so
+every new file is warned about until you add `new_files` to it. `plan import --dry-run` outside a
+git repository does not check the patterns.
 
 Fix what the planner got wrong:
 

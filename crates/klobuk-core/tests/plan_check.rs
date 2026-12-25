@@ -185,3 +185,47 @@ fn create_and_add_labels_name_new_files() {
     assert_eq!(p.tasks[0].new_files, ["src/tea.rs", "docs/tea.md"]);
     assert_eq!(p.tasks[0].file_scope.len(), 5);
 }
+
+#[test]
+fn a_glob_listed_as_new_covers_the_paths_it_matches() {
+    let p = plan(vec![
+        task(1, &["crates/tea/**"], &["crates/tea/**"], &[]),
+        task(2, &["crates/tea/src/lib.rs", "crates/tea/tests/**"], &[], &[1]),
+    ]);
+    assert_eq!(check_plan(&p, Some(&tracked())), []);
+    // beside the new directory is not inside it
+    let p = plan(vec![
+        task(1, &["crates/tea/**"], &["crates/tea/**"], &[]),
+        task(2, &["crates/cup/src/lib.rs"], &[], &[1]),
+    ]);
+    assert_eq!(
+        check_plan(&p, Some(&tracked())),
+        [warning(
+            PlanWarningKind::UnmatchedPattern,
+            &[2],
+            Some("crates/cup/src/lib.rs")
+        )]
+    );
+}
+
+#[test]
+fn a_new_glob_covers_a_path_that_reads_as_a_glob_itself() {
+    let p = plan(vec![task(1, &["app/**", "app/[id]/page.tsx"], &["app/**"], &[])]);
+    assert_eq!(check_plan(&p, Some(&tracked())), []);
+}
+
+#[test]
+fn paths_under_a_new_glob_are_shared_with_the_task_that_creates_it() {
+    let p = plan(vec![
+        task(1, &["crates/tea/**"], &["crates/tea/**"], &[]),
+        task(2, &["crates/tea/src/lib.rs"], &[], &[]),
+        task(3, &["crates/tea/tests/**"], &[], &[]),
+    ]);
+    assert_eq!(
+        check_plan(&p, Some(&tracked())),
+        [
+            warning(PlanWarningKind::SharedFiles, &[1, 2], None),
+            warning(PlanWarningKind::SharedFiles, &[1, 3], None),
+        ]
+    );
+}

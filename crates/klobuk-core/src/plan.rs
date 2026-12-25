@@ -709,13 +709,27 @@ fn depends_on(tasks: &[DraftTask], from: u32, on: u32) -> bool {
     false
 }
 
+/// Whether the `new_files` entry `new` stands for `path`: it is that path, or a glob that matches it.
+fn creates(new: &str, path: &String) -> bool {
+    let everything = ["**".to_string()];
+    new == path
+        || scopes_conflict(&[new.to_string()], &everything, std::slice::from_ref(path), &[]).unwrap_or(false)
+}
+
 /// Checks `plan` against the `tracked` files of the repository; `None` when there is no repository to
 /// ask, which leaves the patterns unchecked. Patterns are compared as the scheduler compares scopes,
-/// over the tracked files and the new files of every task.
+/// over the tracked files, the new files of every task and the scope entries those new files cover.
 pub fn check_plan(plan: &ParsedPlan, tracked: Option<&[String]>) -> Vec<PlanWarning> {
     let new_files: BTreeSet<&String> = plan.tasks.iter().flat_map(|t| &t.new_files).collect();
+    // a scope entry under a new glob (`crates/tea/**`) names a file that is going to exist
+    let planned: BTreeSet<&String> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| &t.file_scope)
+        .filter(|p| new_files.iter().any(|new| creates(new, p)))
+        .collect();
     let mut files: Vec<String> = tracked.unwrap_or_default().to_vec();
-    files.extend(new_files.iter().map(|f| (*f).clone()));
+    files.extend(new_files.iter().chain(&planned).map(|f| (*f).clone()));
     let everything = ["**".to_string()];
     let warning = |kind, tasks: &[u32], pattern: Option<&String>| PlanWarning {
         kind,
@@ -734,7 +748,7 @@ pub fn check_plan(plan: &ParsedPlan, tracked: Option<&[String]>) -> Vec<PlanWarn
         let mut seen = BTreeSet::new();
         for p in t.file_scope.iter().filter(|p| seen.insert(*p)) {
             // a glob the scheduler cannot read matches nothing
-            let matched = new_files.contains(p)
+            let matched = planned.contains(p)
                 || scopes_conflict(std::slice::from_ref(p), &everything, &files, &[]).unwrap_or(false);
             if !matched {
                 out.push(warning(PlanWarningKind::UnmatchedPattern, &[t.number], Some(p)));
