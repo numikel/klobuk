@@ -24,8 +24,8 @@ pub enum GateMode {
 }
 
 /// Event a successful verification appends to its run: the branch `head` the gates ran on and their
-/// `gates` results. The merge queue reads it to skip gates that already passed on that very commit
-/// (`[merge] reuse_verification`); the newest one of a run counts.
+/// `gates` results, the skipped ones included. The merge queue reads it to skip gates that already
+/// passed on that very commit (`[merge] reuse_verification`); the newest one of a run counts.
 pub const RUN_VERIFIED: &str = "run.verified";
 
 /// A gate failure that says nothing about the code (see [`InfraStop`]): the runner stopped it, the
@@ -450,9 +450,10 @@ impl GateSlot {
         self.started
     }
 
-    /// Starts `specs` in `cwd` on a new thread. With nothing to run (no gate, or only skipped ones), or when no thread can be had, the
-    /// run is over at once and comes back as `Some`; the caller concludes it like any other. The slot
-    /// must be free (`is_busy`): two gate runs at a time is what this type exists to prevent.
+    /// Starts `specs` in `cwd` on a new thread. With nothing to run (no gate, or only skipped ones),
+    /// or when no thread can be had, the run is over at once and comes back as `Some`; the caller
+    /// concludes it like any other. The slot must be free (`is_busy`): two gate runs at a time is what
+    /// this type exists to prevent.
     pub fn start(&mut self, job: Job, specs: Vec<GateSpec>, cwd: PathBuf) -> Option<Finished> {
         assert!(!self.is_busy(), "a gate run is already in flight");
         let runs: Vec<String> = specs
@@ -1198,6 +1199,20 @@ mod gate_slot_tests {
             assert!(Instant::now() < until, "the gate run never finished");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_run_of_only_skipped_gates_is_over_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut skipped = spec("web", "raise SystemExit(1)");
+        skipped.skip = Some("why".into());
+        let mut slot = GateSlot::new();
+        let done = slot
+            .start(job(4), vec![skipped], dir.path().to_path_buf())
+            .expect("nothing to wait for");
+        assert_eq!(done.results, [GateResult::skipped("web", "why")]);
+        assert!(!slot.is_busy());
+        assert_eq!(slot.started(), 0);
     }
 
     #[test]

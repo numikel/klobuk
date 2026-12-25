@@ -4908,3 +4908,306 @@ fn a_merge_leaves_alone_a_review_folder_git_does_not_list() {
     f.repo.ok(&["merge", "tick", "--once"]);
     assert!(folder.join("mine.txt").exists(), "the folder was deleted");
 }
+
+// ---- [[gate]] paths: a gate runs only for the files it is about ---------------------------------
+
+/// Two gates that log every run: `all` runs for any change, `web` only for files under `src/web/`.
+/// Committed to main together with `src/web/app.js`. Returns the directory of the logs.
+fn web_gate(f: &F) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("gate.py");
+    std::fs::write(
+        &script,
+        "import os, sys\nopen(sys.argv[1], 'a').write(os.getcwd() + '\\n')\n",
+    )
+    .unwrap();
+    let fwd = |p: &Path| p.to_str().unwrap().replace('\\', "/");
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let mut s = std::fs::read_to_string(&cfg).unwrap();
+    for (name, extra) in [("all", ""), ("web", "paths = [\"src/web/**\"]\n")] {
+        s.push_str(&format!(
+            "\n[[gate]]\nname = \"{name}\"\ncmd = ['python', '{}', '{}']\n{extra}",
+            fwd(&script),
+            fwd(&dir.path().join(format!("{name}.log")))
+        ));
+    }
+    std::fs::write(&cfg, s).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "web gate"]);
+    commit_in(
+        f.repo.path(),
+        "src/web/app.js",
+        "let a = 1;\nlet b = 2;\nlet c = 3;\n",
+    );
+    dir
+}
+
+/// How often the gates `all` and `web` ran.
+fn web_runs(logs: &tempfile::TempDir) -> (usize, usize) {
+    let count = |name: &str| counted_runs(&logs.path().join(format!("{name}.log")));
+    (count("all"), count("web"))
+}
+
+/// Each gate of the merge item: its name and `passed`, `failed` or `skipped`.
+fn item_gates(f: &F) -> Vec<(String, &'static str)> {
+    store(f).merge_queue().unwrap()[0]
+        .gate_results
+        .iter()
+        .map(|g| {
+            let what = match (&g.skipped, g.ok) {
+                (Some(_), _) => "skipped",
+                (None, true) => "passed",
+                (None, false) => "failed",
+            };
+            (g.name.clone(), what)
+        })
+        .collect()
+}
+
+fn gates_are(f: &F, expected: &[(&str, &str)]) {
+    let got = item_gates(f);
+    let got: Vec<(&str, &str)> = got.iter().map(|(n, w)| (n.as_str(), *w)).collect();
+    assert_eq!(got, expected);
+}
+
+const WEB_SKIPPED: &str = "no changed file matches its paths: src/web/**";
+
+#[test]
+fn a_gate_is_skipped_for_other_files_and_its_skip_is_never_shown_as_passed() {
+    let f = setup();
+    let logs = web_gate(&f);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    assert_eq!(web_runs(&logs), (1, 0), "the verification skipped `web`");
+    let brief = std::fs::read_to_string(
+        f.repo
+            .path()
+            .join(".worktrees")
+            .join(&f.issue)
+            .join(".factory/runs")
+            .join(&f.issue)
+            .join("brief.md"),
+    )
+    .unwrap();
+    assert!(brief.contains("(only for `src/web/**`)"), "{brief}");
+    let verified = &events_of(&f, "run.verified")[0].payload["gates"];
+    assert_eq!(verified[1]["ok"], false, "{verified}");
+    assert_eq!(verified[1]["skipped"], WEB_SKIPPED, "{verified}");
+
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert_eq!(
+        res["items"][0]["gate_results"][1]["skipped"], WEB_SKIPPED,
+        "{res}"
+    );
+    assert_eq!(res["items"][0]["gate_results"][1]["ok"], false, "{res}");
+    assert_eq!(web_runs(&logs), (1, 0), "the results were taken over");
+    gates_are(&f, &[("all", "passed"), ("web", "skipped")]);
+    let reused = events_of(&f, "merge.gates_reused");
+    assert_eq!(reused[0].payload["gates"], serde_json::json!(["all"]));
+
+    let history = f.repo.ok(&["merge", "history", &f.issue]);
+    let web = history[0]["gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "web")
+        .unwrap();
+    assert_eq!(
+        (&web["ok"], &web["skipped"]),
+        (&false.into(), &WEB_SKIPPED.into())
+    );
+    let out = f
+        .repo
+        .klobuk()
+        .args(["merge", "history", &f.issue])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains(&format!("skipped web · {WEB_SKIPPED}")), "{text}");
+    assert!(!text.contains("ok     web"), "{text}");
+}
+
+/// Verification runs `web` for every kind of change under its paths, a move by either path.
+#[test]
+fn every_kind_of_change_under_its_paths_makes_the_gate_run() {
+    let cases: [(&str, &[&[&str]]); 5] = [
+        ("changed", &[]),
+        ("added", &[]),
+        ("deleted", &[&["rm", "-q", "src/web/app.js"]]),
+        ("moved out", &[&["mv", "src/web/app.js", "src/app.js"]]),
+        ("moved in", &[&["mv", "src/lib.rs", "src/web/lib.rs"]]),
+    ];
+    for (case, git_steps) in cases {
+        let f = setup();
+        let logs = web_gate(&f);
+        f.repo.ok(&["run", "start", &f.issue]);
+        let wt = f.repo.path().join(".worktrees").join(&f.issue);
+        match case {
+            "changed" => commit_in(&wt, "src/web/app.js", "let a = 4;\n"),
+            "added" => commit_in(&wt, "src/web/new.js", "let n = 1;\n"),
+            _ => {
+                for step in git_steps {
+                    git(&wt, step);
+                }
+                git(
+                    &wt,
+                    &[
+                        "-c",
+                        "user.name=w",
+                        "-c",
+                        "user.email=w@x",
+                        "commit",
+                        "-q",
+                        "-m",
+                        "chore: files",
+                    ],
+                );
+            }
+        }
+        let report = wt.join(".factory/runs").join(&f.issue).join("report.md");
+        std::fs::write(&report, "# done\n").unwrap();
+        f.repo.ok(&[
+            "--lane",
+            &f.issue,
+            "issue",
+            "finish",
+            &f.issue,
+            "--report",
+            report.to_str().unwrap(),
+        ]);
+        let res = f.repo.ok(&["run", "watch", "--once"]);
+        assert_eq!(res["transitions"][0]["to"], "succeeded", "{case}: {res}");
+        assert_eq!(web_runs(&logs), (1, 1), "{case}");
+    }
+}
+
+#[test]
+fn after_main_moved_the_queue_runs_only_the_matching_gates() {
+    for (file, runs, web) in [
+        ("src/greet.rs", (2, 0), "skipped"),
+        ("src/web/new.js", (2, 2), "passed"),
+    ] {
+        let f = setup();
+        let logs = web_gate(&f);
+        finished_run(&f, &[(file, "x\n")]);
+        // what main gained is not the branch's change, whatever its path
+        commit_in(f.repo.path(), "src/web/other.js", "main moved\n");
+        let res = f.repo.ok(&["merge", "tick", "--once"]);
+        assert_eq!(res["items"][0]["state"], "merged", "{res}");
+        assert_eq!(web_runs(&logs), runs, "{file}");
+        assert!(events_of(&f, "merge.gates_reused").is_empty());
+        gates_are(&f, &[("all", "passed"), ("web", web)]);
+    }
+}
+
+/// A gate the verification skipped but the queue needs (here its `paths` were widened in between)
+/// is not covered by the verification: the queue runs the gates.
+#[test]
+fn results_that_do_not_cover_a_needed_gate_are_not_reused() {
+    let f = setup();
+    let logs = web_gate(&f);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    // not committed, so the branch needs no rebase
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, s.replace("src/web/**", "src/**")).unwrap();
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert_eq!(web_runs(&logs), (2, 1), "the queue ran both gates");
+    assert!(events_of(&f, "merge.gates_reused").is_empty());
+}
+
+#[test]
+fn after_a_review_fix_the_gates_the_fix_needs_run_before_the_item_is_reused() {
+    let f = setup();
+    require_review(&f);
+    let logs = web_gate(&f);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    let rid = review_id(&f);
+    let brief = std::fs::read_to_string(
+        f.repo
+            .path()
+            .join(".worktrees")
+            .join(&rid)
+            .join(".factory/runs")
+            .join(&rid)
+            .join("brief.md"),
+    )
+    .unwrap();
+    assert!(
+        brief.contains(&format!(
+            "Skipped, so neither run nor passed:\n   - `web`: {WEB_SKIPPED}\n"
+        )),
+        "{brief}"
+    );
+    assert!(brief.contains("only for `src/web/**`"), "{brief}");
+    let (passed, _) = brief.split_once("Skipped, so neither run nor passed:").unwrap();
+    assert!(!passed.contains("web.log"), "{brief}");
+
+    decide_as(&f, &rid, "changes:\n- src/web: the page is missing");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let res = finish_again(&f, "src/web/page.js", "let p = 1;\n");
+    assert_eq!(res["transitions"][0]["to"], "succeeded", "{res}");
+    assert_eq!(web_runs(&logs), (2, 1), "the verification of the fix ran `web`");
+
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    assert_eq!(web_runs(&logs), (2, 1), "covered, so taken over");
+    gates_are(&f, &[("all", "passed"), ("web", "passed")]);
+}
+
+#[test]
+fn the_main_stage_runs_every_gate_whatever_its_paths() {
+    let f = setup();
+    set_config(&f, "verify_main_after = false", "verify_main_after = true");
+    let logs = web_gate(&f);
+    finished_run(&f, &[("src/greet.rs", "pub fn hello() {}\n")]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "merged", "{res}");
+    assert_eq!(web_runs(&logs), (2, 1), "only the check of main ran `web`");
+}
+
+/// A branch that shares no history with main: what it changed cannot be listed.
+#[test]
+fn verification_runs_every_gate_when_the_changed_files_cannot_be_listed() {
+    let f = setup();
+    let logs = web_gate(&f);
+    f.repo.ok(&["run", "start", &f.issue]);
+    let wt = f.repo.path().join(".worktrees").join(&f.issue);
+    commit_in(&wt, "src/greet.rs", "pub fn hello() {}\n");
+    let report = wt.join(".factory/runs").join(&f.issue).join("report.md");
+    std::fs::write(&report, "# done\n").unwrap();
+    f.repo.ok(&[
+        "--lane",
+        &f.issue,
+        "issue",
+        "finish",
+        &f.issue,
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    let unrelated = git_out(
+        &wt,
+        &[
+            "-c",
+            "user.name=w",
+            "-c",
+            "user.email=w@x",
+            "commit-tree",
+            "HEAD^{tree}",
+            "-m",
+            "chore: no history",
+        ],
+    );
+    git(&wt, &["reset", "-q", "--soft", &unrelated]);
+    let res = f.repo.ok(&["run", "watch", "--once"]);
+    assert_eq!(res["transitions"][0]["to"], "failed", "{res}");
+    let detail = res["transitions"][0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("cannot list the files the branch changed"),
+        "{detail}"
+    );
+    assert_eq!(web_runs(&logs), (1, 1), "every gate ran");
+}

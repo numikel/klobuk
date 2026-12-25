@@ -1479,6 +1479,27 @@ fn the_reviewer_brief_never_counts_a_skipped_gate_as_passed() {
 }
 
 #[test]
+fn the_reviewer_brief_gives_no_files_for_a_gate_of_the_main_stage_only() {
+    let mut gates = gates_with_paths();
+    gates[2].when = vec![GateWhen::Main];
+    let me = issue();
+    let b = render_review_brief(&ReviewInput {
+        gates_reused: false,
+        issue: &me,
+        base_sha: "0123abcd",
+        worktree: ".worktrees/asf-9",
+        branch: "feat/asf-9",
+        gates: &[],
+        klobuk_bin: "klobuk",
+        commits: &Default::default(),
+        configured: &gates,
+        skipped: &[],
+    });
+    assert!(b.contains("- `web` (`npm test`): only for"), "{b}");
+    assert!(!b.contains("`api`"), "{b}");
+}
+
+#[test]
 fn the_reviewer_brief_says_when_every_gate_was_skipped() {
     let b = review_with_paths(&[], &[("api".to_string(), "why".to_string())]);
     assert!(

@@ -371,21 +371,26 @@ Another agent did this task; its branch was rebased onto the default branch and 
             let _ = writeln!(out, "   - `{name}`: {reason}");
         }
     }
-    if r.configured.iter().any(|g| g.paths.is_some()) {
+    // `paths` means nothing for a gate of the `main` stage only, which runs every gate
+    let limited: Vec<(&GateCfg, &[String])> = r
+        .configured
+        .iter()
+        .filter(|g| g.runs_in(GateWhen::Verify) || g.runs_in(GateWhen::Merge))
+        .filter_map(|g| Some((g, g.paths.as_deref()?)))
+        .collect();
+    if !limited.is_empty() {
         let _ = writeln!(
             out,
             "\nSome gates belong to some files only (the other gates run for every change):"
         );
-        for g in r.configured {
-            if let Some(paths) = &g.paths {
-                let _ = writeln!(
-                    out,
-                    "   - `{}` (`{}`): only for {}",
-                    g.name,
-                    g.cmd.join(" "),
-                    quoted(paths)
-                );
-            }
+        for (g, paths) in limited {
+            let _ = writeln!(
+                out,
+                "   - `{}` (`{}`): only for {}",
+                g.name,
+                g.cmd.join(" "),
+                quoted(paths)
+            );
         }
     }
     let _ = write!(

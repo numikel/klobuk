@@ -691,7 +691,11 @@ fn every_metric_arrives_with_its_values_and_labels() {
             started_at: "2026-01-15T10:00:00Z".into(),
             ok: false,
             note: None,
-            gates: vec![gate("fmt", true, 2_000), gate("test", false, 90_000)],
+            gates: vec![
+                gate("fmt", true, 2_000),
+                GateResult::skipped("web", "no changed file matches its paths: web/**"),
+                gate("test", false, 90_000),
+            ],
         })
         .unwrap();
     let comment = |author: String, to: &klobuk_core::IssueId, kind, body: &str| {
@@ -743,6 +747,8 @@ fn every_metric_arrives_with_its_values_and_labels() {
     for body in receiver.bodies("/v1/metrics") {
         let text = body.to_string();
         assert!(!text.contains(&task) && !text.contains("SECRET"), "{text}");
+        // a skipped gate is no measurement: neither a pass nor a fail
+        assert!(!text.contains("\"web\""), "{text}");
     }
 }
 
@@ -1119,17 +1125,21 @@ impl<'a> Story<'a> {
         self.at(n);
     }
 
+    /// Records a validation of `gates` (name, minutes, passed); one with no minutes was skipped.
     fn gates(&self, from: i64, to: i64, run: &str, kind: ValidationKind, gates: &[(&str, u64, bool)]) {
         let gates: Vec<GateResult> = gates
             .iter()
-            .map(|(name, minutes, ok)| GateResult {
-                name: (*name).into(),
-                ok: *ok,
-                exit_code: Some(i32::from(!ok)),
-                duration_ms: minutes * 60_000,
-                tail: "SECRET TAIL".into(),
-                attempts: 1,
-                skipped: None,
+            .map(|(name, minutes, ok)| match minutes {
+                0 => GateResult::skipped(name, "no changed file matches its paths: web/**"),
+                _ => GateResult {
+                    name: (*name).into(),
+                    ok: *ok,
+                    exit_code: Some(i32::from(!ok)),
+                    duration_ms: minutes * 60_000,
+                    tail: "SECRET TAIL".into(),
+                    attempts: 1,
+                    skipped: None,
+                },
             })
             .collect();
         let v = self
@@ -1141,7 +1151,7 @@ impl<'a> Story<'a> {
                 attempt: None,
                 head: None,
                 started_at: minute(from),
-                ok: gates.iter().all(|g| g.ok),
+                ok: !gates.iter().any(GateResult::failed),
                 note: None,
                 gates,
             })
@@ -1205,7 +1215,8 @@ impl<'a> Story<'a> {
             10,
             &run,
             ValidationKind::Verify,
-            &[("fmt", 1, true), ("test", 1, true)],
+            // the skipped one gets no span of its own
+            &[("fmt", 1, true), ("web", 0, false), ("test", 1, true)],
         );
         self.state(10, &run, RunState::Succeeded, None);
         let item = self
