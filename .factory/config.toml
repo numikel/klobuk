@@ -73,13 +73,13 @@ max_rounds = 3
 
 [planner]
 runner = "claude"
-model = "fable"
+model = "opus"
 budget_usd = 5
 max_turns = 25 # the planning prompts read the repository first (2026-12-18)
 
 [limits]
 weekly_reserve_pct = 20
-five_hour_reserve_pct = 10
+five_hour_reserve_pct = 5
 
 # Every commit a worker's branch adds is checked at verification (asf-240).
 [commits]
