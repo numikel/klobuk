@@ -288,8 +288,8 @@ stepping on each other, and the scheduler refuses to run an issue with an empty 
 anything else.
 
 A plan takes minutes, so `plan new` says on stderr when each step starts and ends
-(``plan: step 1/2 `prd` started``); `--quiet` turns that off, and stdout is the same as
-without it. The steps are those of the active methodology. A second terminal shows them in
+(``plan: step 1/2 `prd` started``). The progress never goes to stdout. `--quiet` turns it off, and
+also the human summary, as before; the `--json` output is the same with or without it. The steps are those of the active methodology. A second terminal shows them in
 `klobuk tui`: the Now view lists every running plan under PLANNING, step by step, marked `[x]`
 done, `[ ]` running or waiting and `[!]` failed, with time and cost. A plan that failed, or whose
 process ended (Ctrl+C, a closed window), stays there with the reason and the command that helps

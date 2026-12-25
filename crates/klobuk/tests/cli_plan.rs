@@ -831,7 +831,7 @@ fn a_failed_plan_stores_the_reason_and_a_command_and_not_what_the_planner_said()
     assert_eq!(kind, "plan.failed");
     assert_eq!(failed["code"], "validation");
     assert_eq!(failed["reason"], "the task list of the planner cannot be used");
-    assert_eq!(failed["command"], "klobuk plan new");
+    assert_eq!(failed["command"], "klobuk plan new --from <idea file>");
     assert_no_idea(&r);
 }
 

@@ -1212,7 +1212,11 @@ fn a_failed_or_cut_off_plan_stays_until_a_newer_one_starts_or_a_day_passes() {
         assert!(t.contains(part), "{part:?} missing: {t}");
     }
     let t = text(vec![cut_off("a", "2026-11-06T11:00:00Z")]);
-    for part in ["cut off", "[!] the plan was cut off", "klobuk plan new"] {
+    for part in [
+        "cut off",
+        "[!] the plan was cut off",
+        "klobuk plan new --from <idea file>",
+    ] {
         assert!(t.contains(part), "{part:?} missing: {t}");
     }
     assert!(
@@ -1236,4 +1240,35 @@ fn a_failed_or_cut_off_plan_stays_until_a_newer_one_starts_or_a_day_passes() {
     finished.run.end = Some(("2026-11-06T11:59:30Z".into(), PlanEnd::Finished { epic: None }));
     let t = text(vec![finished]);
     assert!(!t.contains("PLANNING"), "{t}");
+}
+
+#[test]
+fn a_long_step_keeps_its_whole_time_apart_from_its_name_and_cost() {
+    let mut s = desk(Vec::new());
+    let failed = PlanStepState::Failed {
+        seconds: 12 * 60 + 40,
+        cost_usd: Some(1.045),
+    };
+    let done = PlanStepState::Done {
+        seconds: 100 * 60 + 40,
+        cost_usd: Some(12.5),
+    };
+    let running = PlanStepState::Running("2026-11-06T11:47:20Z".into());
+    // the name cell is filled to its last column and beyond
+    s.plans = vec![plan_run(
+        "a",
+        "2026-11-06T11:00:00Z",
+        &[("abcdefghijklmnopqr", failed), ("prd", done), ("issues", running)],
+    )];
+    let t = render_to_text(&App::new(s), 80, 30);
+    for part in [
+        "1/3 abcdefghijklmnopqr  failed, 12 min 40 s",
+        "failed, 12 min 40 s  ",
+        "100 min 40 s  ",
+        "running 12 min 40 s",
+        "$1.045",
+        "$12.500",
+    ] {
+        assert!(t.contains(part), "{part:?} missing: {t}");
+    }
 }

@@ -456,8 +456,7 @@ struct Progress<'a> {
     since: Instant,
     /// What the steps that ended cost.
     cost: f64,
-    /// The step that failed: its name, and the error code its failure has.
-    failed_step: Option<(String, ErrorCode)>,
+    failed_step: Option<String>,
 }
 
 impl<'a> Progress<'a> {
@@ -532,8 +531,7 @@ impl<'a> Progress<'a> {
                 cost_usd: self.cost,
             },
             Err(e) => {
-                let step = self.failed_step.as_ref();
-                let (reason, command) = failure_words(e.code, step.map(|(name, _)| name.as_str()), cfg);
+                let (reason, command) = failure_words(e.code, self.failed_step.as_deref(), cfg);
                 PlanEvent::Failed {
                     code: serde_json::to_value(e.code)
                         .ok()
@@ -582,9 +580,12 @@ fn failure_words(code: ErrorCode, step: Option<&str>, cfg: &PlannerCfg) -> (Stri
         _ if step.is_some() => (format!("{at}failed in the planner"), "klobuk doctor".into()),
         ErrorCode::Validation => (
             "the task list of the planner cannot be used".into(),
-            "klobuk plan new".into(),
+            "klobuk plan new --from <idea file>".into(),
         ),
-        _ => ("the plan could not be written".into(), "klobuk doctor".into()),
+        _ => (
+            "the plan could not be written in full".into(),
+            "klobuk doctor".into(),
+        ),
     };
     (reason, command)
 }
@@ -651,7 +652,7 @@ fn run_stages(
                 progress.step_ended(&stage.schema_name, position, since, false, spent);
                 let finished = dir.as_ref().map(|(_, d)| d.as_path());
                 let error = step_error(&stage.schema_name, position, cfg, finished, e);
-                progress.failed_step = Some((stage.schema_name.clone(), error.code));
+                progress.failed_step = Some(stage.schema_name.clone());
                 return Err(error);
             }
         };

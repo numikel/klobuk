@@ -858,7 +858,7 @@ fn a_plan_whose_process_is_gone_is_not_shown_as_running_and_two_plans_are_two() 
     let now = tui_once_view(&repo, "now");
     assert!(now.contains("PLANNING (2)"), "{now}");
     assert_eq!(
-        now.matches("[ ] 1/2 prd               running").count(),
+        now.matches("[ ] 1/2 prd                 running").count(),
         2,
         "{now}"
     );
@@ -869,7 +869,7 @@ fn a_plan_whose_process_is_gone_is_not_shown_as_running_and_two_plans_are_two() 
     std::fs::write(repo.path().join(format!(".factory/runs/plan-{one}.lock")), "").unwrap();
     let now = tui_once_view(&repo, "now");
     assert_eq!(now.matches("[!] the plan was cut off").count(), 2, "{now}");
-    assert!(!now.contains("1/2 prd               running"), "{now}");
+    assert!(!now.contains("1/2 prd                 running"), "{now}");
     let board = tui_once_view(&repo, "board");
     assert!(
         !board.contains("PLANNING") && !board.contains("1/2 prd"),

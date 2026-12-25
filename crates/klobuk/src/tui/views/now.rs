@@ -48,7 +48,7 @@ const AGE_W: usize = 10;
 
 /// Width of the step name in a PLANNING row, and of the time next to it.
 const STEP_W: usize = 22;
-const STEP_TIME_W: usize = 18;
+const STEP_TIME_W: usize = 21;
 
 /// Width of the state cell of a RUNNING row: room for `fixing after review`.
 const RUN_STATE_W: usize = 19;
@@ -572,7 +572,10 @@ fn shown_plans(snap: &Snapshot) -> Vec<&PlanView> {
 fn trouble(plan: &PlanView) -> Option<(&str, &str)> {
     match &plan.run.end {
         Some((_, PlanEnd::Failed { reason, command })) => Some((reason, command)),
-        None if plan.cut_off => Some(("the plan was cut off: its process ended", "klobuk plan new")),
+        None if plan.cut_off => Some((
+            "the plan was cut off: its process ended",
+            "klobuk plan new --from <idea file>",
+        )),
         _ => None,
     }
 }
@@ -624,7 +627,7 @@ fn planning_lines(snap: &Snapshot, width: usize, theme: &Theme) -> Vec<Line<'sta
             };
             let name = format!("{}/{of} {}", i + 1, step.name);
             let row = format!(
-                "     {mark} {}{}{cost}",
+                "     {mark} {}  {}  {cost}",
                 fit(&name, STEP_W),
                 fit(&time, STEP_TIME_W)
             );
