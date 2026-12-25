@@ -690,13 +690,17 @@ impl<'a> Worker<'a> {
             .as_ref()
             .and_then(|m| m.rebased_onto.clone())
             .unwrap_or_else(|| run.base_sha.clone());
-        let ran: Vec<String> = item.map_or_else(Vec::new, |m| {
-            m.gate_results
-                .iter()
-                .filter_map(|r| self.ctx.config.gates.iter().find(|g| g.name == r.name))
-                .map(|g| g.cmd.join(" "))
-                .collect()
-        });
+        let results = item.map_or_else(Vec::new, |m| m.gate_results);
+        let ran: Vec<String> = results
+            .iter()
+            .filter(|r| r.skipped.is_none())
+            .filter_map(|r| self.ctx.config.gates.iter().find(|g| g.name == r.name))
+            .map(|g| g.cmd.join(" "))
+            .collect();
+        let skipped: Vec<(String, String)> = results
+            .iter()
+            .filter_map(|r| Some((r.name.clone(), r.skipped.clone()?)))
+            .collect();
         let runs_dir = Self::runs_dir(wt_abs, &review.issue_id);
         std::fs::create_dir_all(&runs_dir)?;
         let brief = klobuk_core::brief::render_review_brief(&klobuk_core::brief::ReviewInput {
@@ -708,6 +712,8 @@ impl<'a> Worker<'a> {
             gates: &ran,
             klobuk_bin: &klobuk_cmd(),
             commits: &self.ctx.config.commits,
+            configured: &self.ctx.config.gates,
+            skipped: &skipped,
         });
         std::fs::write(runs_dir.join("brief.md"), &brief)?;
         // the review worktree is removed after the merge and takes its copy along: keep one next to the
@@ -1040,6 +1046,7 @@ mod tests {
                         duration_ms: 1,
                         tail: String::new(),
                         attempts: 1,
+                        skipped: None,
                     }]),
                     ..MergePatch::default()
                 },

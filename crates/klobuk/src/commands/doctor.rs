@@ -709,6 +709,7 @@ mod tests {
             timeout_s: 30,
             shell: shell.map(str::to_owned),
             when: GateWhen::ALL.to_vec(),
+            paths: None,
             slow_tests: None,
             slow_after_s: None,
         }

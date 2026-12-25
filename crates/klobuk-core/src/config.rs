@@ -3,6 +3,7 @@
 //! Unknown sections are ignored so later milestones (`[worker]`, `[[gate]]`, `[merge]`, …) can add
 //! their own tables without breaking older binaries.
 
+use globset::{Glob, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -210,6 +211,10 @@ pub struct GateCfg {
     pub shell: Option<String>,
     /// Stages the gate runs in; absent means all of them.
     pub when: Vec<GateWhen>,
+    /// Globs of the files the gate is about: verification and the merge queue run it only when the
+    /// branch changed a matching one. Absent: it always runs, as it does in the `main` stage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     /// Stop the gate once at least this many distinct tests reported `has been running for over <n>
     /// seconds` (the libtest hang warning). Absent: never stop for that.
     pub slow_tests: Option<u32>,
@@ -226,6 +231,7 @@ impl Default for GateCfg {
             timeout_s: 600,
             shell: None,
             when: GateWhen::ALL.to_vec(),
+            paths: None,
             slow_tests: None,
             slow_after_s: None,
         }
@@ -236,6 +242,22 @@ impl GateCfg {
     /// Whether the gate runs in `stage`.
     pub fn runs_in(&self, stage: GateWhen) -> bool {
         self.when.contains(&stage)
+    }
+
+    /// Why the gate has nothing to check on a branch that changed `changed` (both paths of a moved
+    /// file included); `None` when it must run. It must run without `paths`, and when `changed` is
+    /// `None` because the changed files could not be found out. Globs read as a `file_scope` does.
+    pub fn skip_reason(&self, changed: Option<&[String]>) -> Option<String> {
+        let (paths, changed) = (self.paths.as_ref()?, changed?);
+        // a pattern that does not build was refused when the config was read; should one get here,
+        // the gate runs
+        let matchers: Vec<GlobMatcher> = paths
+            .iter()
+            .map(|p| Glob::new(p).map(|g| g.compile_matcher()))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let needed = changed.iter().any(|f| matchers.iter().any(|m| m.is_match(f)));
+        (!needed).then(|| format!("no changed file matches its paths: {}", paths.join(", ")))
     }
 }
 
@@ -728,6 +750,17 @@ impl Config {
                     "gate `{}`: `when` must list at least one of verify, merge, main",
                     g.name
                 )));
+            }
+            if let Some(paths) = &g.paths {
+                if paths.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "gate `{}`: `paths` must list at least one pattern (leave it out to run the gate always)",
+                        g.name
+                    )));
+                }
+                if let Some(e) = paths.iter().find_map(|p| Glob::new(p).err()) {
+                    return Err(ConfigError::Invalid(format!("gate `{}`: `paths`: {e}", g.name)));
+                }
             }
             // 0 would stop the gate before any test could report: a typo, not a setting
             if g.slow_tests == Some(0) || g.slow_after_s == Some(0) {

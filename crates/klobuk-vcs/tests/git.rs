@@ -687,3 +687,23 @@ fn a_folder_git_does_not_list_is_refused_before_anything_in_it_is_touched() {
     assert!(GitCli.worktree_remove(&root, &stray).is_err());
     assert!(link.join("keep.txt").exists(), "the link is still there");
 }
+
+/// What `[[gate]] paths` is matched against: every kind of change, a move with both its paths.
+#[test]
+fn changed_files_names_changed_added_deleted_and_both_paths_of_a_moved_file() {
+    let (_d, root) = repo();
+    let v = GitCli;
+    commit_file(&root, "c.txt", "c\nc\nc\n", "c");
+    let wt = root.join(".worktrees").join("asf-6");
+    v.worktree_add(&root, &wt, "feat/asf-6", "main").unwrap();
+    commit_file(&wt, "a.txt", "changed\n", "change");
+    commit_file(&wt, "added.txt", "new\n", "add");
+    git(&wt, &["rm", "-q", "b.txt"]);
+    git(&wt, &["mv", "c.txt", "moved.txt"]);
+    git(&wt, &["commit", "-q", "-m", "delete and move"]);
+    commit_file(&wt, "zażółć.txt", "z\n", "a name outside ASCII");
+    assert_eq!(
+        v.touched_files(&wt, "main").unwrap(),
+        ["a.txt", "added.txt", "b.txt", "c.txt", "moved.txt", "zażółć.txt"]
+    );
+}

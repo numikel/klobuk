@@ -14,6 +14,7 @@ fn gate(name: &str, ok: bool, tail: &str) -> GateResult {
         duration_ms: 10,
         tail: tail.into(),
         attempts: 1,
+        skipped: None,
     }
 }
 

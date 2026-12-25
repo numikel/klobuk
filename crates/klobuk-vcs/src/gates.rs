@@ -429,6 +429,7 @@ pub fn run_gate_watched(spec: &GateSpec, cwd: &Path, watch: &mut dyn FnMut(GateE
         duration_ms: started.elapsed().as_millis() as u64,
         tail,
         attempts: 1,
+        skipped: None,
     };
     let Some(mut cmd) = build(spec) else {
         return fail("gate has an empty cmd".into());
@@ -534,6 +535,7 @@ pub fn run_gate_watched(spec: &GateSpec, cwd: &Path, watch: &mut dyn FnMut(GateE
         duration_ms: started.elapsed().as_millis() as u64,
         tail: cut,
         attempts: 1,
+        skipped: None,
     }
 }
 
@@ -588,6 +590,10 @@ fn kill_prefix(gate: &str) -> String {
 
 /// Why `r` counts as stopped by the infrastructure; `None` for a passed gate and for a real failure.
 pub fn infra_stop(r: &GateResult) -> Option<InfraStop> {
+    // a skipped gate has no exit code because it never started
+    if r.skipped.is_some() {
+        return None;
+    }
     if r.ok {
         return None;
     }
@@ -920,6 +926,11 @@ pub fn run_gates_watched_with_pauses(
 ) -> Vec<GateResult> {
     let mut results = Vec::new();
     for spec in specs {
+        // nothing to watch: the gate does not start
+        if let Some(reason) = &spec.skip {
+            results.push(GateResult::skipped(&spec.name, reason));
+            continue;
+        }
         watch(GateEvent::Started(&spec.name));
         let r = run_gate_with_retry(spec, cwd, pauses, watch);
         watch(GateEvent::Finished(&r));
@@ -932,8 +943,10 @@ pub fn run_gates_watched_with_pauses(
     results
 }
 
-/// The gates that run in `stage`, in config order, as runnable specs.
-pub fn stage_specs(gates: &[GateCfg], stage: GateWhen) -> Vec<GateSpec> {
+/// The gates of `stage`, in config order, as specs for [`run_gates`]. A gate with `paths` that none
+/// of the `changed` files matches is marked to be skipped, except in the `main` stage, which runs
+/// every gate; with `changed` unknown (`None`) none is skipped.
+pub fn stage_specs(gates: &[GateCfg], stage: GateWhen, changed: Option<&[String]>) -> Vec<GateSpec> {
     gates
         .iter()
         .filter(|g| g.runs_in(stage))
@@ -944,6 +957,9 @@ pub fn stage_specs(gates: &[GateCfg], stage: GateWhen) -> Vec<GateSpec> {
             shell: g.shell.clone(),
             slow_tests: g.slow_tests,
             slow_after_s: g.slow_after_s,
+            skip: (stage != GateWhen::Main)
+                .then(|| g.skip_reason(changed))
+                .flatten(),
         })
         .collect()
 }
@@ -1213,6 +1229,7 @@ mod tests {
             shell: shell.map(str::to_owned),
             slow_tests: None,
             slow_after_s: None,
+            skip: None,
         }
     }
 

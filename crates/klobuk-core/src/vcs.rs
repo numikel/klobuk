@@ -76,6 +76,9 @@ pub struct GateSpec {
     /// Give up once the first such report is this many seconds old and the gate is still running.
     #[serde(default)]
     pub slow_after_s: Option<u64>,
+    /// Set when this gate is not to run: the reason its result carries (see [`GateResult::skipped`]).
+    #[serde(default)]
+    pub skip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +92,30 @@ pub struct GateResult {
     /// How many times the gate was run; 0 = not run / unknown (legacy records).
     #[serde(default)]
     pub attempts: u32,
+    /// Why the gate did not run; `None` for one that ran. A skipped gate has `ok: false`, so
+    /// nothing takes it for a passed one; [`GateResult::failed`] tells it from a failed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+impl GateResult {
+    /// The record of a gate that was not run.
+    pub fn skipped(name: &str, reason: &str) -> Self {
+        GateResult {
+            name: name.to_string(),
+            ok: false,
+            exit_code: None,
+            duration_ms: 0,
+            tail: String::new(),
+            attempts: 0,
+            skipped: Some(reason.to_string()),
+        }
+    }
+
+    /// Whether the gate ran (or could not start) and did not pass.
+    pub fn failed(&self) -> bool {
+        !self.ok && self.skipped.is_none()
+    }
 }
 
 #[cfg(test)]

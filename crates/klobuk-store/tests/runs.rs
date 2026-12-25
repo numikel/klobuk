@@ -202,6 +202,7 @@ fn update_merge_patch_and_gate_results_roundtrip() {
         duration_ms: 5,
         tail: String::new(),
         attempts: 1,
+        skipped: None,
     }];
     let u = s
         .update_merge(

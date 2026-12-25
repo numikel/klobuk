@@ -54,6 +54,7 @@ fn replay(file: &str, code: i32, sleep_s: u32) -> GateSpec {
         shell: None,
         slow_tests: None,
         slow_after_s: None,
+        skip: None,
     }
 }
 
@@ -225,6 +226,7 @@ sys.exit(101)";
         shell: None,
         slow_tests: None,
         slow_after_s: None,
+        skip: None,
     };
     let pauses = [Duration::from_millis(1)];
     let pauses = LinkerLockPauses {

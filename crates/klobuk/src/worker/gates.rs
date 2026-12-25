@@ -148,6 +148,8 @@ pub struct VerifyJob {
     /// worker is sent back for these as for a failed gate.
     pub commit_breaches: Vec<String>,
     pub changed: usize,
+    /// The gates of the run, those that do not match the changed files marked as skipped.
+    pub specs: Vec<GateSpec>,
     /// The commit the worktree was on when the gates started (`None` when git could not say).
     pub head: Option<String>,
     /// When the verification began, for its record.
@@ -159,6 +161,8 @@ pub struct MergeJob {
     pub item: MergeItem,
     pub run: Option<Run>,
     pub wt: PathBuf,
+    /// The gates of the run, those that do not match the changed files marked as skipped.
+    pub specs: Vec<GateSpec>,
     /// The commit the rebase left, which the gates run on.
     pub head: Option<String>,
     pub started_at: String,
@@ -200,7 +204,8 @@ impl Job {
     }
 }
 
-/// A gate run that is over: the job and what its gates reported (every gate that ran, the failed one last).
+/// A gate run that is over: the job and what its gates reported (every gate that ran or was skipped,
+/// none after the failed one).
 pub struct Finished {
     pub job: Job,
     pub results: Vec<GateResult>,
@@ -255,7 +260,7 @@ pub struct GateLive {
     /// `verify`, `merge` or `main`.
     pub kind: String,
     pub issue: IssueId,
-    /// Every gate the run executes, in order.
+    /// Every gate the run executes, in order (skipped gates are not among them).
     pub gates: Vec<String>,
     /// RFC 3339 UTC time the run started.
     pub started_at: String,
@@ -335,6 +340,7 @@ fn gate_failure(name: &str, why: String) -> GateResult {
         duration_ms: 0,
         tail: why,
         attempts: 0,
+        skipped: None,
     }
 }
 
@@ -444,26 +450,32 @@ impl GateSlot {
         self.started
     }
 
-    /// Starts `specs` in `cwd` on a new thread. With nothing to run, or when no thread can be had, the
+    /// Starts `specs` in `cwd` on a new thread. With nothing to run (no gate, or only skipped ones), or when no thread can be had, the
     /// run is over at once and comes back as `Some`; the caller concludes it like any other. The slot
     /// must be free (`is_busy`): two gate runs at a time is what this type exists to prevent.
     pub fn start(&mut self, job: Job, specs: Vec<GateSpec>, cwd: PathBuf) -> Option<Finished> {
         assert!(!self.is_busy(), "a gate run is already in flight");
-        if specs.is_empty() {
+        let runs: Vec<String> = specs
+            .iter()
+            .filter(|s| s.skip.is_none())
+            .map(|s| s.name.clone())
+            .collect();
+        let Some(first) = runs.first().cloned() else {
+            // no command starts: this only writes down the skipped gates
             return Some(Finished {
                 job,
-                results: Vec::new(),
+                results: run_gates(&specs, &cwd),
             });
-        }
+        };
         let (tx, results) = mpsc::channel();
         // the first gate is named before the thread exists, so the report never shows a run with no gate
         let now = now_rfc3339();
         let live = Arc::new(Mutex::new(GateLive {
             kind: job.kind().to_string(),
             issue: job.issue().clone(),
-            gates: specs.iter().map(|s| s.name.clone()).collect(),
+            gates: runs,
             started_at: now.clone(),
-            gate: specs[0].name.clone(),
+            gate: first,
             gate_started_at: now.clone(),
             finished: Vec::new(),
             tail: String::new(),
@@ -641,7 +653,8 @@ impl Worker<'_> {
             };
             let job = self.verify_prepare(&run, &issue)?;
             let wt = job.wt.clone();
-            let Some(finished) = slot.start(Job::Verify(job), self.verify_specs(), wt) else {
+            let specs = job.specs.clone();
+            let Some(finished) = slot.start(Job::Verify(job), specs, wt) else {
                 break;
             };
             let Job::Verify(job) = finished.job else {
@@ -734,16 +747,12 @@ impl Worker<'_> {
         // (`verify_conclude` allows that once per commit, so the loop ends after at most two runs)
         loop {
             let job = self.verify_prepare(run, issue)?;
-            let results = run_gates(&self.verify_specs(), &job.wt);
+            let results = run_gates(&job.specs, &job.wt);
             let t = self.conclude_verification(job, results)?;
             if t.as_ref().is_none_or(|t| t.to != RunState::Verifying) {
                 return Ok(t);
             }
         }
-    }
-
-    fn verify_specs(&self) -> Vec<GateSpec> {
-        stage_specs(&self.ctx.config.gates, GateWhen::Verify)
     }
 
     /// The cheap part of a verification: the run goes `verifying`, then the report, the worktree and the
@@ -775,18 +784,32 @@ impl Worker<'_> {
         // commits would be counted as the worker's.
         let changed = self
             .vcs
-            .changed_files(&wt_abs, &self.ctx.config.repo.default_branch)
-            .map_err(vcs_err)?;
-        if changed.is_empty() {
-            problems.push("no committed changes since the base".into());
-        }
-        let outside = files_outside_scope(&changed, &issue.file_scope);
-        if !outside.is_empty() {
-            problems.push(format!(
-                "files outside scope [{}]: {}",
-                issue.file_scope.join(", "),
-                outside.join(", ")
-            ));
+            .changed_files(&wt_abs, &self.ctx.config.repo.default_branch);
+        // what `[[gate]] paths` is matched against; unknown (`None`) makes every gate run
+        let touched = changed.as_ref().ok().and_then(|_| {
+            self.vcs
+                .touched_files(&wt_abs, &self.ctx.config.repo.default_branch)
+                .ok()
+        });
+        let specs = stage_specs(&self.ctx.config.gates, GateWhen::Verify, touched.as_deref());
+        match &changed {
+            Ok(changed) => {
+                if changed.is_empty() {
+                    problems.push("no committed changes since the base".into());
+                }
+                let outside = files_outside_scope(changed, &issue.file_scope);
+                if !outside.is_empty() {
+                    problems.push(format!(
+                        "files outside scope [{}]: {}",
+                        issue.file_scope.join(", "),
+                        outside.join(", ")
+                    ));
+                }
+            }
+            // the gates still run, all of them, so the worker learns what else is wrong
+            Err(e) => problems.push(without_home(&format!(
+                "cannot list the files the branch changed, so the file scope is unchecked: {e}"
+            ))),
         }
         let commit_breaches = commit_breaches(self.ctx, &wt_abs)?;
         let head = self.vcs.head(&wt_abs).ok();
@@ -796,7 +819,8 @@ impl Worker<'_> {
             wt: wt_abs,
             problems,
             commit_breaches,
-            changed: changed.len(),
+            changed: changed.map_or(0, |c| c.len()),
+            specs,
             head,
             started_at,
         })
@@ -818,7 +842,7 @@ impl Worker<'_> {
         let (run, issue) = (&run, &issue);
         // A gate stopped by the infrastructure (timeout, slow-test stop, linker lock) says nothing about the
         // code: the verification runs once more by itself, on the same commit. Its second stop is a failure.
-        let stopped = results.iter().find(|r| !r.ok && is_environmental(r));
+        let stopped = results.iter().find(|r| r.failed() && is_environmental(r));
         let mut rerun_used = false;
         // no rerun when a commit rule is broken: the worker is sent back anyway and every gate runs again
         if let Some(stopped) = stopped.filter(|_| problems.is_empty() && commit_breaches.is_empty()) {
@@ -852,7 +876,10 @@ impl Worker<'_> {
         // a gate that really failed or a broken commit rule, with nothing else wrong, is the worker's to
         // fix: it is idle in its pane
         let mut not_sent = None;
-        let bad_gate = results.iter().find(|r| !r.ok).filter(|r| !is_environmental(r));
+        let bad_gate = results
+            .iter()
+            .find(|r| r.failed())
+            .filter(|r| !is_environmental(r));
         let bad_gate_name = bad_gate.map_or("", |bad| bad.name.as_str());
         let failure = if !problems.is_empty() {
             None
@@ -899,7 +926,7 @@ impl Worker<'_> {
             }
         }
         problems.extend(commit_breaches);
-        for r in results.iter().filter(|r| !r.ok) {
+        for r in results.iter().filter(|r| r.failed()) {
             let why = match stop_reason(r) {
                 None => String::new(),
                 Some(reason) => {
@@ -978,7 +1005,7 @@ impl Worker<'_> {
                 issue_id: run.issue_id.clone(),
                 from: run.state,
                 to: RunState::Succeeded,
-                detail: format!("{changed} files, {} gates", results.len()),
+                detail: verified_detail(changed, &results),
             })
         } else {
             let reason = problems.join("\n");
@@ -1008,6 +1035,16 @@ impl Worker<'_> {
     }
 }
 
+/// What a green verification says about itself: skipped gates are counted apart from the ones that ran.
+fn verified_detail(changed: usize, results: &[GateResult]) -> String {
+    let skipped = results.iter().filter(|r| r.skipped.is_some()).count();
+    let mut detail = format!("{changed} files, {} gates", results.len() - skipped);
+    if skipped > 0 {
+        detail.push_str(&format!(", {skipped} skipped"));
+    }
+    detail
+}
+
 /// Writes a finished validation run to the history. Best effort: a run that cannot be recorded is
 /// reported on stderr and never changes what happens to the task.
 pub fn record_validation(ctx: &Ctx, v: NewValidation) {
@@ -1019,7 +1056,7 @@ pub fn record_validation(ctx: &Ctx, v: NewValidation) {
 
 /// The verdict of a gate run for its record: the first reason it is not green.
 pub fn gate_note(results: &[GateResult]) -> Option<String> {
-    results.iter().find(|r| !r.ok).map(|r| match stop_reason(r) {
+    results.iter().find(|r| r.failed()).map(|r| match stop_reason(r) {
         Some(why) => format!("gate `{}` failed: {why}", r.name),
         None => format!("gate `{}` failed", r.name),
     })
@@ -1061,6 +1098,7 @@ mod tests {
             duration_ms: 1,
             tail: tail.into(),
             attempts: 1,
+            skipped: None,
         }
     }
 
@@ -1118,6 +1156,7 @@ mod gate_slot_tests {
             shell: None,
             slow_tests: None,
             slow_after_s: None,
+            skip: None,
         }
     }
 
@@ -1140,6 +1179,7 @@ mod gate_slot_tests {
             },
             run: None,
             wt: PathBuf::new(),
+            specs: Vec::new(),
             head: None,
             started_at: String::new(),
             reused: false,

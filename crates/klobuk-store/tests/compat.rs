@@ -152,6 +152,7 @@ fn a_store_written_by_0_2_0_reads_every_record() {
             duration_ms: 1500,
             tail: "1 test failed\nzażółć".into(),
             attempts: 2,
+            skipped: None,
         }]
     );
     assert_eq!(m.last_error.as_deref(), Some("gate test failed"));

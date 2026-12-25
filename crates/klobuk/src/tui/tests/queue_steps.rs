@@ -403,6 +403,7 @@ fn the_steps_of_a_reused_run_a_skipped_review_and_a_waiting_review_say_why() {
         duration_ms: 1000,
         tail: String::new(),
         attempts: 1,
+        skipped: None,
     }];
     s.events.push(event(
         20,
@@ -445,6 +446,7 @@ fn the_review_step_names_the_round_the_model_and_the_reviewer_run_and_enter_show
         duration_ms: 1000,
         tail: String::new(),
         attempts: 1,
+        skipped: None,
     }];
     let mut reviewer = issue("asf-137", "Review asf-134", Status::InProgress);
     reviewer.kind = IssueType::Review;
@@ -525,6 +527,7 @@ fn a_failed_item_keeps_the_gates_it_passed_marks_the_one_that_failed_and_does_no
             duration_ms: 1000,
             tail: String::new(),
             attempts: 1,
+            skipped: None,
         },
         GateResult {
             name: "clippy".into(),
@@ -533,6 +536,7 @@ fn a_failed_item_keeps_the_gates_it_passed_marks_the_one_that_failed_and_does_no
             duration_ms: 42_000,
             tail: "error: boom".into(),
             attempts: 1,
+            skipped: None,
         },
     ];
     s.derive();

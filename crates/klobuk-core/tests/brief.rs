@@ -110,6 +110,8 @@ fn review_brief_reusing(gates_reused: bool) -> String {
         gates: &gates,
         klobuk_bin: "D:/bin/klobuk.exe",
         commits: &Default::default(),
+        configured: &[],
+        skipped: &[],
     })
 }
 
@@ -1150,6 +1152,8 @@ fn the_reviewer_brief_without_a_merge_stage_gate_says_so_instead_of_listing_gate
         gates: &[],
         klobuk_bin: "klobuk",
         commits: &Default::default(),
+        configured: &[],
+        skipped: &[],
     });
     assert!(
         brief.contains("## Review steps\n\nNo gate ran in the merge queue on this commit.\n\nDo not rerun the whole suite"),
@@ -1255,6 +1259,8 @@ fn the_review_brief_says_the_commit_rules_are_machine_checked() {
         gates: &[],
         klobuk_bin: "klobuk",
         commits: &rules,
+        configured: &[],
+        skipped: &[],
     });
     let from = b.find("## Commit rules (machine-checked)").unwrap();
     let section = &b[from..b.find("## Review steps").unwrap()];
@@ -1387,4 +1393,98 @@ fn the_example_verdicts_of_the_brief_are_read_back_with_their_ticks() {
         changes.values().any(|c| c.kind == CheckKind::Failing),
         "{changes:?}"
     );
+}
+
+// ---- [[gate]] paths ----------------------------------------------------------------------------
+
+/// One gate for every change and two that are about a part of the repository.
+fn gates_with_paths() -> Vec<GateCfg> {
+    let only = |name: &str, cmd: &[&str], paths: &[&str]| GateCfg {
+        paths: Some(paths.iter().map(|p| p.to_string()).collect()),
+        ..gate(name, cmd, &GateWhen::ALL)
+    };
+    vec![
+        gate("docs", &["make", "docs"], &GateWhen::ALL),
+        only("web", &["npm", "test"], &["frontend/**", "package.json"]),
+        only("api", &["pytest"], &["backend/**"]),
+    ]
+}
+
+#[test]
+fn the_worker_brief_says_which_gates_belong_to_which_files() {
+    for self_test in [SelfTest::Targeted, SelfTest::Full] {
+        let b = brief_for(self_test, &gates_with_paths());
+        let check = self_check(&b);
+        assert!(check.contains("\n  - `docs`: `make docs`\n"), "{check}");
+        assert!(
+            check.contains("\n  - `web`: `npm test` (only for `frontend/**`, `package.json`)\n"),
+            "{check}"
+        );
+        assert!(
+            check.contains("\n  - `api`: `pytest` (only for `backend/**`)\n"),
+            "{check}"
+        );
+        assert!(check.contains("is skipped"), "{check}");
+    }
+    assert!(!worker_brief().contains("is skipped"));
+}
+
+fn review_with_paths(ran: &[String], skipped: &[(String, String)]) -> String {
+    let me = issue();
+    render_review_brief(&ReviewInput {
+        gates_reused: false,
+        issue: &me,
+        base_sha: "0123abcd",
+        worktree: ".worktrees/asf-9",
+        branch: "feat/asf-9",
+        gates: ran,
+        klobuk_bin: "klobuk",
+        commits: &Default::default(),
+        configured: &gates_with_paths(),
+        skipped,
+    })
+}
+
+#[test]
+fn the_reviewer_brief_never_counts_a_skipped_gate_as_passed() {
+    let reason = "no changed file matches its paths: backend/**";
+    let b = review_with_paths(
+        &["make docs".to_string(), "npm test".to_string()],
+        &[("api".to_string(), reason.to_string())],
+    );
+    let from = b.find("## Review steps").expect("review steps");
+    let to = b.find("Do not rerun the whole suite").expect("advice");
+    let steps = &b[from..to];
+    let (passed, rest) = steps
+        .split_once("Skipped, so neither run nor passed:")
+        .expect("skipped list");
+    assert!(
+        passed.contains("The gates this branch needs already passed"),
+        "{passed}"
+    );
+    assert!(
+        !passed.contains("pytest") && !passed.contains("`api`"),
+        "{passed}"
+    );
+    assert!(rest.contains(&format!("   - `api`: {reason}\n")), "{rest}");
+    assert!(
+        rest.contains("   - `web` (`npm test`): only for `frontend/**`, `package.json`\n"),
+        "{rest}"
+    );
+    assert!(
+        rest.contains("   - `api` (`pytest`): only for `backend/**`\n"),
+        "{rest}"
+    );
+    assert!(!b.contains("and the gates passed"), "{b}");
+}
+
+#[test]
+fn the_reviewer_brief_says_when_every_gate_was_skipped() {
+    let b = review_with_paths(&[], &[("api".to_string(), "why".to_string())]);
+    assert!(
+        b.contains("No gate ran in the merge queue on this commit."),
+        "{b}"
+    );
+    assert!(b.contains("   - `api`: why\n"), "{b}");
+    assert!(!b.contains("already passed"), "{b}");
 }

@@ -198,6 +198,13 @@ impl GitCli {
         std::fs::remove_dir_all(path).map_err(|e| VcsError::Io(e.to_string()))
     }
 
+    /// Every path the commits since the merge base of `base` changed, added or deleted, a moved file
+    /// with both its old and its new path. Sorted, forward slashes, names never quoted: what
+    /// `[[gate]] paths` is matched against.
+    pub fn touched_files(&self, dir: &Path, base: &str) -> Result<Vec<String>, VcsError> {
+        changed_paths(dir, &[&format!("{base}...HEAD")])
+    }
+
     /// The commits the branch checked out in `dir` adds on top of `base`, oldest first: no merge
     /// commits, and nothing a merge brought in (only first parents are followed).
     pub fn added_commits(&self, dir: &Path, base: &str) -> Result<Vec<Commit>, VcsError> {

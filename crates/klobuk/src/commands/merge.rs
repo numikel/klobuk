@@ -393,7 +393,7 @@ pub fn start_next(ctx: &Ctx, slot: &mut GateSlot) -> Result<TickResult, AppError
     let mut passed: Vec<i64> = Vec::new();
     while !slot.is_busy() {
         if let Some(job) = next_main_check(ctx)? {
-            let specs = gate_specs(ctx, GateWhen::Main);
+            let specs = gate_specs(ctx, GateWhen::Main, None);
             if let Some(finished) = slot.start(Job::Main(job), specs, ctx.root.clone()) {
                 let ended = conclude_finished(ctx, finished)?;
                 let red = ended.iter().any(is_main_red);
@@ -416,7 +416,7 @@ pub fn start_next(ctx: &Ctx, slot: &mut GateSlot) -> Result<TickResult, AppError
         match prepare(ctx, next)? {
             Prepared::Ended(done) => items.push(*done),
             Prepared::Gates(job) => {
-                let (specs, wt) = (gate_specs(ctx, GateWhen::Merge), job.wt.clone());
+                let (specs, wt) = (job.specs.clone(), job.wt.clone());
                 if let Some(finished) = slot.start(Job::Merge(*job), specs, wt) {
                     items.extend(conclude_finished(ctx, finished)?);
                 }
@@ -536,7 +536,7 @@ pub fn conclude_main(ctx: &Ctx, job: MainJob, results: Vec<GateResult>) -> Resul
         covered,
         started_at,
     } = job;
-    let green = results.iter().all(|r| r.ok);
+    let green = !results.iter().any(GateResult::failed);
     for id in std::iter::once(&item.issue_id).chain(&covered) {
         record_main(ctx, &item, id, &head, &started_at, &results);
     }
@@ -738,14 +738,18 @@ fn history_json(v: &Validation) -> serde_json::Value {
         .gates
         .iter()
         .map(|g| {
-            serde_json::json!({
+            let mut gate = serde_json::json!({
                 "name": g.name,
                 "ok": g.ok,
                 "exit_code": g.exit_code,
                 "duration_ms": g.duration_ms,
                 "reruns": reruns(g),
                 "tail": g.tail,
-            })
+            });
+            if let Some(reason) = &g.skipped {
+                gate["skipped"] = reason.as_str().into();
+            }
+            gate
         })
         .collect();
     let mut out = serde_json::json!(v);
@@ -769,6 +773,10 @@ fn validation_text(v: &Validation) -> String {
         out.push_str(&format!("\n  {note}"));
     }
     for g in &v.gates {
+        if let Some(reason) = &g.skipped {
+            out.push_str(&format!("\n  skipped {} · {reason}", g.name));
+            continue;
+        }
         let exit = g.exit_code.map_or_else(|| "none".to_string(), |c| c.to_string());
         out.push_str(&format!(
             "\n  {} {} · exit {exit} · {:.1} s · reruns {}",
@@ -807,8 +815,8 @@ fn fail(
     )
 }
 
-fn gate_specs(ctx: &Ctx, stage: GateWhen) -> Vec<GateSpec> {
-    stage_specs(&ctx.config.gates, stage)
+fn gate_specs(ctx: &Ctx, stage: GateWhen, changed: Option<&[String]>) -> Vec<GateSpec> {
+    stage_specs(&ctx.config.gates, stage, changed)
 }
 
 /// The last `n` lines of `text`, in their original order.
@@ -857,7 +865,7 @@ fn process(ctx: &Ctx, item: &MergeItem) -> Result<MergeItem, AppError> {
     let (job, results) = match prepare(ctx, item)? {
         Prepared::Ended(done) => return Ok(*done),
         Prepared::Gates(job) => {
-            let results = run_gates(&gate_specs(ctx, GateWhen::Merge), &job.wt);
+            let results = run_gates(&job.specs, &job.wt);
             (job, results)
         }
         Prepared::Reused(job, results) => (job, results),
@@ -1067,7 +1075,10 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
         }
     }
 
-    // 3. the gates come next, in this thread or on the gate slot
+    // 3. the gates come next, in this thread or on the gate slot; a gate with `paths` only when the
+    // branch touched a matching file (unknown files: every gate)
+    let touched = vcs.touched_files(&wt, &default_branch).ok();
+    let specs = gate_specs(ctx, GateWhen::Merge, touched.as_deref());
     set(
         ctx,
         item.id,
@@ -1080,13 +1091,14 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
         item: item.clone(),
         run,
         wt,
+        specs,
         head: rebased_head,
         started_at: now_rfc3339(),
         reused: false,
     });
     // 3b. the verification may have gated this very tree already
     if let Some(head) = unchanged_head {
-        if let Some(results) = verified_gate_results(ctx, item, &head)? {
+        if let Some(results) = verified_gate_results(ctx, item, &head, &job.specs)? {
             ctx.store.append_event(&NewEvent {
                 kind: GATES_REUSED.into(),
                 issue_id: Some(item.issue_id.clone()),
@@ -1096,7 +1108,11 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
                     "merge_id": item.id,
                     "attempt": item.attempts + 1,
                     "head": head,
-                    "gates": results.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+                    "gates": results
+                        .iter()
+                        .filter(|r| r.skipped.is_none())
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>(),
                 }),
             })?;
             job.reused = true;
@@ -1107,13 +1123,15 @@ fn prepare(ctx: &Ctx, item: &MergeItem) -> Result<Prepared, AppError> {
 }
 
 /// The results the merge-stage gates of `item` can take over from its run's verification: `Some` only
-/// when the newest verification of the run passed on exactly `head` and every merge-stage gate has a
-/// green result of the same name in it. A merge-stage gate the verification did not run (its `when`
-/// leaves out `verify`), or a stage with no gates at all, runs as usual.
+/// when the newest verification of the run passed on exactly `head` and every gate of `specs` that is
+/// needed now has a green result of the same name in it. A needed gate the verification did not run
+/// (its `when` leaves out `verify`, or it was skipped then), or no needed gate at all, runs as usual.
+/// The gates skipped now are among the results as skipped.
 fn verified_gate_results(
     ctx: &Ctx,
     item: &MergeItem,
     head: &str,
+    specs: &[GateSpec],
 ) -> Result<Option<Vec<GateResult>>, AppError> {
     let Some(run_id) = &item.run_id else {
         return Ok(None);
@@ -1127,12 +1145,16 @@ fn verified_gate_results(
     let Ok(passed) = serde_json::from_value::<Vec<GateResult>>(verified.payload["gates"].clone()) else {
         return Ok(None);
     };
-    let specs = gate_specs(ctx, GateWhen::Merge);
-    let reused: Vec<GateResult> = specs
+    if specs.iter().all(|s| s.skip.is_some()) {
+        return Ok(None);
+    }
+    Ok(specs
         .iter()
-        .filter_map(|s| passed.iter().find(|r| r.name == s.name && r.ok).cloned())
-        .collect();
-    Ok((!specs.is_empty() && reused.len() == specs.len()).then_some(reused))
+        .map(|s| match &s.skip {
+            Some(reason) => Some(GateResult::skipped(&s.name, reason)),
+            None => passed.iter().find(|r| r.name == s.name && r.ok).cloned(),
+        })
+        .collect())
 }
 
 /// The part of `process` after the gates: the gates' verdict (a first infrastructure stop queues the
@@ -1147,7 +1169,7 @@ fn conclude(
     results: Vec<GateResult>,
     mode: GateMode,
 ) -> Result<Option<MergeItem>, AppError> {
-    let Some(rerun) = rerun_foreign(ctx, &job.item, &job.wt, results.clone())? else {
+    let Some(rerun) = rerun_foreign(ctx, &job.item, &job.wt, &job.specs, results.clone())? else {
         record_merge(ctx, &job, &results);
         return Ok(None);
     };
@@ -1162,7 +1184,7 @@ fn conclude(
         item, run, wt, head, ..
     } = job;
     let item = &item;
-    if let Some(bad) = results.iter().find(|r| !r.ok) {
+    if let Some(bad) = results.iter().find(|r| r.failed()) {
         let msg = format!(
             "gate `{}` failed (exit {:?}) after rebase:\n{}",
             bad.name,
@@ -1254,9 +1276,10 @@ fn rerun_foreign(
     ctx: &Ctx,
     item: &MergeItem,
     wt: &std::path::Path,
+    specs: &[GateSpec],
     mut results: Vec<GateResult>,
 ) -> Result<Option<Vec<GateResult>>, AppError> {
-    let Some(at) = results.iter().position(|r| !r.ok) else {
+    let Some(at) = results.iter().position(GateResult::failed) else {
         return Ok(Some(results));
     };
     // a diff that cannot be read says nothing about the branch, so the failure stays the worker's
@@ -1266,7 +1289,6 @@ fn rerun_foreign(
     let Some(foreign) = foreign_tests(wt, &results[at].tail, &changed) else {
         return Ok(Some(results));
     };
-    let specs = gate_specs(ctx, GateWhen::Merge);
     let Some(from) = specs.iter().position(|s| s.name == results[at].name) else {
         return Ok(Some(results));
     };
@@ -2497,7 +2519,7 @@ fn finalize_merged(
 /// recorded, and a `merge.main_check_pending` event says that its check is still owed, so a stopped
 /// serve cannot lose it. The next `start_next` runs it (nothing else is gated before it).
 fn defer_main_check(ctx: &Ctx, merged: MergeItem) -> Result<MergeItem, AppError> {
-    if gate_specs(ctx, GateWhen::Main).is_empty() {
+    if gate_specs(ctx, GateWhen::Main, None).is_empty() {
         // nothing will check main, so the merge is the last word: clean up now
         clean_after_merge(ctx, &merged.issue_id);
         return Ok(merged);
@@ -2516,7 +2538,7 @@ fn defer_main_check(ctx: &Ctx, merged: MergeItem) -> Result<MergeItem, AppError>
 /// a merged PR), regardless of `require_clean_main`, and judges them (see `main_verdict`).
 fn verify_main(ctx: &Ctx, merged: MergeItem, head: &str) -> Result<MergeItem, AppError> {
     let started_at = now_rfc3339();
-    let results = run_gates(&gate_specs(ctx, GateWhen::Main), &ctx.root);
+    let results = run_gates(&gate_specs(ctx, GateWhen::Main, None), &ctx.root);
     record_main(ctx, &merged, &merged.issue_id, head, &started_at, &results);
     main_verdict(ctx, merged, head, &results)
 }
@@ -2529,7 +2551,7 @@ fn main_verdict(
     head: &str,
     results: &[GateResult],
 ) -> Result<MergeItem, AppError> {
-    let Some(bad) = results.iter().find(|r| !r.ok) else {
+    let Some(bad) = results.iter().find(|r| r.failed()) else {
         return Ok(merged);
     };
     let exit = bad

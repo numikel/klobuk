@@ -51,12 +51,35 @@ same gates again right after `finish` and sends a failure back to you. The gates
     let mut any = false;
     for g in b.gates.iter().filter(|g| g.runs_in(GateWhen::Verify)) {
         any = true;
-        let _ = writeln!(s, "  - `{}`: `{}`", g.name, g.cmd.join(" "));
+        let only = g
+            .paths
+            .as_deref()
+            .map_or_else(String::new, |p| format!(" (only for {})", quoted(p)));
+        let _ = writeln!(s, "  - `{}`: `{}`{only}", g.name, g.cmd.join(" "));
     }
     if !any {
         s.push_str("  (no gates configured)\n");
     }
+    if b.gates
+        .iter()
+        .any(|g| g.runs_in(GateWhen::Verify) && g.paths.is_some())
+    {
+        s.push_str(
+            "  A gate marked `only for` runs when your branch changes, adds, deletes or moves a matching file (a move \
+counts with both paths); otherwise it is skipped, in verification and in the merge queue, and you need not run it. When \
+the changed files cannot be found out, every gate runs.\n",
+        );
+    }
     s
+}
+
+/// `globs` as inline code, separated by commas.
+fn quoted(globs: &[String]) -> String {
+    globs
+        .iter()
+        .map(|g| format!("`{g}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn comment_block(out: &mut String, c: &Comment) {
@@ -257,6 +280,10 @@ pub struct ReviewInput<'a> {
     pub klobuk_bin: &'a str,
     /// `[commits]`: the rules verification already checked.
     pub commits: &'a CommitCfg,
+    /// The configured gates: those with `paths` are listed with the files they are about.
+    pub configured: &'a [GateCfg],
+    /// Name and reason of each gate the merge queue skipped on this commit.
+    pub skipped: &'a [(String, String)],
 }
 
 /// The reviewer's source document: read-only checklist ending in exactly one DECISION comment
@@ -274,8 +301,13 @@ pub fn render_review_brief(r: &ReviewInput<'_>) -> String {
         out,
         r#"You are the reviewer, not the author, and you are read-only. Never edit, create, delete, rename or commit files, and never change git state. Your only write is the final DECISION comment below.
 
-Another agent did this task; its branch was rebased onto the default branch and the gates passed. Nobody is watching this session and nobody reads your replies. `approve` merges the branch with no human look. `changes:` sends every bullet back to the author as something to fix, and only a few such rounds are allowed before the owner has to step in. So find in this pass every defect that would matter once merged, and send back nothing that would not.
-"#
+Another agent did this task; its branch was rebased onto the default branch and {what_passed} passed. Nobody is watching this session and nobody reads your replies. `approve` merges the branch with no human look. `changes:` sends every bullet back to the author as something to fix, and only a few such rounds are allowed before the owner has to step in. So find in this pass every defect that would matter once merged, and send back nothing that would not.
+"#,
+        what_passed = if r.skipped.is_empty() {
+            "the gates"
+        } else {
+            "the gates it needs"
+        }
     );
     if !i.body.trim().is_empty() {
         let _ = writeln!(out, "## Description\n\n{}\n", i.body.trim_end());
@@ -317,16 +349,44 @@ Another agent did this task; its branch was rebased onto the default branch and 
         }
     }
     let _ = writeln!(out, "\n## Review steps\n");
-    let passed = if r.gates.is_empty() {
-        "No gate ran in the merge queue on this commit."
-    } else if r.gates_reused {
-        "The full gates already passed on this exact commit in the verification of the task, and the branch needed no rebase:"
+    let which = if r.skipped.is_empty() {
+        "The full gates"
     } else {
-        "The full gates already passed in the merge queue on this commit after the rebase:"
+        "The gates this branch needs"
+    };
+    let passed = if r.gates.is_empty() {
+        "No gate ran in the merge queue on this commit.".to_string()
+    } else if r.gates_reused {
+        format!("{which} already passed on this exact commit in the verification of the task, and the branch needed no rebase:")
+    } else {
+        format!("{which} already passed in the merge queue on this commit after the rebase:")
     };
     let _ = writeln!(out, "{passed}");
     for g in r.gates {
         let _ = writeln!(out, "   - `{g}`");
+    }
+    if !r.skipped.is_empty() {
+        let _ = writeln!(out, "\nSkipped, so neither run nor passed:");
+        for (name, reason) in r.skipped {
+            let _ = writeln!(out, "   - `{name}`: {reason}");
+        }
+    }
+    if r.configured.iter().any(|g| g.paths.is_some()) {
+        let _ = writeln!(
+            out,
+            "\nSome gates belong to some files only (the other gates run for every change):"
+        );
+        for g in r.configured {
+            if let Some(paths) = &g.paths {
+                let _ = writeln!(
+                    out,
+                    "   - `{}` (`{}`): only for {}",
+                    g.name,
+                    g.cmd.join(" "),
+                    quoted(paths)
+                );
+            }
+        }
     }
     let _ = write!(
         out,

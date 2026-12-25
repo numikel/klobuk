@@ -64,6 +64,7 @@ fn gate(name: &str, ok: bool) -> GateResult {
         duration_ms: 1,
         tail: String::new(),
         attempts: 1,
+        skipped: None,
     }
 }
 

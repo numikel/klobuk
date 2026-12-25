@@ -679,6 +679,7 @@ fn every_metric_arrives_with_its_values_and_labels() {
         duration_ms,
         tail: "SECRET TEXT".into(),
         attempts: 1,
+        skipped: None,
     };
     store
         .record_validation(&NewValidation {
@@ -1128,6 +1129,7 @@ impl<'a> Story<'a> {
                 duration_ms: minutes * 60_000,
                 tail: "SECRET TAIL".into(),
                 attempts: 1,
+                skipped: None,
             })
             .collect();
         let v = self

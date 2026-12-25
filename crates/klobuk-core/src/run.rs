@@ -241,6 +241,7 @@ mod tests {
             duration_ms: 12,
             tail: "x".into(),
             attempts: 1,
+            skipped: None,
         };
         let s = serde_json::to_string(&g).unwrap();
         assert!(s.contains("\"name\":\"fmt\"") && s.contains("\"ok\":false"));

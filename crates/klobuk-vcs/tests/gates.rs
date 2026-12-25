@@ -19,6 +19,7 @@ fn spec(name: &str, cmd: &[&str], timeout_s: u64) -> GateSpec {
         shell: None,
         slow_tests: None,
         slow_after_s: None,
+        skip: None,
     }
 }
 
@@ -186,6 +187,7 @@ fn shell_pwsh_runs_through_powershell() {
         shell: Some("pwsh".into()),
         slow_tests: None,
         slow_after_s: None,
+        skip: None,
     };
     let results = run_gates(&[s], dir.path());
     assert!(results[0].ok, "{}", results[0].tail);
@@ -643,16 +645,16 @@ mod stages {
             gate("m", Some(vec![GateWhen::Merge])),
             gate("main", Some(vec![GateWhen::Main])),
         ];
-        assert_eq!(names(&stage_specs(&gates, GateWhen::Verify)), ["v", "vm"]);
-        assert_eq!(names(&stage_specs(&gates, GateWhen::Merge)), ["vm", "m"]);
-        assert_eq!(names(&stage_specs(&gates, GateWhen::Main)), ["main"]);
+        assert_eq!(names(&stage_specs(&gates, GateWhen::Verify, None)), ["v", "vm"]);
+        assert_eq!(names(&stage_specs(&gates, GateWhen::Merge, None)), ["vm", "m"]);
+        assert_eq!(names(&stage_specs(&gates, GateWhen::Main, None)), ["main"]);
     }
 
     #[test]
     fn a_gate_without_when_runs_in_every_stage() {
         let gates = vec![gate("all", None)];
         for stage in GateWhen::ALL {
-            assert_eq!(names(&stage_specs(&gates, stage)), ["all"], "{stage:?}");
+            assert_eq!(names(&stage_specs(&gates, stage, None)), ["all"], "{stage:?}");
         }
     }
 
@@ -662,7 +664,7 @@ mod stages {
         g.cmd = vec!["echo".into(), "hi".into()];
         g.timeout_s = 7;
         g.shell = Some("sh".into());
-        let specs = stage_specs(&[g], GateWhen::Merge);
+        let specs = stage_specs(&[g], GateWhen::Merge, None);
         assert_eq!(specs[0].cmd, ["echo", "hi"]);
         assert_eq!(specs[0].timeout_s, 7);
         assert_eq!(specs[0].shell.as_deref(), Some("sh"));
@@ -674,8 +676,59 @@ mod stages {
         let mut g = gate("test", None);
         g.slow_tests = Some(3);
         g.slow_after_s = Some(300);
-        let specs = stage_specs(&[g], GateWhen::Verify);
+        let specs = stage_specs(&[g], GateWhen::Verify, None);
         assert_eq!((specs[0].slow_tests, specs[0].slow_after_s), (Some(3), Some(300)));
+    }
+
+    fn about(name: &str, paths: &[&str]) -> GateCfg {
+        GateCfg {
+            paths: Some(paths.iter().map(|p| p.to_string()).collect()),
+            ..gate(name, None)
+        }
+    }
+
+    #[test]
+    fn marks_the_gates_no_changed_file_matches_outside_the_main_stage() {
+        let gates = vec![
+            gate("all", None),
+            about("web", &["frontend/**"]),
+            about("api", &["backend/**"]),
+        ];
+        let changed = ["backend/app.py".to_string()];
+        let skips = |stage, changed| {
+            stage_specs(&gates, stage, changed)
+                .into_iter()
+                .map(|s| s.skip.is_some())
+                .collect::<Vec<_>>()
+        };
+        for stage in [GateWhen::Verify, GateWhen::Merge] {
+            assert_eq!(
+                skips(stage, Some(&changed[..])),
+                [false, true, false],
+                "{stage:?}"
+            );
+            assert_eq!(skips(stage, None), [false, false, false], "{stage:?}");
+        }
+        assert_eq!(skips(GateWhen::Main, Some(&changed[..])), [false, false, false]);
+    }
+
+    #[test]
+    fn a_marked_gate_is_recorded_as_skipped_and_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        // a program that does not exist: were the gate started, it would fail
+        let mut web = about("web", &["frontend/**"]);
+        web.cmd = vec!["definitely-not-a-binary-xyz".into()];
+        let specs = stage_specs(&[web], GateWhen::Verify, Some(&[]));
+        let mut watched = 0;
+        let results = klobuk_vcs::gates::run_gates_watched(&specs, dir.path(), &mut |_| watched += 1);
+        assert_eq!(watched, 0);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].ok && !results[0].failed(), "{results:?}");
+        assert_eq!(
+            results[0].skipped.as_deref(),
+            Some("no changed file matches its paths: frontend/**")
+        );
+        assert_eq!(klobuk_vcs::gates::infra_stop(&results[0]), None);
     }
 }
 
@@ -1304,6 +1357,7 @@ fn result(exit_code: Option<i32>, tail: &str) -> GateResult {
         duration_ms: 1,
         tail: tail.into(),
         attempts: 1,
+        skipped: None,
     }
 }
 
