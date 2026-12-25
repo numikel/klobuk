@@ -287,6 +287,16 @@ dependencies. Review them: a tight `file_scope` is what lets two workers run in 
 stepping on each other, and the scheduler refuses to run an issue with an empty scope next to
 anything else.
 
+A plan takes minutes, so `plan new` says on stderr when each step starts and ends
+(``plan: step 1/2 `prd` started``); `--quiet` turns that off, and stdout is the same as
+without it. The steps are those of the active methodology. A second terminal shows them in
+`klobuk tui`: the Now view lists every running plan under PLANNING, step by step, marked `[x]`
+done, `[ ]` running or waiting and `[!]` failed, with time and cost. A plan that failed, or whose
+process ended (Ctrl+C, a closed window), stays there with the reason and the command that helps
+until a newer plan starts, 24 hours at most. The Log view keeps every step. A plan is neither an
+issue nor an epic, so the Board does not show it; its last event belongs to the epic it made.
+These events never hold the text of the idea.
+
 When the PRD leaves questions open, `plan new` (also with `--dry-run`) ends with a note:
 `note: the PRD has 3 open question(s), 1 blocking. Read <prd> and answer the blocking one(s) before
 you start the loop.` `--json` carries `open_questions` and `blocking_questions`. The count expects the
@@ -731,7 +741,8 @@ filter finds a task by the id of one of its reviews. A review whose task is canc
 keeps a row and a card, `(review of …)`.
 
 The Now view is the
-operator's desk: [NEEDS YOU](#needs-you-and-the-inbox) lists what waits for you; RUNNING shows
+operator's desk: [NEEDS YOU](#needs-you-and-the-inbox) lists what waits for you; PLANNING (only while
+there is one) the steps of a [plan](#2-plan-the-work) that runs or failed; RUNNING shows
 workers and reviewers with cost and elapsed time. Tick and worker start run in the background with a
 spinner. The Config view lists the editable settings; `Enter` edits one in place, with validation,
 and writes it to `.factory/config.toml`. A running `klobuk serve` reloads the configuration on every

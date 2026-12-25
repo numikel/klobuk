@@ -541,8 +541,9 @@ appeared, correct the tasks in the next step.
 
 #### Both paths: check the result
 
-**What should happen:** the planner works for a few minutes, and little is shown meanwhile. You get a
-requirements document and usually a few questions. After the run without `--dry-run` there is an
+**What should happen:** the planner works for a few minutes. The terminal says when each step starts
+and ends, and `klobuk tui` in a second terminal shows the same steps under PLANNING, marked `[x]` when
+done. You get a requirements document and usually a few questions. After the run without `--dry-run` there is an
 **epic**, a group of tasks from one idea, with the tasks `tet-2`, `tet-3` and so on in it.
 
 **Something else happened**
