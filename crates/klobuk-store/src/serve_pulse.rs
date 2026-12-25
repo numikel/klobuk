@@ -401,6 +401,8 @@ pub fn lock_held(root: &Path) -> Option<bool> {
     held_at(&runs_file(root, LOCK_FILE))
 }
 
+// shortcut: a killed process leaves its empty lock file, and the TUI looks at it at every refresh;
+// remove the unheld ones once they add up (hundreds of killed plans).
 /// Held by one `klobuk plan new` for its whole life. The operating system releases it when the process
 /// ends however it ends, so a reused process id cannot make a plan look alive.
 pub struct PlanLock {
