@@ -434,7 +434,11 @@ impl PlanEvent {
                     "seconds": seconds, "cost_usd": cost_usd,
                 })
             }
-            PlanEvent::Failed { code, reason, command } => {
+            PlanEvent::Failed {
+                code,
+                reason,
+                command,
+            } => {
                 serde_json::json!({ "code": code, "reason": reason, "command": command })
             }
         };
@@ -530,7 +534,9 @@ pub fn plan_runs<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<PlanRun
             continue;
         };
         let text = |key: &str| p[key].as_str().unwrap_or_default().to_string();
-        let step = p["number"].as_u64().and_then(|n| usize::try_from(n).ok()?.checked_sub(1));
+        let step = p["number"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok()?.checked_sub(1));
         let state = match e.kind.as_str() {
             PLAN_STEP_STARTED => Some(PlanStepState::Running(e.ts.clone())),
             PLAN_STEP_ENDED => {

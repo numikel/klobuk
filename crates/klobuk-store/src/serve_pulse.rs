@@ -425,7 +425,13 @@ pub fn lock_plan(root: &Path) -> Result<(String, PlanLock), String> {
     let plan = ulid::Ulid::generate().to_string();
     let path = plan_lock_path(root, &plan);
     match lock_at(&path)? {
-        Some(conn) => Ok((plan, PlanLock { conn: Some(conn), path })),
+        Some(conn) => Ok((
+            plan,
+            PlanLock {
+                conn: Some(conn),
+                path,
+            },
+        )),
         None => Err(format!("{}: already locked", path.display())),
     }
 }
