@@ -109,7 +109,8 @@ A key of a receiver is what the header, client key and client certificate variab
 | what Klobuk starts besides: git and so its hooks, `gh`, the `herdr` command, the planner, the `/usage` probe, `[notify] command`, the checks of `repo doctor` | no key; the other variables, the addresses included |
 
 An address that carries a key itself (a user and password, a token in the query or path) is not
-recognised as one, so only gates and sessions are kept from it. Put keys into the header variables.
+recognised as one, so only gates, and the sessions while `workers` is on, are kept from it. Put keys into
+the header variables.
 
 A gate runs code a worker has just written, such as tests and build scripts, so it starts without the
 `OTEL_*` variables of the loop. A project whose own tests need one sets it in the command of the gate,
