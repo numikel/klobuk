@@ -1,13 +1,17 @@
 //! `GitCli`: shells out to `git`. Every operation is explicit and non-destructive by default:
 //! no `--force`, no branch deletion, rebase conflicts are aborted and reported.
 
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 
 use klobuk_core::commits::Commit;
 use klobuk_core::{RebaseOutcome, Vcs, VcsError};
 
 pub struct GitCli;
+
+/// Lets Git for Windows handle paths past 260 characters, for the one call it is passed to (and the
+/// git processes that call starts). No config file is changed; other systems ignore it.
+const LONG_PATHS: [&str; 2] = ["-c", "core.longpaths=true"];
 
 fn run(dir: &Path, args: &[&str]) -> Result<String, VcsError> {
     if !dir.is_dir() {
@@ -86,7 +90,107 @@ fn merged_by_patch(root: &Path, branch: &str) -> Result<bool, VcsError> {
     Ok(ahead.trim().parse::<u64>().map(|n| n > 0).unwrap_or(false))
 }
 
+/// Whether `git worktree lock` protects the worktree at `path`.
+#[cfg(windows)]
+fn is_locked(root: &Path, path: &Path) -> Result<bool, VcsError> {
+    let git_dir = run(path, &["rev-parse", "--absolute-git-dir"])?;
+    Ok(root.join(git_dir).join("locked").exists())
+}
+
+/// Git for Windows (seen with 2.48) walks into a junction while it removes a worktree and deletes
+/// what the junction points to, so every directory link git does not track is taken away first, as a
+/// link. A directory that cannot be read stops the removal: a junction could hide in it.
+#[cfg(windows)]
+fn unlink_junctions(worktree: &Path) -> Result<(), VcsError> {
+    use std::os::windows::fs::FileTypeExt;
+
+    let tracked: Vec<std::path::PathBuf> = run(worktree, &["ls-files", "-s", "-z"])?
+        .split('\0')
+        .filter(|l| l.starts_with("120000 "))
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(_, p)| worktree.join(p))
+        .collect();
+    let io = |e: std::io::Error| VcsError::Io(format!("cannot look for links in the worktree: {e}"));
+    let mut dirs = vec![worktree.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let kind = entry.file_type().map_err(io)?;
+            if kind.is_symlink_dir() {
+                if !tracked.contains(&entry.path()) {
+                    std::fs::remove_dir(entry.path()).map_err(io)?;
+                }
+            } else if kind.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl GitCli {
+    /// The checks before a worktree is removed: nothing uncommitted and the branch merged into the
+    /// `HEAD` of `root`.
+    pub fn worktree_check(&self, root: &Path, path: &Path) -> Result<(), VcsError> {
+        // long paths here too: what git cannot open it does not report, and would then delete
+        let dirty = lines(&run(
+            path,
+            &[LONG_PATHS[0], LONG_PATHS[1], "status", "--porcelain"],
+        )?);
+        if !dirty.is_empty() {
+            return Err(VcsError::Dirty(dirty));
+        }
+        let branch = self.current_branch(path)?;
+        if run(root, &["merge-base", "--is-ancestor", &branch, "HEAD"]).is_err()
+            && !merged_by_patch(root, &branch)?
+        {
+            return Err(VcsError::Unmerged(branch));
+        }
+        Ok(())
+    }
+
+    /// Whether git still knows `path` as a worktree of `root`; a `prunable` entry is not one.
+    pub fn worktree_listed(&self, root: &Path, path: &Path) -> Result<bool, VcsError> {
+        let listed = run(root, &["worktree", "list", "--porcelain"])?;
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return Ok(false);
+        };
+        Ok(listed
+            .replace("\r\n", "\n")
+            .split("\n\n")
+            .filter(|record| !record.lines().any(|l| l.starts_with("prunable")))
+            .filter_map(|record| record.lines().find_map(|l| l.strip_prefix("worktree ")))
+            .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == path)))
+    }
+
+    /// Deletes what a removal left of a worktree that git no longer lists. The caller knows that the
+    /// removal passed [`Self::worktree_check`]; this refuses anything but a plain directory right under
+    /// `worktrees_dir` that no repository claims. Links inside are removed, never followed
+    /// (`std::fs::remove_dir_all`, which also takes long paths).
+    pub fn remove_leftover(&self, worktrees_dir: &Path, path: &Path) -> Result<(), VcsError> {
+        let refuse = |why: &str| Err(VcsError::Io(format!("not removed: {why}")));
+        let named = matches!(path.components().next_back(), Some(Component::Normal(_)));
+        if !named || path.parent() != Some(worktrees_dir) {
+            return refuse("not a directory right under the worktrees directory");
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(|e| VcsError::Io(e.to_string()))?;
+        // a junction counts as a symlink here
+        if !meta.is_dir() {
+            return refuse("a link or a file, not a directory");
+        }
+        let git = path.join(".git");
+        if git.is_dir() {
+            return refuse("it holds a repository of its own");
+        }
+        if let Ok(text) = std::fs::read_to_string(&git) {
+            let gitdir = text.trim().strip_prefix("gitdir:").map(str::trim);
+            if gitdir.is_some_and(|d| path.join(d).exists()) {
+                return refuse("a repository still knows it as its worktree");
+            }
+        }
+        std::fs::remove_dir_all(path).map_err(|e| VcsError::Io(e.to_string()))
+    }
+
     /// The commits the branch checked out in `dir` adds on top of `base`, oldest first: no merge
     /// commits, and nothing a merge brought in (only first parents are followed).
     pub fn added_commits(&self, dir: &Path, base: &str) -> Result<Vec<Commit>, VcsError> {
@@ -162,17 +266,14 @@ impl Vcs for GitCli {
     }
 
     fn worktree_remove(&self, root: &Path, path: &Path) -> Result<(), VcsError> {
-        let dirty = self.status_porcelain(path)?;
-        if !dirty.is_empty() {
-            return Err(VcsError::Dirty(dirty));
+        self.worktree_check(root, path)?;
+        // a locked worktree is left whole for git to refuse
+        #[cfg(windows)]
+        if !is_locked(root, path)? {
+            unlink_junctions(path)?;
         }
-        let branch = self.current_branch(path)?;
-        if run(root, &["merge-base", "--is-ancestor", &branch, "HEAD"]).is_err()
-            && !merged_by_patch(root, &branch)?
-        {
-            return Err(VcsError::Unmerged(branch));
-        }
-        run(root, &["worktree", "remove", &path_str(path)])?;
+        let p = path_str(path);
+        run(root, &[LONG_PATHS[0], LONG_PATHS[1], "worktree", "remove", &p])?;
         Ok(())
     }
 

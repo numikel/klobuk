@@ -486,3 +486,189 @@ fn older_commits_and_the_newest_are_reworded_in_one_rebase_without_an_editor() {
         assert!(root.join(name).exists(), "{name}");
     }
 }
+
+// ---- clean-up: long paths, directories in use, links ---------------------------------------------
+
+/// A lane on `feat/<id>` that is merged (nothing ahead of `main`) and ignores `target/`.
+fn merged_lane(root: &Path, id: &str) -> PathBuf {
+    std::fs::write(root.join(".git").join("info").join("exclude"), "target/\n").unwrap();
+    let wt = root.join(".worktrees").join(id);
+    GitCli
+        .worktree_add(root, &wt, &format!("feat/{id}"), "main")
+        .unwrap();
+    wt
+}
+
+/// A directory under `base` whose path is well past the 260 characters of Windows.
+fn deep_dir(base: &Path) -> PathBuf {
+    let mut dir = base.to_path_buf();
+    for _ in 0..8 {
+        dir = dir.join("a-rather-long-directory-name-0123456789");
+    }
+    assert!(dir.as_os_str().len() > 300);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn local_and_global_config(root: &Path) -> (Vec<u8>, String) {
+    let local = std::fs::read(root.join(".git").join("config")).unwrap();
+    let global = Command::new("git")
+        .args(["config", "--global", "--list"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    (local, String::from_utf8_lossy(&global.stdout).into_owned())
+}
+
+#[test]
+fn a_worktree_with_paths_past_260_characters_is_removed_whole_and_no_config_changes() {
+    let (_d, root) = repo();
+    let wt = merged_lane(&root, "asf-4");
+    let deep = deep_dir(&wt.join("target"));
+    std::fs::write(deep.join("out.bin"), "x").unwrap();
+    let before = local_and_global_config(&root);
+    GitCli.worktree_remove(&root, &wt).unwrap();
+    assert!(!wt.exists(), "removed whole");
+    assert!(local_and_global_config(&root) == before, "a git config changed");
+}
+
+#[test]
+fn an_uncommitted_file_on_a_long_path_still_refuses_the_removal() {
+    let (_d, root) = repo();
+    let wt = merged_lane(&root, "asf-5");
+    let file = deep_dir(&wt.join("notes")).join("draft.txt");
+    std::fs::write(&file, "work").unwrap();
+    let e = GitCli.worktree_remove(&root, &wt).unwrap_err();
+    assert!(matches!(e, VcsError::Dirty(_)), "{}", e.code());
+    assert!(file.exists());
+}
+
+#[test]
+fn only_a_worktree_git_lists_counts_as_listed() {
+    let (_d, root) = repo();
+    let wt = merged_lane(&root, "asf-6");
+    let stray = root.join(".worktrees").join("stray");
+    std::fs::create_dir_all(&stray).unwrap();
+    assert!(GitCli.worktree_listed(&root, &wt).unwrap());
+    assert!(!GitCli.worktree_listed(&root, &stray).unwrap());
+}
+
+/// A directory link: a junction on Windows (no privilege needed), a symlink elsewhere.
+fn link_dir(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+fn outside_dir() -> TempDir {
+    let outside = tempfile::Builder::new()
+        .prefix("klobuk-outside-")
+        .tempdir()
+        .unwrap();
+    std::fs::write(outside.path().join("keep.txt"), "keep").unwrap();
+    outside
+}
+
+#[test]
+fn a_link_inside_a_worktree_is_removed_as_a_link_by_both_removals() {
+    let (_d, root) = repo();
+    let outside = outside_dir();
+
+    let wt = merged_lane(&root, "asf-7");
+    std::fs::create_dir_all(wt.join("target")).unwrap();
+    link_dir(&wt.join("target").join("link"), outside.path());
+    GitCli.worktree_remove(&root, &wt).unwrap();
+    assert!(!wt.exists());
+    assert!(outside.path().join("keep.txt").exists(), "git followed the link");
+
+    let left = root.join(".worktrees").join("asf-8");
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    link_dir(&left.join("sub").join("link"), outside.path());
+    GitCli.remove_leftover(&root.join(".worktrees"), &left).unwrap();
+    assert!(!left.exists());
+    assert!(
+        outside.path().join("keep.txt").exists(),
+        "klobuk followed the link"
+    );
+}
+
+#[test]
+fn a_leftover_is_removed_only_as_a_plain_directory_right_under_the_worktrees_directory() {
+    let (_d, root) = repo();
+    let worktrees = root.join(".worktrees");
+    std::fs::create_dir_all(worktrees.join("a").join("b")).unwrap();
+    let outside = outside_dir();
+    let refused = |p: &Path| GitCli.remove_leftover(&worktrees, p).is_err();
+
+    assert!(refused(&worktrees), "the directory itself");
+    assert!(refused(&worktrees.join("a").join("b")), "not a direct child");
+    assert!(refused(&worktrees.join("..")), "upwards");
+    assert!(refused(outside.path()), "somewhere else");
+
+    let link = worktrees.join("link");
+    link_dir(&link, outside.path());
+    assert!(refused(&link), "a link is not a leftover");
+
+    let clone = worktrees.join("clone");
+    std::fs::create_dir_all(clone.join(".git")).unwrap();
+    assert!(refused(&clone), "a repository of its own");
+
+    let other = worktrees.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let gitdir = outside.path().to_string_lossy().replace('\\', "/");
+    std::fs::write(other.join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
+    assert!(refused(&other), "a worktree some repository still knows");
+
+    for kept in [&clone, &other, &worktrees.join("a").join("b")] {
+        assert!(kept.exists());
+    }
+    assert!(outside.path().join("keep.txt").exists());
+    assert!(root.join("a.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_in_use_leaves_an_unlisted_directory_that_goes_once_it_is_let_go() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_d, root) = repo();
+    let wt = merged_lane(&root, "asf-9");
+    std::fs::create_dir_all(wt.join("target")).unwrap();
+    let held = wt.join("target").join("held.log");
+    std::fs::write(&held, "x").unwrap();
+    let handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&held)
+        .unwrap();
+
+    assert!(GitCli.worktree_remove(&root, &wt).is_err());
+    assert!(wt.is_dir() && !GitCli.worktree_listed(&root, &wt).unwrap());
+    let worktrees = root.join(".worktrees");
+    assert!(GitCli.remove_leftover(&worktrees, &wt).is_err(), "still held");
+    drop(handle);
+    GitCli.remove_leftover(&worktrees, &wt).unwrap();
+    assert!(!wt.exists());
+}
+
+#[test]
+fn a_locked_worktree_is_refused_and_keeps_its_links() {
+    let (_d, root) = repo();
+    let outside = outside_dir();
+    let wt = merged_lane(&root, "asf-10");
+    std::fs::create_dir_all(wt.join("target")).unwrap();
+    let link = wt.join("target").join("link");
+    link_dir(&link, outside.path());
+    git(&root, &["worktree", "lock", ".worktrees/asf-10"]);
+    assert!(GitCli.worktree_remove(&root, &wt).is_err());
+    assert!(link.join("keep.txt").exists(), "the link is still there");
+}
