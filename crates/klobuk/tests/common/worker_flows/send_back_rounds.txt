@@ -1,0 +1,72 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the worker finishes
+event issue.status issue=asf-1 run=- actor=agent:asf-1 {"from":"in-progress","to":"in-review"}
+event comment.added issue=asf-1 run=- actor=agent:asf-1 {"comment_id":1,"to":"all","type":"STATUS"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":null,"to":"finishing"}
+run <run1> issue=asf-1 attempt=1 state=finishing workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-review scope=src/**
+comment #1 on asf-1 by agent:asf-1 STATUS to all reply_to=None resolved=false
+   | finished; report: <repo>/.worktrees/asf-1/.factory/runs/asf-1/report.md
+
+== the gate fails and the work goes back
+event run.state issue=asf-1 run=<run1> actor=- {"from":"finishing","reason":null,"to":"verifying"}
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":1,"id":1,"kind":"verify","ok":false}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"verifying","reason":"sent back to the worker: in your verification after `klobuk issue finish` the gate `needs-fix` failed","to":"working"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-review","to":"in-progress"}
+event run.fix_sent_back issue=asf-1 run=<run1> actor=orchestrator {"file":".factory/runs/asf-1/gate-1.md","head":"<hash1>","headline":"in your verification after `klobuk issue finish` the gate `needs-fix` failed","held":null,"kind":"gate","round":1}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":2,"to":"all","type":"STATUS"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="sent back to the worker: in your verification after `klobuk issue finish` the gate `needs-fix` failed"
+issue asf-1 status=in-progress scope=src/**
+comment #2 on asf-1 by orchestrator STATUS to all reply_to=None resolved=false
+   | in your verification after `klobuk issue finish` the gate `needs-fix` failed; sent to the worker (round 1 of 1, .factory/runs/asf-1/gate-1.md)
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call prompt {"name":"asf-1","text":"asf-1: in your verification after `klobuk issue finish` the gate `needs-fix` failed. Read .factory/runs/asf-1/gate-1.md, then run the failing test or check alone and take the case in the file that fits. If your change caused it, fix it on what is checked out, run the checks from the self-check bullet of your brief, commit and finish again the way your brief says; the file says what to do when it did not.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the worker finishes
+event issue.status issue=asf-1 run=- actor=agent:asf-1 {"from":"in-progress","to":"in-review"}
+event comment.added issue=asf-1 run=- actor=agent:asf-1 {"comment_id":3,"to":"all","type":"STATUS"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":null,"to":"finishing"}
+run <run1> issue=asf-1 attempt=1 state=finishing workspace=f:w1 pane=f:p1 exit_reason="sent back to the worker: in your verification after `klobuk issue finish` the gate `needs-fix` failed"
+issue asf-1 status=in-review scope=src/**
+comment #3 on asf-1 by agent:asf-1 STATUS to all reply_to=None resolved=false
+   | finished; report: <repo>/.worktrees/asf-1/.factory/runs/asf-1/report.md
+
+== the gate fails again and the owner is asked
+event run.state issue=asf-1 run=<run1> actor=- {"from":"finishing","reason":null,"to":"verifying"}
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":2,"id":2,"kind":"verify","ok":false}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"verifying","reason":"gate `needs-fix` failed (exit Some(2)):\nfix missing","to":"failed"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-review","to":"blocked"}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":4,"to":"human","type":"BLOCKER"}
+event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["blocker:4","issue:blocked@<time>","run:<run1>:failed@<time>"],"kind":"blocker"}
+run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="gate `needs-fix` failed (exit Some(2)):\nfix missing"
+issue asf-1 status=blocked scope=src/**
+comment #4 on asf-1 by orchestrator BLOCKER to human reply_to=None resolved=false
+   | Verification of asf-1 failed:
+   | gate `needs-fix` failed (exit Some(2)):
+   | fix missing
+   | 
+   | The worker was not sent back: asf-1 was already sent back 1 time(s) for gate failures, commit rules or conflicts and gate.max_rounds is 1 (`klobuk config set gate.max_rounds 2` allows another round).
+   | 
+   | Fix in the worktree (.worktrees/asf-1) and re-run `klobuk issue finish`, or `klobuk run abort asf-1`.
+call info {"name":"asf-1"}
+call notify {"body":"Verification of asf-1 failed:","sound":"request","title":"klobuk asf-1 is blocked"}

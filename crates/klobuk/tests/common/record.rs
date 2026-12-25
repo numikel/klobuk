@@ -291,7 +291,7 @@ impl Recorder {
     }
 }
 
-/// The payload with every measured duration replaced.
+/// The payload with every measured duration and process id replaced.
 fn timed(v: &Value) -> Value {
     match v {
         Value::Object(map) => map
@@ -300,6 +300,8 @@ fn timed(v: &Value) -> Value {
                 let measured = v.is_number() && (k == "duration_ms" || k == "seconds" || k == "duration_s");
                 let v = if measured {
                     Value::from("<duration>")
+                } else if v.is_number() && k == "pid" {
+                    Value::from("<pid>")
                 } else {
                     timed(v)
                 };

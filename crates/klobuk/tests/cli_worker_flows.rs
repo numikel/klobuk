@@ -10,17 +10,19 @@ mod common;
 #[path = "common/record.rs"]
 mod record;
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{git, klobuk_at, Repo, ENV_PRIVATE_FILE};
+use common::{git, klobuk_at, set_questions, Repo, ENV_PRIVATE_FILE};
 use klobuk_core::*;
 use klobuk_runtime::FakeRuntime;
 use klobuk_store::SqliteStore;
 use record::Recorder;
 use serde_json::{json, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 /// How long a test waits for something to happen before it gives up. It only matters when the program
 /// hangs; gates and other workers can load the machine for minutes.
@@ -34,7 +36,7 @@ fn until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-/// A `klobuk serve` loop; killed when dropped, so a failed test leaves none running.
+/// A `klobuk serve` loop or a waiting hook; killed when dropped, so a failed test leaves none running.
 struct Loop(Child);
 
 impl Drop for Loop {
@@ -188,12 +190,16 @@ impl F {
 
     /// The worker's side: commit `rel`, write the report, run `issue finish`.
     fn finish(&mut self, rel: &str) {
+        self.finish_with(rel, "# done\n");
+    }
+
+    fn finish_with(&mut self, rel: &str, text: &str) {
         let wt = self.wt();
         std::fs::write(wt.join(rel), "pub fn hello() {}\n").unwrap();
         git(&wt, &["add", rel]);
         git(&wt, &["commit", "-q", "-m", &format!("feat: add {rel}")]);
         let report = self.run_file("report.md");
-        std::fs::write(&report, "# done\n").unwrap();
+        std::fs::write(&report, text).unwrap();
         let issue = &self.issue;
         let report = report.to_str().unwrap();
         self.ok(&["--lane", issue, "issue", "finish", issue, "--report", report]);
@@ -208,7 +214,7 @@ impl F {
     }
 
     /// The worker's `AskUserQuestion`, held by its hook; a minute of the hook's wait lasts `minute_ms`.
-    fn ask(&mut self, questions: &[(&str, [&str; 2])], minute_ms: &str) -> Child {
+    fn ask(&mut self, questions: &[(&str, [&str; 2])], minute_ms: &str) -> Loop {
         let questions: Vec<Value> = questions
             .iter()
             .map(|(q, [a, b])| {
@@ -233,7 +239,7 @@ impl F {
             .unwrap();
         let input = call.to_string();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        child
+        Loop(child)
     }
 
     /// Waits for the hook to hold its questions: the run waits for the owner.
@@ -277,10 +283,11 @@ impl F {
     }
 
     /// What the hook told the worker, once it has ended.
-    fn hook_ends(&mut self, mut child: Child) {
-        until("the hook to end", || child.try_wait().unwrap().is_some());
-        let out = child.wait_with_output().unwrap();
-        let v: Value = serde_json::from_slice(&out.stdout).expect("a JSON decision");
+    fn hook_ends(&mut self, mut hook: Loop) {
+        until("the hook to end", || hook.0.try_wait().unwrap().is_some());
+        let mut out = Vec::new();
+        hook.0.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        let v: Value = serde_json::from_slice(&out).expect("a JSON decision");
         self.rec.note("the hook answers", &format!("{v:#}"));
         self.rec.step("the hook has ended");
     }
@@ -645,14 +652,21 @@ fn a_usage_limit_pause_survives_a_restart_of_the_loop() {
 
 // ---- a server error of the API -----------------------------------------------------------------------
 
-/// Lets the wait before the resend run out without sleeping: the newest API event again, due long ago.
-fn wait_is_over(f: &mut F) {
+/// The newest event of `run` about an API error: the first sight of it or a resend.
+fn api_event(f: &F) -> Event {
     let run = f.worker();
     let store = f.store();
-    let last = store
-        .last_run_event(&run.id, "run.api_error")
-        .unwrap()
-        .expect("an API error on record");
+    ["run.api_error", "run.api_resend"]
+        .iter()
+        .filter_map(|kind| store.last_run_event(&run.id, kind).unwrap())
+        .max_by_key(|e| e.seq)
+        .expect("an API error on record")
+}
+
+/// Lets the wait before the resend run out without sleeping: the newest API event again, due long ago.
+fn wait_is_over(f: &mut F) {
+    let last = api_event(f);
+    let store = f.store();
     let mut payload = last.payload;
     payload["due_at"] = "2000-01-01T00:00:00Z".into();
     store
@@ -792,4 +806,380 @@ fn a_pane_that_disappears_while_the_loop_is_down_is_noticed_by_the_next_one() {
     lose_the_pane(&mut f);
     f.restart();
     f.check("lost_pane_restarted");
+}
+
+// ---- what breaking `worker.rs` on purpose did not show ------------------------------------------------
+
+/// Gives the config a start window of two seconds, so a prompt that stays in the input box is judged soon.
+fn short_start(f: &mut F) {
+    f.config(|s| {
+        let short = s.replace("auto_trust = true", "start_timeout_ms = 2000\nauto_trust = true");
+        assert_ne!(short, s, "the config template has the trust switch");
+        short
+    });
+}
+
+#[test]
+fn a_finish_with_bad_work_fails_the_verification() {
+    let mut f = setup();
+    f.start();
+    let wt = f.wt();
+    std::fs::write(wt.join("notes.txt"), "outside the scope\n").unwrap();
+    git(&wt, &["add", "notes.txt"]);
+    git(&wt, &["commit", "-q", "-m", "feat: add notes"]);
+    f.finish_with("src/greet.rs", "# done\n\n## Open questions\n- Which greeting?\n");
+    std::fs::write(f.wt().join("src/left.rs"), "// never committed\n").unwrap();
+    f.tick("the verification finds all three");
+    let archived = f
+        .repo
+        .path()
+        .join(".factory/runs")
+        .join(f.worker().id)
+        .join("report.md");
+    f.note_file(&archived, "the archived report");
+    f.check("bad_work");
+}
+
+/// A gate that hangs the first time and passes every later one.
+const HANGS_ONCE: &str = "import os, sys, time\n\
+    mark = sys.argv[1] + '/ran'\n\
+    again = os.path.exists(mark)\n\
+    open(mark, 'w').close()\n\
+    time.sleep(0 if again else 600)\n";
+
+#[test]
+fn a_gate_stopped_by_its_timeout_is_run_once_more() {
+    let mut f = setup();
+    let dir = f.home.path().to_str().unwrap().replace('\\', "/");
+    std::fs::write(f.home.path().join("hangs.py"), HANGS_ONCE).unwrap();
+    f.config(|s| {
+        s + &format!(
+            "\n[[gate]]\nname = \"slow\"\ncmd = ['python', '{dir}/hangs.py', '{dir}']\n\
+             timeout_s = 20\nwhen = [\"verify\"]\n"
+        )
+    });
+    f.start();
+    f.finish("src/greet.rs");
+    f.tick("the gate is stopped and run again");
+    f.check("gate_timeout");
+}
+
+#[test]
+fn a_worker_that_only_ends_its_turn_stalls_and_its_later_commit_is_verified() {
+    let mut f = with_a_gate();
+    f.start();
+    f.finish("src/greet.rs");
+    f.tick("the gate fails and the work goes back");
+    f.agent_shows("idle", "");
+    f.tick("the turn ended with nothing done");
+    let wt = f.wt();
+    std::fs::write(wt.join("src/fixed.rs"), "pub fn fixed() {}\n").unwrap();
+    git(&wt, &["add", "src/fixed.rs"]);
+    git(&wt, &["commit", "-q", "-m", "fix: add the file"]);
+    f.rec.step("the worker commits and does not finish");
+    f.tick("the loop finishes for it");
+    f.tick("the loop verifies and merges");
+    f.check("left_unfinished");
+}
+
+#[test]
+fn the_send_backs_for_a_gate_end_at_the_configured_round() {
+    let mut f = with_a_gate();
+    f.config(|s| {
+        let one = s.replace("# gate_max_rounds = 2", "gate_max_rounds = 1 #");
+        assert_ne!(one, s, "the config template names the round limit");
+        one
+    });
+    f.start();
+    f.finish("src/greet.rs");
+    f.tick("the gate fails and the work goes back");
+    f.finish("src/other.rs");
+    f.tick("the gate fails again and the owner is asked");
+    f.check("send_back_rounds");
+}
+
+#[test]
+fn a_restored_session_is_reopened_and_told_to_go_on() {
+    let mut f = setup();
+    f.start();
+    f.tick("the loop while the worker works");
+    let session = f.worker().claude_session_id.expect("a session id");
+    f.fake().restart_computer(&f.issue, &session).unwrap();
+    f.tick("the loop reopens the session");
+    f.tick("nothing is told twice");
+    f.check("restored_session");
+}
+
+#[test]
+fn a_trust_dialog_of_a_fresh_worktree_is_accepted() {
+    let mut f = setup();
+    f.fake()
+        .script(json!({
+            "start_agent": [{ "error": "not_ready" }],
+            "screen": "Do you trust the files in this folder?\n> 1. Yes, I trust this folder"
+        }))
+        .unwrap();
+    f.start();
+    f.check("trust_dialog");
+}
+
+#[test]
+fn a_workspace_that_cannot_be_opened_frees_the_issue() {
+    let mut f = setup();
+    f.fake()
+        .script(json!({ "open_workspace": [{ "error": "no room for a workspace" }] }))
+        .unwrap();
+    let answer = f.run(&["run", "start", &f.issue]);
+    f.rec.note("run start answers", &format!("{answer:#}"));
+    f.rec.step("run start");
+    f.check("no_workspace");
+}
+
+#[test]
+fn an_item_queued_again_keeps_the_reviewer_it_has() {
+    let mut f = setup();
+    f.config(|s| {
+        let on = s.replacen("[review]\nrequired = false", "[review]\nrequired = true", 1);
+        assert_ne!(on, s, "the config template has the review switch");
+        // a second slot, else the queued item waits for the reviewer to end
+        let two = on.replace("# max_parallel = 2", "max_parallel = 2 #");
+        assert_ne!(two, on, "the config template names the reviewer limit");
+        two
+    });
+    f.start();
+    f.finish("src/greet.rs");
+    f.tick("the loop verifies and starts a reviewer");
+    let issue = f.issue.clone();
+    f.ok(&["merge", "skip", &issue]);
+    f.ok(&["merge", "enqueue", &issue]);
+    f.rec.step("the owner skips the item and queues it again");
+    f.ok(&["merge", "tick"]);
+    f.rec.step("the queue takes the item: no second reviewer");
+    f.check("queued_again");
+}
+
+#[test]
+fn what_an_agent_answers_to_its_own_question_is_not_the_owners_answer() {
+    let mut f = setup();
+    f.start();
+    let hook = f.ask(&[COLOUR], "60000");
+    f.waits_for_the_owner();
+    let question = f
+        .store()
+        .comments(&f.issue.parse().unwrap())
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == CommentType::Question)
+        .expect("the recorded question")
+        .id
+        .to_string();
+    let issue = f.issue.clone();
+    f.ok(&[
+        "--lane",
+        &issue,
+        "issue",
+        "comment",
+        &issue,
+        "--type",
+        "ANSWER",
+        "--reply-to",
+        &question,
+        "--body",
+        "Green",
+    ]);
+    f.tick("the run still waits");
+    f.answer(0, "Blue");
+    f.hook_ends(hook);
+    f.check("own_answer");
+}
+
+#[test]
+fn a_worker_that_stops_on_a_blocker_gets_the_reply_typed() {
+    let mut f = setup();
+    f.start();
+    let issue = f.issue.clone();
+    f.ok(&[
+        "--lane",
+        &issue,
+        "issue",
+        "comment",
+        &issue,
+        "--type",
+        "BLOCKER",
+        "--to",
+        "human",
+        "--body",
+        "I need the token",
+    ]);
+    f.agent_shows("idle", "");
+    f.tick("the run waits for the owner");
+    // a plain comment, not an ANSWER to it: it is still the reply, and the blocker is over
+    f.ok(&[
+        "--lane",
+        "human",
+        "issue",
+        "comment",
+        &issue,
+        "--type",
+        "FYI",
+        "--body",
+        "It is set",
+    ]);
+    f.tick("the reply is typed into the pane");
+    f.check("blocker_reply");
+}
+
+#[test]
+fn a_dialog_closed_without_a_choice_waits_for_the_owner() {
+    let mut f = setup();
+    set_questions(f.repo.path(), "dialog");
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "dialog"]);
+    f.start();
+    let mut hook = f.ask(&[COLOUR], "60000");
+    until("the hook to end", || hook.0.try_wait().unwrap().is_some());
+    f.rec.step("the hook records the dialog");
+    f.agent_shows("idle", "");
+    f.tick("the turn ends with no choice");
+    f.answer(0, "Blue");
+    f.tick("the answer is typed into the pane");
+    f.check("dialog_dismissed");
+}
+
+#[test]
+fn a_permission_prompt_in_the_pane_is_reported_to_the_owner() {
+    let mut f = setup();
+    f.start();
+    f.agent_shows("blocked", "Do you want to proceed?\n> 1. Yes\n  2. No");
+    f.tick("the agent sits on a prompt");
+    f.tick("said once");
+    f.agent_shows("working", "");
+    f.tick("the agent goes on");
+    f.check("permission_prompt");
+}
+
+#[test]
+fn only_an_error_that_ends_the_turn_is_resent() {
+    let mut f = setup();
+    f.start();
+    f.agent_shows(
+        "idle",
+        &pane_after("API Error: 529 overloaded_error\n\u{23fa} The tests pass now."),
+    );
+    f.tick("the turn went on after the error");
+    f.agent_shows("idle", &pane_after("API Error: 500 Internal server error"));
+    f.tick("a turn that ends on a failing server");
+    f.check("error_that_ends_a_turn");
+}
+
+/// Records how long after it the newest API event lets the next resend go out.
+fn note_the_wait(f: &mut F) {
+    let last = api_event(f);
+    let at = |s: &str| OffsetDateTime::parse(s, &Rfc3339).unwrap();
+    let due = at(last.payload["due_at"].as_str().expect("a due time"));
+    let minutes = ((due - at(&last.ts)).whole_seconds() + 30) / 60;
+    f.rec
+        .note("the wait before the next resend", &format!("{minutes} min"));
+}
+
+#[test]
+fn resends_wait_longer_each_time_and_end_after_the_retries() {
+    let mut f = setup();
+    short_start(&mut f);
+    f.config(|s| {
+        let two = s.replace("api_retries = 5", "api_retries = 2");
+        assert_ne!(two, s, "the config template sets the retries");
+        two
+    });
+    f.start();
+    let pane = pane_after("API Error: 529 overloaded_error");
+    f.agent_shows("idle", &pane);
+    f.tick("the loop sees the error");
+    note_the_wait(&mut f);
+    // the first resend stays in the input box until its Enter is pressed again
+    f.fake()
+        .script(json!({ "prompt": [{ "unsent": true }] }))
+        .unwrap();
+    for what in ["the first resend", "the second resend", "the loop gives up"] {
+        wait_is_over(&mut f);
+        f.agent_shows("idle", &pane);
+        f.tick(what);
+        note_the_wait(&mut f);
+    }
+    f.check("retries_used_up");
+}
+
+/// The shared reading with the weekly window used up until tomorrow; a 5-hour window it has stays.
+fn weekly_limit_reached(f: &F) {
+    let path = f.home.path().join("limits.json");
+    let mut reading: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    reading["seven_day"] = json!({
+        "used_percentage": 100.0, "resets_at": now + 86_400, "observed_at": now, "source": "session"
+    });
+    std::fs::write(&path, reading.to_string()).unwrap();
+}
+
+#[test]
+fn a_resend_is_held_while_the_loop_is_paused() {
+    let mut f = setup();
+    f.start();
+    f.agent_shows("idle", &pane_after("API Error: 529 overloaded_error"));
+    f.tick("the loop sees the error");
+    weekly_limit_reached(&f);
+    wait_is_over(&mut f);
+    f.tick("the wait is over while the loop is paused");
+    f.check("resend_held");
+}
+
+#[test]
+fn a_reset_window_sends_nothing_while_the_other_one_is_full() {
+    let mut f = setup();
+    f.start();
+    f.agent_shows("idle", &pane_after("You've hit your session limit"));
+    f.tick("the loop sees the limit message");
+    reset_by_hand(&f);
+    weekly_limit_reached(&f);
+    f.tick("the weekly limit still holds the loop");
+    f.check("other_window_full");
+}
+
+#[test]
+fn a_limit_message_left_after_the_continue_gets_its_grace_time() {
+    let mut f = usage_limit(false);
+    f.agent_shows("idle", "");
+    f.tick("an idle pane with the old message, just after the continue");
+    f.check("limit_grace");
+}
+
+#[test]
+fn a_pasted_text_left_in_the_input_box_gets_enter_again() {
+    let mut f = setup();
+    short_start(&mut f);
+    let rule = "\u{2500}".repeat(40);
+    f.fake()
+        .script(json!({ "prompt": [{
+            "unsent": true,
+            "box": format!("{rule}\n\u{276f} [Pasted text #1 +3 lines]\n{rule}")
+        }] }))
+        .unwrap();
+    f.start();
+    f.check("pasted_text");
+}
+
+#[test]
+fn a_prompt_shown_wrapped_in_a_frame_counts_as_submitted() {
+    let mut f = setup();
+    short_start(&mut f);
+    // the edges of the box are off the pane, its sides are not: the text is there, broken in two
+    let shown = "\u{2502} > Start asf-1: read .factory/runs/asf- \u{2502}\n\
+                 \u{2502} 1/brief.md and follow it.             \u{2502}";
+    f.fake()
+        .script(json!({ "prompt": [{ "unsent": true, "error": "stalled", "box": shown }] }))
+        .unwrap();
+    f.start();
+    f.check("framed_prompt");
 }

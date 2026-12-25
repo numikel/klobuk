@@ -1,0 +1,76 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the worker finishes
+event issue.status issue=asf-1 run=- actor=agent:asf-1 {"from":"in-progress","to":"in-review"}
+event comment.added issue=asf-1 run=- actor=agent:asf-1 {"comment_id":1,"to":"all","type":"STATUS"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":null,"to":"finishing"}
+run <run1> issue=asf-1 attempt=1 state=finishing workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-review scope=src/**
+comment #1 on asf-1 by agent:asf-1 STATUS to all reply_to=None resolved=false
+   | finished; report: <repo>/.worktrees/asf-1/.factory/runs/asf-1/report.md
+
+== the loop verifies and starts a reviewer
+event run.state issue=asf-1 run=<run1> actor=- {"from":"finishing","reason":null,"to":"verifying"}
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":1,"id":1,"kind":"verify","ok":true}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"verifying","reason":"verified","to":"succeeded"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-review","to":"validating"}
+event run.verified issue=asf-1 run=<run1> actor=orchestrator {"gates":[],"head":"<hash1>"}
+event merge.enqueued issue=asf-1 run=<run1> actor=- {"branch":"feat/asf-1","merge_id":1}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"queued","merge_id":1,"to":"rebasing"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"rebasing","merge_id":1,"to":"gating"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"gating","merge_id":1,"to":"reviewing"}
+event merge.review_started issue=asf-1 run=<run1> actor=orchestrator {"after_comment":1,"round":1}
+event issue.created issue=asf-2 run=- actor=- {"title":"Review asf-1: add greeting"}
+event claim.taken issue=asf-2 run=- actor=asf-2 {"worker":"asf-2"}
+event run.created issue=asf-2 run=<run2> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-2 run=<run2> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+run <run2> issue=asf-2 attempt=1 state=working workspace=f:w2 pane=f:p2 exit_reason="-"
+issue asf-1 status=validating scope=src/**
+issue asf-2 status=in-progress scope=src/**
+merge #1 issue=asf-1 state=reviewing error="-"
+call info {"name":"asf-1"}
+call notify {"body":"add greeting queued for merge","sound":"done","title":"klobuk asf-1 verified"}
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-2","env":[["KLOBUK_ISSUE","asf-2"],["KLOBUK_RUN","<run2>"]],"label":"asf-2 Review asf-1: add greeting"}
+call report {"pane_id":"f:p2","title":"asf-2","tokens":[["issue","asf-2"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-2/.factory/runs/asf-2/settings.json","--session-id","<session2>","--name","review-asf-1-add-greeting","--model","opus"],"name":"asf-2","pane_id":"f:p2"}
+call prompt {"name":"asf-2","text":"Start asf-2: read .factory/runs/asf-2/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-2"}
+
+== the owner skips the item and queues it again
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"reviewing","merge_id":1,"to":"skipped"}
+event merge.enqueued issue=asf-1 run=<run1> actor=- {"branch":"feat/asf-1","merge_id":2}
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+run <run2> issue=asf-2 attempt=1 state=working workspace=f:w2 pane=f:p2 exit_reason="-"
+issue asf-1 status=validating scope=src/**
+issue asf-2 status=in-progress scope=src/**
+merge #2 issue=asf-1 state=queued error="-"
+
+== the queue takes the item: no second reviewer
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"queued","merge_id":2,"to":"rebasing"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"rebasing","merge_id":2,"to":"gating"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"gating","merge_id":2,"to":"reviewing"}
+event merge.review_started issue=asf-1 run=<run1> actor=orchestrator {"after_comment":1,"round":1}
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+run <run2> issue=asf-2 attempt=1 state=working workspace=f:w2 pane=f:p2 exit_reason="-"
+issue asf-1 status=validating scope=src/**
+issue asf-2 status=in-progress scope=src/**
+merge #2 issue=asf-1 state=reviewing error="-"
+call info {"name":"asf-2"}

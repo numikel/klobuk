@@ -1,0 +1,47 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the run waits for the owner
+event comment.added issue=asf-1 run=- actor=agent:asf-1 {"comment_id":1,"to":"human","type":"BLOCKER"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":"I need the token","to":"blocked"}
+event run.owner_wait issue=asf-1 run=<run1> actor=orchestrator {"comment_id":1}
+event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["blocker:1"],"kind":"run_blocked"}
+run <run1> issue=asf-1 attempt=1 state=blocked workspace=f:w1 pane=f:p1 exit_reason="I need the token"
+issue asf-1 status=in-progress scope=src/**
+comment #1 on asf-1 by agent:asf-1 BLOCKER to human reply_to=None resolved=false
+   | I need the token
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call notify {"body":"I need the token","sound":"request","title":"klobuk asf-1 is blocked"}
+
+== the reply is typed into the pane
+event comment.added issue=asf-1 run=- actor=human {"comment_id":2,"to":"all","type":"FYI"}
+event run.answer_sent issue=asf-1 run=<run1> actor=orchestrator {"comment_id":2}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"blocked","reason":"resumed after the owner answered","to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="resumed after the owner answered"
+issue asf-1 status=in-progress scope=src/**
+comment #1 resolved=true
+comment #2 on asf-1 by human FYI to all reply_to=None resolved=false
+   | It is set
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"The owner answered on asf-1: It is set","until":["working"]}
+call read_visible {"name":"asf-1"}

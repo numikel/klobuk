@@ -1,0 +1,100 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the worker finishes
+event issue.status issue=asf-1 run=- actor=agent:asf-1 {"from":"in-progress","to":"in-review"}
+event comment.added issue=asf-1 run=- actor=agent:asf-1 {"comment_id":1,"to":"all","type":"STATUS"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":null,"to":"finishing"}
+run <run1> issue=asf-1 attempt=1 state=finishing workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-review scope=src/**
+comment #1 on asf-1 by agent:asf-1 STATUS to all reply_to=None resolved=false
+   | finished; report: <repo>/.worktrees/asf-1/.factory/runs/asf-1/report.md
+
+== the gate fails and the work goes back
+event run.state issue=asf-1 run=<run1> actor=- {"from":"finishing","reason":null,"to":"verifying"}
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":1,"id":1,"kind":"verify","ok":false}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"verifying","reason":"sent back to the worker: in your verification after `klobuk issue finish` the gate `needs-fix` failed","to":"working"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-review","to":"in-progress"}
+event run.fix_sent_back issue=asf-1 run=<run1> actor=orchestrator {"file":".factory/runs/asf-1/gate-1.md","head":"<hash1>","headline":"in your verification after `klobuk issue finish` the gate `needs-fix` failed","held":null,"kind":"gate","round":1}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":2,"to":"all","type":"STATUS"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="sent back to the worker: in your verification after `klobuk issue finish` the gate `needs-fix` failed"
+issue asf-1 status=in-progress scope=src/**
+comment #2 on asf-1 by orchestrator STATUS to all reply_to=None resolved=false
+   | in your verification after `klobuk issue finish` the gate `needs-fix` failed; sent to the worker (round 1 of 2, .factory/runs/asf-1/gate-1.md)
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call prompt {"name":"asf-1","text":"asf-1: in your verification after `klobuk issue finish` the gate `needs-fix` failed. Read .factory/runs/asf-1/gate-1.md, then run the failing test or check alone and take the case in the file that fits. If your change caused it, fix it on what is checked out, run the checks from the self-check bullet of your brief, commit and finish again the way your brief says; the file says what to do when it did not.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the turn ended with nothing done
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":"the worker ended its turn without finishing","to":"stalled"}
+event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["run:<run1>:stalled@<time>"],"kind":"run_stalled"}
+run <run1> issue=asf-1 attempt=1 state=stalled workspace=f:w1 pane=f:p1 exit_reason="the worker ended its turn without finishing"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call notify {"body":"the worker ended its turn without finishing","sound":"request","title":"klobuk asf-1 is stalled"}
+
+== the worker commits and does not finish
+run <run1> issue=asf-1 attempt=1 state=stalled workspace=f:w1 pane=f:p1 exit_reason="the worker ended its turn without finishing"
+issue asf-1 status=in-progress scope=src/**
+
+== the loop finishes for it
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-progress","to":"in-review"}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":3,"to":"all","type":"STATUS"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"stalled","reason":null,"to":"finishing"}
+event run.auto_finished issue=asf-1 run=<run1> actor=orchestrator {"sent_back_head":"<hash1>"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"finishing","reason":null,"to":"verifying"}
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":2,"id":2,"kind":"verify","ok":true}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"verifying","reason":"verified","to":"succeeded"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-review","to":"validating"}
+event run.verified issue=asf-1 run=<run1> actor=orchestrator {"gates":[{"attempts":1,"duration_ms":"<duration>","exit_code":0,"name":"needs-fix","ok":true,"tail":"fix missing"}],"head":"<hash2>"}
+event merge.enqueued issue=asf-1 run=<run1> actor=- {"branch":"feat/asf-1","merge_id":1}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"queued","merge_id":1,"to":"rebasing"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"rebasing","merge_id":1,"to":"gating"}
+event merge.gates_reused issue=asf-1 run=<run1> actor=orchestrator {"attempt":1,"gates":["needs-fix"],"head":"<hash2>","merge_id":1}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"gating","merge_id":1,"to":"merging"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"merging","merge_id":1,"to":"merged"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"validating","to":"done"}
+event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":4,"to":"all","type":"FYI"}
+event merge.merged issue=asf-1 run=<run1> actor=orchestrator {"branch":"feat/asf-1","head":"<hash2>","pr_url":null}
+event merge.cleaned issue=asf-1 run=- actor=orchestrator {"kind":"worktree","target":".worktrees/asf-1"}
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+issue asf-1 status=done scope=src/**
+comment #3 on asf-1 by orchestrator STATUS to all reply_to=None resolved=false
+   | the worker is idle with new commits since it was sent back; queued for verification without `klobuk issue finish`
+comment #4 on asf-1 by orchestrator FYI to all reply_to=None resolved=false
+   | feat/asf-1 merged into main at <hash2> (asf-1 done)
+merge #1 issue=asf-1 state=merged error="-"
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call notify {"body":"add greeting queued for merge","sound":"done","title":"klobuk asf-1 verified"}
+call command_lines {"pane_id":"f:p1"}
+call close_workspace {"workspace_id":"f:w1"}
+call notify {"body":"feat/asf-1 -> main <hash3>","sound":"done","title":"klobuk asf-1 merged"}
+
+== the loop verifies and merges
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+issue asf-1 status=done scope=src/**
+merge #1 issue=asf-1 state=merged error="-"
+call command_lines {"pane_id":"f:p1"}

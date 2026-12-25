@@ -1,0 +1,22 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+-- run start answers
+   | {
+   |   "error": {
+   |     "code": "io",
+   |     "message": "io: no room for a workspace (fake)"
+   |   },
+   |   "ok": false
+   | }
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":"io: no room for a workspace (fake)","to":"failed"}
+event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+run <run1> issue=asf-1 attempt=1 state=failed workspace=- pane=- exit_reason="io: no room for a workspace (fake)"
+issue asf-1 status=ready scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}

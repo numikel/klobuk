@@ -1,0 +1,89 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the loop sees the error
+event run.api_error issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":false,"resends":0,"tool_calls":0,"what":""}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+-- the wait before the next resend
+   | 1 min
+
+== the wait is over (the test dates it back)
+event run.api_error issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":false,"resends":0,"tool_calls":0,"what":""}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+
+== the first resend
+event run.api_resend issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":false,"resends":1,"tool_calls":0,"what":"kickoff"}
+event run.prompt_resubmitted issue=asf-1 run=<run1> actor=orchestrator {"what":"start"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+call send_keys {"keys":["enter"],"name":"asf-1"}
+call read_visible {"name":"asf-1"}
+-- the wait before the next resend
+   | 2 min
+
+== the wait is over (the test dates it back)
+event run.api_resend issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":false,"resends":1,"tool_calls":0,"what":"kickoff"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+
+== the second resend
+event run.api_resend issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":false,"resends":2,"tool_calls":0,"what":"kickoff"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+-- the wait before the next resend
+   | 4 min
+
+== the wait is over (the test dates it back)
+event run.api_resend issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":false,"resends":2,"tool_calls":0,"what":"kickoff"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+
+== the loop gives up
+event run.api_error issue=asf-1 run=<run1> actor=orchestrator {"due_at":"<time>","error":"API Error: 529 overloaded_error","gave_up":true,"resends":2,"tool_calls":0,"what":""}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":"API Error: 529 overloaded_error; the turn was sent again 2 time(s) without success","to":"stalled"}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":1,"to":"human","type":"BLOCKER"}
+event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["blocker:1","run:<run1>:stalled@<time>"],"kind":"blocker"}
+run <run1> issue=asf-1 attempt=1 state=stalled workspace=f:w1 pane=f:p1 exit_reason="API Error: 529 overloaded_error; the turn was sent again 2 time(s) without success"
+issue asf-1 status=in-progress scope=src/**
+comment #1 on asf-1 by orchestrator BLOCKER to human reply_to=None resolved=false
+   | The agent of asf-1 cannot reach the API: its turn ended on `API Error: 529 overloaded_error` and sending it again 2 time(s) did not help (`worker.api_retries` is 2). The run is stalled. When the connection is back, send the turn with `klobuk run nudge asf-1` (or `klobuk run reply asf-1 <text>`); that puts the run back to working.
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call notify {"body":"The agent of asf-1 cannot reach the API: its turn ended on `API Error: 529 overloaded_error` and sending it again 2 t...","sound":"request","title":"klobuk asf-1 is blocked"}
+-- the wait before the next resend
+   | 4 min

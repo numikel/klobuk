@@ -1,0 +1,45 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the loop while the worker works
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+
+== the loop reopens the session
+event run.reopening issue=asf-1 run=<run1> actor=orchestrator {"go_on":true,"pid":"<pid>","reason":"the session runs without the factory settings (restored after a restart)","session_id":"<session1>"}
+event run.reopened issue=asf-1 run=<run1> actor=orchestrator {"go_on":true,"reason":"the session runs without the factory settings (restored after a restart)","session_id":"<session1>"}
+event run.go_on issue=asf-1 run=<run1> actor=orchestrator {"sent":true}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w2 pane=f:p2 exit_reason="reopened after a restart"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call close_workspace {"workspace_id":"f:w1"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p2","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--resume","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p2"}
+call read_visible {"name":"asf-1"}
+call info {"name":"asf-1"}
+call prompt {"name":"asf-1","text":"The computer or the session was restarted and klobuk reopened this session. Nobody rejected the interrupted command: check `git status` and `git diff`, repeat the command when its effect is missing, and carry on.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== nothing is told twice
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w2 pane=f:p2 exit_reason="reopened after a restart"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p2"}
+call info {"name":"asf-1"}
