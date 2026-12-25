@@ -73,7 +73,7 @@ max_rounds = 3
 
 [planner]
 runner = "claude"
-model = "opus"
+model = "fable"
 budget_usd = 5
 max_turns = 25 # the planning prompts read the repository first (2026-12-18)
 
