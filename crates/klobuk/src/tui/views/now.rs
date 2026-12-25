@@ -27,8 +27,9 @@ use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
 use crate::tui::snapshot::{
-    age, answer_question, first_line, fit, money, move_selection, offset_of, parse_time, stopped_reply_input,
-    text_width, trunc, wrap_text, LoopInfo, Need, NeedSource, Snapshot, PARKED_ADVICE,
+    age, answer_question, first_line, fit, money, move_selection, offset_of, parse_time, span_of,
+    stopped_reply_input, text_width, trunc, wrap_text, LoopInfo, Need, NeedSource, PlanView, Snapshot,
+    PARKED_ADVICE,
 };
 use crate::tui::theme::{Mark, Theme};
 
@@ -44,6 +45,10 @@ const OVERDUE_MARK: &str = "!";
 /// Width of the age cell of a NEEDS YOU row: the mark or two blanks, then the age (at most `59 min`),
 /// and a gap before the key.
 const AGE_W: usize = 10;
+
+/// Width of the step name in a PLANNING row, and of the time next to it.
+const STEP_W: usize = 22;
+const STEP_TIME_W: usize = 18;
 
 /// Width of the state cell of a RUNNING row: room for `fixing after review`.
 const RUN_STATE_W: usize = 19;
@@ -542,6 +547,69 @@ fn row_step(snap: &Snapshot, need: &Need) -> (String, Option<String>) {
     }
 }
 
+/// The planning runs the view lists: those that still run.
+fn shown_plans(snap: &Snapshot) -> Vec<&PlanView> {
+    snap.plans
+        .iter()
+        .filter(|p| p.run.end.is_none() && !p.cut_off)
+        .collect()
+}
+
+/// Seconds from `then` to the time of the snapshot.
+fn seconds_since(snap: &Snapshot, then: &str) -> u64 {
+    match (parse_time(&snap.now), parse_time(then)) {
+        (Some(now), Some(then)) => u64::try_from((now - then).whole_seconds()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// PLANNING: each run of `klobuk plan new` with its steps, marked `[x]` done, `[ ]` running or
+/// waiting and `[!]` failed, in plain ASCII. A plan is no issue, so no row here can be selected.
+fn planning_lines(snap: &Snapshot, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let plans = shown_plans(snap);
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![title(format!("PLANNING ({})", plans.len()), theme)];
+    for plan in plans {
+        let run = &plan.run;
+        let dry = if run.dry_run { " · dry run, no issues" } else { "" };
+        let head = format!("plan started {} ago{dry}", age(&snap.now, &run.started_at));
+        lines.push(Line::raw(format!("   {head}")));
+        let of = run.steps.len();
+        for (i, step) in run.steps.iter().enumerate() {
+            let cost = |c: &Option<f64>| c.map(|c| format!("${c:.3}")).unwrap_or_default();
+            let (mark, time, cost, style) = match &step.state {
+                PlanStepState::Waiting => ("[ ]", "waiting".to_string(), String::new(), theme.dim()),
+                PlanStepState::Running(since) => (
+                    "[ ]",
+                    format!("running {}", span_of(seconds_since(snap, since))),
+                    String::new(),
+                    Style::default(),
+                ),
+                PlanStepState::Done { seconds, cost_usd } => {
+                    ("[x]", span_of(*seconds), cost(cost_usd), Style::default())
+                }
+                PlanStepState::Failed { seconds, cost_usd } => (
+                    "[!]",
+                    format!("failed, {}", span_of(*seconds)),
+                    cost(cost_usd),
+                    theme.warn(),
+                ),
+            };
+            let name = format!("{}/{of} {}", i + 1, step.name);
+            let row = format!(
+                "     {mark} {}{}{cost}",
+                fit(&name, STEP_W),
+                fit(&time, STEP_TIME_W)
+            );
+            lines.push(Line::styled(trunc(row.trim_end(), width), style));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines
+}
+
 /// Draws the four sections into `area`, one cell in from the left.
 pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let width = area.width as usize;
@@ -663,6 +731,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
         }
     }
     lines.push(Line::raw(""));
+    lines.extend(planning_lines(snap, width, theme));
 
     lines.push(title(format!("RUNNING ({})", running.len()), theme));
     if running.is_empty() {

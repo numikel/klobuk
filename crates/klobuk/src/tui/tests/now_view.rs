@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::snapshot::PlanView;
 
 #[test]
 fn every_needs_you_source_has_its_row_with_label_first_line_age_and_key() {
@@ -1110,4 +1111,65 @@ fn a_snapshot_without_the_config_row_uses_the_default_and_an_unreadable_one_mark
     s.config = config_rows("[notify");
     let t = render_to_text(&App::new(s), 120, 30);
     assert!(!t.contains('!'), "{t}");
+}
+
+fn plan_run(id: &str, started: &str, steps: &[(&str, PlanStepState)]) -> PlanView {
+    PlanView {
+        run: PlanRun {
+            id: id.into(),
+            dry_run: false,
+            started_at: started.into(),
+            steps: steps
+                .iter()
+                .map(|(name, state)| PlanStep {
+                    name: (*name).into(),
+                    state: state.clone(),
+                })
+                .collect(),
+            end: None,
+        },
+        cut_off: false,
+    }
+}
+
+#[test]
+fn running_plans_are_listed_step_by_step_at_80_columns() {
+    let mut s = desk(Vec::new());
+    let done = PlanStepState::Done {
+        seconds: 72,
+        cost_usd: Some(0.412),
+    };
+    let running = PlanStepState::Running("2026-11-06T11:59:20Z".into());
+    let mut second = plan_run("b", "2026-11-06T11:59:50Z", &[("prd", PlanStepState::Waiting)]);
+    second.run.dry_run = true;
+    s.plans = vec![
+        plan_run(
+            "a",
+            "2026-11-06T11:57:00Z",
+            &[
+                ("idea-check", done),
+                ("prd", running),
+                ("issues", PlanStepState::Waiting),
+            ],
+        ),
+        second,
+    ];
+    let t = render_to_text(&App::new(s), 80, 30);
+    assert!(t.contains("PLANNING (2)"), "{t}");
+    assert!(t.contains("plan started 3 min ago"), "{t}");
+    assert!(t.contains("· dry run, no issues"), "{t}");
+    for (step, parts) in [
+        ("1/3 idea-check", ["[x]", "1 min 12 s", "$0.412"]),
+        ("2/3 prd", ["[ ]", "running 40 s", ""]),
+        ("3/3 issues", ["[ ]", "waiting", ""]),
+        ("1/1 prd", ["[ ]", "waiting", ""]),
+    ] {
+        let row = t
+            .lines()
+            .find(|l| l.contains(step))
+            .unwrap_or_else(|| panic!("{step}: {t}"));
+        for part in parts {
+            assert!(row.contains(part), "{step}: {part:?} missing in {row:?}");
+        }
+    }
 }
