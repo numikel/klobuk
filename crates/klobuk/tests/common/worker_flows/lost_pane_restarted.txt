@@ -1,0 +1,46 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== a loop, killed after its first tick
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+
+== the loop started again
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+
+== a loop, killed after its first tick
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":"the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch","to":"failed"}
+event run.lost issue=asf-1 run=<run1> actor=orchestrator {"reason":"the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch"}
+event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["run:<run1>:failed@<time>"],"kind":"run_failed"}
+run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch"
+issue asf-1 status=ready scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call health {}
+call command_lines {"pane_id":"f:p1"}
+call notify {"body":"the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch","sound":"request","title":"klobuk asf-1 run failed"}
+
+== the loop started again
+run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch"
+issue asf-1 status=ready scope=src/**

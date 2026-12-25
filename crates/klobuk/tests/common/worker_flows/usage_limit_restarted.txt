@@ -1,0 +1,71 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the loop sees the limit message
+event run.limit_paused issue=asf-1 run=<run1> actor=orchestrator {"message":"You've hit your session limit","resume_at":"<time>","tool_calls":0,"window":"five_hour"}
+event limits.paused issue=- run=- actor=orchestrator {"command_error":null,"notify_error":null,"text":"klobuk paused for usage limits: paused for usage limits: 5-hour window 100% used, resumes at <clock>"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call notify {"body":"paused for usage limits: 5-hour window 100% used, resumes at <clock>","sound":"request","title":"klobuk paused for usage limits"}
+
+== paused
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+
+== a loop, killed after its first tick
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+
+== the loop started again
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+
+== the loop sees the reset
+event run.limit_continued issue=asf-1 run=<run1> actor=orchestrator {"message":"You've hit your session limit","tool_calls":0}
+event limits.resumed issue=- run=- actor=orchestrator {"command_error":null,"notify_error":null,"text":"klobuk resumed after the usage limits: the usage limits allow work again: the loop goes on"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call command_lines {"pane_id":"f:p1"}
+call read {"lines":30,"name":"asf-1"}
+call prompt {"name":"asf-1","text":"The usage limit has reset; continue where you left off. Hours may have passed and a step may have been cut off before you made it, so first check git status and diff, your klobuk inbox if your brief uses it, and any command you left running (wait for it, do not start it twice). If a QUESTION of yours has no ANSWER and no dialog is open, ask it again in your question dialog. Do not redo finished work; you are done only when your brief says so.","until":["working"]}
+call read_visible {"name":"asf-1"}
+call notify {"body":"the usage limits allow work again: the loop goes on","sound":"request","title":"klobuk resumed after the usage limits"}
+
+== the message is still on the pane
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call info {"name":"asf-1"}

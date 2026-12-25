@@ -1,0 +1,66 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-progress scope=src/**
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
+
+== the worker finishes
+event issue.status issue=asf-1 run=- actor=agent:asf-1 {"from":"in-progress","to":"in-review"}
+event comment.added issue=asf-1 run=- actor=agent:asf-1 {"comment_id":1,"to":"all","type":"STATUS"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":null,"to":"finishing"}
+run <run1> issue=asf-1 attempt=1 state=finishing workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-review scope=src/**
+comment #1 on asf-1 by agent:asf-1 STATUS to all reply_to=None resolved=false
+   | finished; report: <repo>/.worktrees/asf-1/.factory/runs/asf-1/report.md
+
+== a loop, killed while the verification gate runs
+event run.state issue=asf-1 run=<run1> actor=- {"from":"finishing","reason":null,"to":"verifying"}
+run <run1> issue=asf-1 attempt=1 state=verifying workspace=f:w1 pane=f:p1 exit_reason="-"
+issue asf-1 status=in-review scope=src/**
+call info {"name":"asf-1"}
+
+== a loop verifies again, and is killed while the merge gate runs
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":1,"id":1,"kind":"verify","ok":true}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"verifying","reason":"verified","to":"succeeded"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"in-review","to":"validating"}
+event run.verified issue=asf-1 run=<run1> actor=orchestrator {"gates":[{"attempts":1,"duration_ms":"<duration>","exit_code":0,"name":"verify","ok":true,"tail":""}],"head":"<hash1>"}
+event merge.enqueued issue=asf-1 run=<run1> actor=- {"branch":"feat/asf-1","merge_id":1}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"queued","merge_id":1,"to":"rebasing"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"rebasing","merge_id":1,"to":"gating"}
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+issue asf-1 status=validating scope=src/**
+merge #1 issue=asf-1 state=gating error="-"
+call notify {"body":"add greeting queued for merge","sound":"done","title":"klobuk asf-1 verified"}
+
+== a loop queues the item again and merges it
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"gating","merge_id":1,"to":"queued"}
+event merge.recovered issue=asf-1 run=<run1> actor=orchestrator {"from":"gating"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"queued","merge_id":1,"to":"rebasing"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"rebasing","merge_id":1,"to":"gating"}
+event validation.recorded issue=asf-1 run=<run1> actor=- {"attempt":2,"id":2,"kind":"merge","ok":true}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"gating","merge_id":1,"to":"merging"}
+event merge.state issue=asf-1 run=<run1> actor=- {"from":"merging","merge_id":1,"to":"merged"}
+event issue.status issue=asf-1 run=- actor=orchestrator {"from":"validating","to":"done"}
+event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":2,"to":"all","type":"FYI"}
+event merge.merged issue=asf-1 run=<run1> actor=orchestrator {"branch":"feat/asf-1","head":"<hash1>","pr_url":null}
+event merge.cleaned issue=asf-1 run=- actor=orchestrator {"kind":"worktree","target":".worktrees/asf-1"}
+run <run1> issue=asf-1 attempt=1 state=succeeded workspace=f:w1 pane=f:p1 exit_reason="verified"
+issue asf-1 status=done scope=src/**
+comment #2 on asf-1 by orchestrator FYI to all reply_to=None resolved=false
+   | feat/asf-1 merged into main at <hash1> (asf-1 done)
+merge #1 issue=asf-1 state=merged error="-"
+call close_workspace {"workspace_id":"f:w1"}
+call notify {"body":"feat/asf-1 -> main <hash2>","sound":"done","title":"klobuk asf-1 merged"}

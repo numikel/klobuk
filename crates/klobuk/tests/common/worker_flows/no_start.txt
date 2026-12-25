@@ -1,0 +1,48 @@
+
+== before
+event issue.created issue=asf-1 run=- actor=- {"title":"add greeting"}
+issue asf-1 status=ready scope=src/**
+-- run start answers
+   | {
+   |   "error": {
+   |     "code": "blocked",
+   |     "message": "worker for asf-1 is blocked at startup: timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown"
+   |   },
+   |   "ok": false
+   | }
+
+== run start
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
+event run.start_retry issue=asf-1 run=<run1> actor=orchestrator {"reason":"timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown","workspace_id":"f:w1"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":"timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown","to":"blocked"}
+event comment.added issue=asf-1 run=- actor=orchestrator {"comment_id":1,"to":"human","type":"BLOCKER"}
+run <run1> issue=asf-1 attempt=1 state=blocked workspace=f:w2 pane=f:p2 exit_reason="timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown"
+issue asf-1 status=in-progress scope=src/**
+comment #1 on asf-1 by orchestrator BLOCKER to human reply_to=None resolved=false
+   | Worker for asf-1 could not start: timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown
+   | 
+   | Screen:
+   | ```
+   | 
+   | ```
+   | Inspect the pane (`klobuk run show asf-1`), answer with `klobuk run keys asf-1 <key>` / `klobuk run reply asf-1 <text>`, or `klobuk run abort asf-1`.
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
+call info {"name":"asf-1"}
+call close_workspace {"workspace_id":"f:w1"}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run1>"]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p2","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session2>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p2"}
+call info {"name":"asf-1"}
+call read {"lines":40,"name":"asf-1"}
+
+== the loop leaves it for the owner
+event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["blocker:1","run:<run1>:blocked@<time>"],"kind":"run_blocked"}
+run <run1> issue=asf-1 attempt=1 state=blocked workspace=f:w2 pane=f:p2 exit_reason="timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown"
+issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p2"}
+call info {"name":"asf-1"}
+call notify {"body":"timeout: timed out waiting for agent status of asf-1 (fake); agent state after re-read: unknown","sound":"request","title":"klobuk asf-1 is blocked"}
