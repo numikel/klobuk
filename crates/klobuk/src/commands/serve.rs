@@ -1526,6 +1526,9 @@ fn serve_loop(
                     || !t.closed_epics.is_empty()
                     || !t.watch.transitions.is_empty()
                     || !t.merge.items.is_empty()
+                    // a later try of a removal ends in a tick with no merge item
+                    || !t.merge.cleanup.cleaned.is_empty()
+                    || !t.merge.cleanup.refused.is_empty()
                     || !t.started.is_empty()
                     || !t.start_errors.is_empty()
                     || !t.alerts.is_empty()

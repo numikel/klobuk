@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{git, Repo};
-use klobuk_core::{IssueStore, MergeState, NewEvent};
+use klobuk_core::{IssueStore, MergeState, NewEvent, Status};
 use klobuk_runtime::FakeRuntime;
 use klobuk_store::SqliteStore;
 
@@ -3895,4 +3895,69 @@ fn the_loop_finishes_a_removal_that_an_earlier_process_left() {
     let mut live = LiveServe::start(&repo, &LOOP);
     live.wait_until(|_| !left.exists());
     live.stop();
+}
+
+/// A finished issue with one unfinished removal of its worktree, due in a few seconds (in a tick where
+/// nothing else happens), after `tries` failed tries. Returns the directory.
+fn removal_due_shortly(repo: &Repo, tries: u32) -> std::path::PathBuf {
+    let id = repo.create_issue("done long ago", &[]);
+    // a finished issue: nothing else about it (a BLOCKER neither) makes the loop print a report
+    SqliteStore::open(&repo.path().join(".factory/factory.db"))
+        .unwrap()
+        .set_status(&id.parse().unwrap(), Status::Cancelled, "human")
+        .unwrap();
+    let left = repo.path().join(".worktrees").join(&id);
+    std::fs::create_dir_all(left.join("target")).unwrap();
+    let due = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 5;
+    let runs = repo.path().join(".factory").join("runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    let record = serde_json::json!([
+        { "id": id, "issue": id, "kind": "worktree", "tries": tries, "next_at": due }
+    ]);
+    std::fs::write(runs.join("removals.json"), record.to_string()).unwrap();
+    left
+}
+
+/// Runs the loop until a tick report names `dir` under `cleanup.<which>`; returns that entry.
+fn report_of_the_loop(repo: &Repo, which: &str, dir: &std::path::Path) -> serde_json::Value {
+    let target = format!(".worktrees/{}", dir.file_name().unwrap().to_string_lossy());
+    let entry = |line: &serde_json::Value| {
+        let list = line["result"]["merge"]["cleanup"][which].as_array();
+        list.and_then(|l| l.iter().find(|e| e["target"] == target.as_str()).cloned())
+    };
+    // no `--until-done`: with nothing to do it would end before the removal is due
+    let mut live = LiveServe::start(repo, &["serve", "--interval", "1"]);
+    let mut found = entry(&live.first);
+    live.wait_until(|seen| {
+        found = found.take().or_else(|| seen.iter().find_map(entry));
+        found.is_some()
+    });
+    live.stop();
+    found.unwrap()
+}
+
+#[test]
+fn the_loop_reports_a_directory_that_a_later_try_removed() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    let left = removal_due_shortly(&repo, 1);
+    report_of_the_loop(&repo, "cleaned", &left);
+    assert!(!left.exists());
+}
+
+#[test]
+fn the_loop_reports_a_directory_it_gave_up_on() {
+    let repo = Repo::initialised();
+    fake_runtime_one_slot(&repo);
+    let left = removal_due_shortly(&repo, 6);
+    // a repository of its own inside: never deleted, so the last try fails on every system
+    std::fs::create_dir_all(left.join(".git")).unwrap();
+    let kept = report_of_the_loop(&repo, "refused", &left);
+    let reason = kept["reason"].as_str().unwrap();
+    assert!(reason.contains("gave up after 7 tries"), "{reason}");
+    assert!(left.exists());
 }

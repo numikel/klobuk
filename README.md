@@ -995,8 +995,9 @@ On Windows it also copes with two things that stop a plain `git worktree remove`
   `core.longpaths=true` for that one call. No git config file is changed.
 - **A directory still in use:** git drops the worktree from its list and cannot delete all of it.
   `klobuk serve` (and `klobuk merge tick`) tries again after 1, 2, 5, 15, 30 and 60 minutes, also
-  after a restart, without holding up other work. Each try first closes the terminals of the task and of its reviews that are still open. When the tries are used up you get a BLOCKER
-  comment naming the directory and the reason; close what uses it and run `klobuk lane clean <id>`.
+  after a restart, without holding up other work. Each try first closes the terminals of the task
+  and of its reviews that are still open. When the tries are used up you get a BLOCKER comment
+  naming the directory and the reason; close what uses it and run `klobuk lane clean <id>`.
 
 Junctions inside a worktree (`npm link` and pnpm make them) are removed as links before git runs,
 because Git for Windows would otherwise delete what they point to.
