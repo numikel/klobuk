@@ -382,11 +382,12 @@ fn kill_tree(child: &mut Child) {
         c.args(["/PID", &pid.to_string(), "/T", "/F"]);
         c
     };
-    // the gate leads its own process group (see `run_gate`), so `-<pid>` addresses the whole tree
+    // the gate leads its own process group (see `run_gate`), so `-<pid>` addresses the whole tree;
+    // the `kill` of the shell, because a minimal Linux has no program of that name
     #[cfg(not(windows))]
     let mut tree = {
-        let mut c = Command::new("kill");
-        c.args(["-KILL", "--", &format!("-{pid}")]);
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -s KILL -- \"$1\"", "sh", &format!("-{pid}")]);
         c
     };
     let _ = klobuk_core::otel::withhold_keys(&mut tree)

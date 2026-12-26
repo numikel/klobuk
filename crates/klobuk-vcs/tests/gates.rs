@@ -763,11 +763,12 @@ fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
+        // `kill` is not a program on every Linux; a check that cannot run must not read as "gone"
+        std::process::Command::new("sh")
+            .args(["-c", "kill -0 \"$1\"", "sh", &pid.to_string()])
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .unwrap()
+            .success()
     }
 }
 
@@ -777,8 +778,8 @@ fn kill_pid(pid: u32) {
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .output();
     #[cfg(not(windows))]
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
+    let _ = std::process::Command::new("sh")
+        .args(["-c", "kill -s KILL \"$1\"", "sh", &pid.to_string()])
         .status();
 }
 

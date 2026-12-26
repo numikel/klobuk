@@ -578,8 +578,9 @@ pub fn pid_alive(pid: u32) -> Option<bool> {
         let text = String::from_utf8_lossy(&out.stdout);
         Some(text.contains(&format!("\"{pid}\"")))
     } else {
-        let status = klobuk_core::otel::withhold_keys(&mut Command::new("kill"))
-            .args(["-0", &pid.to_string()])
+        // the `kill` of the shell: a minimal Linux has no program of that name
+        let status = klobuk_core::otel::withhold_keys(&mut Command::new("sh"))
+            .args(["-c", "kill -0 \"$1\"", "sh", &pid.to_string()])
             .output()
             .ok()?;
         Some(status.status.success())
@@ -589,6 +590,7 @@ pub fn pid_alive(pid: u32) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
 
     fn at(secs: i64) -> OffsetDateTime {
         OffsetDateTime::from_unix_timestamp(1_800_000_000 + secs).unwrap()
@@ -886,6 +888,21 @@ mod tests {
     #[test]
     fn this_process_is_alive() {
         assert_eq!(pid_alive(std::process::id()), Some(true));
+    }
+
+    #[test]
+    fn another_process_is_alive_until_it_ends() {
+        // waits for its input, which stays open until it is dropped
+        let mut child = if cfg!(windows) {
+            Command::new("findstr").arg("x").stdin(Stdio::piped()).spawn()
+        } else {
+            Command::new("cat").stdin(Stdio::piped()).spawn()
+        }
+        .unwrap();
+        let alive = pid_alive(child.id());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!((alive, pid_alive(child.id())), (Some(true), Some(false)));
     }
 
     #[test]
