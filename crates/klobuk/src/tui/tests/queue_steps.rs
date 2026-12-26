@@ -34,6 +34,7 @@ fn gate_cfg(name: &str, when: &[GateWhen]) -> GateInfo {
     GateInfo {
         name: name.into(),
         when: when.to_vec(),
+        paths: None,
     }
 }
 
@@ -152,30 +153,33 @@ fn durations_are_written_the_way_the_rows_do_and_a_whole_minute_drops_its_second
 fn an_open_item_lists_the_rebase_every_configured_gate_the_merge_and_main_with_marks_and_times() {
     let (_, t) = open_queue(gating_desk());
     assert!(
-        line_with(&t, &["rebase onto main (c1b3a61)", "✓", "1 s"])
+        line_with(&t, &["rebase onto main (c1b3a61)", "[x]", "1 s"])
             .trim_end()
             .ends_with("1 s"),
         "{t}"
     );
-    assert!(line_with(&t, &["✓ gate fmt"]).trim_end().ends_with("1 s"), "{t}");
     assert!(
-        line_with(&t, &["✓ gate clippy"]).trim_end().ends_with("1 s"),
+        line_with(&t, &["[x] gate fmt"]).trim_end().ends_with("1 s"),
+        "{t}"
+    );
+    assert!(
+        line_with(&t, &["[x] gate clippy"]).trim_end().ends_with("1 s"),
         "{t}"
     );
     // the running gate counts up from the moment its gate started: 11:53:48 to 12:00:00
-    let running = line_with(&t, &["● gate test"]);
+    let running = line_with(&t, &["[>] gate test"]);
     assert!(
         running.contains("running") && running.trim_end().ends_with("6 min 12 s"),
         "{t}"
     );
-    assert!(line_with(&t, &["○ merge"]).trim_end().ends_with("merge"), "{t}");
+    assert!(line_with(&t, &["[ ] merge"]).trim_end().ends_with("merge"), "{t}");
     assert!(
-        line_with(&t, &["○ gates on main"]).contains("gates on main"),
+        line_with(&t, &["[ ] gates on main"]).contains("gates on main"),
         "{t}"
     );
     // the name of the gate is the config's, and a gate this stage does not run says why
     assert!(
-        present(&t, &["– gate docs", "gate skipped: when-condition"]),
+        present(&t, &["[-] gate docs", "gate skipped: when-condition"]),
         "{t}"
     );
     assert!(!t.contains("cargo"), "nothing is hard-coded to a tool: {t}");
@@ -196,7 +200,7 @@ fn the_first_gate_that_has_not_started_waits_and_the_unselected_rows_stay_one_li
     s.issues.push(issue("asf-135", "Another", Status::InReview));
     s.derive();
     let (_, t) = open_queue(s);
-    assert!(t.contains("✓ gate fmt"), "{t}");
+    assert!(t.contains("[x] gate fmt"), "{t}");
     // the second item is not selected: its row is the only line it has
     let others: Vec<&str> = t.lines().filter(|l| l.contains("asf-135")).collect();
     assert_eq!(others.len(), 1, "its row and nothing else: {others:?}");
@@ -264,7 +268,7 @@ fn earlier_attempts_are_one_line_each_and_open_into_their_phases() {
     let (mut a, t) = open_queue(gating_desk());
     assert!(t.contains("▸ attempt 1: gate test failed after 9 min"), "{t}");
     assert!(
-        !t.contains("attempt 1: ") || !t.contains("✗ gates"),
+        !t.contains("attempt 1: ") || !t.contains("[!] gates"),
         "folded: {t}"
     );
     // the cursor goes down to the folded line first, Enter opens it
@@ -272,10 +276,10 @@ fn earlier_attempts_are_one_line_each_and_open_into_their_phases() {
     a.handle_key(code(KeyCode::Enter));
     let t = render_to_text(&a, 120, 40);
     assert!(t.contains("▾ attempt 1: gate test failed after 9 min"), "{t}");
-    assert!(present(&t, &["✓ rebase", "1 s"]), "{t}");
-    assert!(present(&t, &["✗ gates", "9 min"]), "{t}");
+    assert!(present(&t, &["[x] rebase", "1 s"]), "{t}");
+    assert!(present(&t, &["[!] gates", "9 min"]), "{t}");
     a.handle_key(code(KeyCode::Enter));
-    assert!(!render_to_text(&a, 120, 40).contains("✗ gates"));
+    assert!(!render_to_text(&a, 120, 40).contains("[!] gates"));
 }
 
 #[test]
@@ -308,7 +312,7 @@ fn j_and_k_walk_the_lines_of_the_open_item_before_they_leave_it_and_moving_on_fo
     a.handle_key(key('k'));
     assert_eq!(a.selected_issue().unwrap().as_str(), "asf-134");
     assert!(
-        !render_to_text(&a, 120, 40).contains("✓ gate fmt"),
+        !render_to_text(&a, 120, 40).contains("[x] gate fmt"),
         "and stays folded"
     );
     // h folds, Enter on the row opens and folds again
@@ -422,13 +426,13 @@ fn the_steps_of_a_reused_run_a_skipped_review_and_a_waiting_review_say_why() {
     s.derive();
     let (_, t) = open_queue(s);
     assert!(
-        present(&t, &["– gate fmt", "gates reused from verification"]),
+        present(&t, &["[-] gate fmt", "gates reused from verification"]),
         "{t}"
     );
     assert!(
         present(
             &t,
-            &["– review", "review skipped: this patch was approved before"]
+            &["[-] review", "review skipped: this patch was approved before"]
         ),
         "{t}"
     );
@@ -468,7 +472,7 @@ fn the_review_step_names_the_round_the_model_and_the_reviewer_run_and_enter_show
     s.verdicts.insert(id("asf-134"), verdict);
     s.derive();
     let (mut a, t) = open_queue(s);
-    let review = line_with(&t, &["● review"]);
+    let review = line_with(&t, &["[>] review"]);
     assert!(
         review.contains("round 1") && review.contains("opus") && review.contains("run-asf-137"),
         "{review}"
@@ -541,13 +545,13 @@ fn a_failed_item_keeps_the_gates_it_passed_marks_the_one_that_failed_and_does_no
     ];
     s.derive();
     let (_, t) = open_queue(s);
-    assert!(present(&t, &["✓ gate fmt"]));
-    let bad = line_with(&t, &["✗ gate clippy"]);
+    assert!(present(&t, &["[x] gate fmt"]));
+    let bad = line_with(&t, &["[!] gate clippy"]);
     assert!(
         bad.contains("failed") && bad.trim_end().ends_with("42 s"),
         "{bad}"
     );
-    assert!(present(&t, &["– gate test", "not run"]), "{t}");
+    assert!(present(&t, &["[-] gate test", "not run"]), "{t}");
 }
 
 // ---- the Now and Agents views ----
@@ -702,7 +706,148 @@ fn an_attempt_stopped_by_the_infrastructure_is_not_shown_as_sent_back_or_passed(
         a.handle_key(key('j'));
         a.handle_key(code(KeyCode::Enter));
         let t = render_to_text(&a, 120, 40);
-        assert!(present(&t, &["– gates", "1 h 30 min"]), "running {running}: {t}");
-        assert!(!present(&t, &["✓ gates"]), "{t}");
+        assert!(
+            present(&t, &["[-] gates", "1 h 30 min"]),
+            "running {running}: {t}"
+        );
+        assert!(!present(&t, &["[x] gates"]), "{t}");
+    }
+}
+
+// ---- gates skipped by their `paths` ----
+
+const UNMATCHED: &str = "no changed file matches its paths: web/**";
+
+fn ran(name: &str, ok: bool) -> GateResult {
+    GateResult {
+        name: name.into(),
+        ok,
+        exit_code: Some(if ok { 0 } else { 101 }),
+        duration_ms: 1000,
+        tail: String::new(),
+        attempts: 1,
+        skipped: None,
+    }
+}
+
+/// asf-134 in `state` with the gates fmt, web and test and these results.
+fn with_results(state: MergeState, results: Vec<GateResult>) -> Snapshot {
+    let mut s = gating_desk();
+    s.gate_live = None;
+    s.gates = ["fmt", "web", "test"]
+        .iter()
+        .map(|n| gate_cfg(n, &GateWhen::ALL))
+        .collect();
+    s.queue[0].state = state;
+    s.queue[0].gate_results = results;
+    s.derive();
+    s
+}
+
+fn open_narrow(s: Snapshot) -> (App, String) {
+    let mut a = queue_app(s);
+    a.handle_key(key('l'));
+    let t = render_to_text(&a, 80, 40);
+    (a, t)
+}
+
+#[test]
+fn a_skipped_gate_is_marked_and_named_skipped_at_80_columns_and_the_row_counts_it_apart() {
+    let (_, t) = open_narrow(with_results(
+        MergeState::Reviewing,
+        vec![
+            ran("fmt", true),
+            GateResult::skipped("web", UNMATCHED),
+            ran("test", true),
+        ],
+    ));
+    assert!(present(&t, &["[-] gate web", "skipped"]), "{t}");
+    assert!(
+        present(&t, &["[x] gate fmt"]) && present(&t, &["[x] gate test"]),
+        "{t}"
+    );
+    assert!(present(&t, &["asf-134", "✓ 2, 1 skip"]), "{t}");
+    assert!(!t.contains("[!]") && !t.contains('✗'), "{t}");
+}
+
+#[test]
+fn a_row_whose_gates_were_all_skipped_says_so_and_not_that_they_passed() {
+    let results = ["fmt", "web", "test"]
+        .iter()
+        .map(|n| GateResult::skipped(n, UNMATCHED))
+        .collect();
+    let (_, t) = open_narrow(with_results(MergeState::Reviewing, results));
+    assert!(present(&t, &["asf-134", "[-] skipped"]), "{t}");
+    assert!(!t.contains("3 of 3"), "{t}");
+}
+
+#[test]
+fn a_skipped_gate_is_never_the_one_that_failed() {
+    let mut s = with_results(
+        MergeState::Failed,
+        vec![
+            GateResult::skipped("fmt", UNMATCHED),
+            ran("web", true),
+            ran("test", false),
+        ],
+    );
+    s.queue[0].last_error = None;
+    let (_, t) = open_narrow(s);
+    assert!(present(&t, &["asf-134", "✗ test"]), "{t}");
+    assert!(present(&t, &["[-] gate fmt", "skipped"]), "{t}");
+    assert!(present(&t, &["[!] gate test", "failed"]), "{t}");
+}
+
+#[test]
+fn enter_on_a_skipped_step_says_why_it_did_not_run() {
+    let (mut a, _) = open_narrow(with_results(
+        MergeState::Reviewing,
+        vec![
+            ran("fmt", true),
+            GateResult::skipped("web", UNMATCHED),
+            ran("test", true),
+        ],
+    ));
+    let steps = item_steps(&a.snap, &a.snap.queue[0]);
+    let at = steps.earlier.len()
+        + steps
+            .steps
+            .iter()
+            .position(|s| s.kind == StepKind::Gate("web".into()))
+            .unwrap();
+    for _ in 0..=at {
+        a.handle_key(key('j'));
+    }
+    a.handle_key(code(KeyCode::Enter));
+    match a.mode() {
+        Mode::Comment { comment, .. } => {
+            assert!(comment.body.contains("gate web: skipped"), "{}", comment.body);
+            assert!(comment.body.contains(UNMATCHED), "{}", comment.body);
+            assert!(!comment.body.contains("FAILED"), "{}", comment.body);
+        }
+        other => panic!("no window: {other:?}"),
+    }
+}
+
+#[test]
+fn a_gate_the_run_in_flight_left_out_is_skipped_and_not_waiting() {
+    for kind in ["merge", "verify"] {
+        let mut s = with_results(MergeState::Gating, Vec::new());
+        let mut live = run_live(kind, "asf-134", "test", "2026-11-06T11:53:48Z", vec![], "");
+        live.gates = vec!["fmt".into(), "test".into()];
+        s.gate_live = Some(live);
+        let steps = match kind {
+            "merge" => item_steps(&s, &s.queue[0]).steps,
+            _ => crate::tui::views::steps::verification_steps(&s, &id("asf-134"), None),
+        };
+        let web = steps
+            .iter()
+            .find(|st| st.kind == StepKind::Gate("web".into()))
+            .unwrap_or_else(|| panic!("{kind}: no web step"));
+        assert_eq!(
+            (web.mark, web.note.as_str()),
+            (StepMark::Skipped, "skipped"),
+            "{kind}"
+        );
     }
 }

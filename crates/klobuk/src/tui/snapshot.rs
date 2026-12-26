@@ -55,6 +55,8 @@ fn is_step_event(kind: &str) -> bool {
 pub struct GateInfo {
     pub name: String,
     pub when: Vec<GateWhen>,
+    /// `paths`: the files the gate is about; `None` when it runs for every change.
+    pub paths: Option<Vec<String>>,
 }
 
 /// Failed runtime probes in a row before the header says the runtime is down. The probe runs every
@@ -1549,6 +1551,7 @@ pub fn load_snapshot(
             .map(|g| GateInfo {
                 name: g.name.clone(),
                 when: g.when.clone(),
+                paths: g.paths.clone(),
             })
             .collect(),
         verdicts,

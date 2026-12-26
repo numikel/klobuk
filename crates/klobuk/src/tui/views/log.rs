@@ -17,6 +17,7 @@ use klobuk_core::config_edit::CHANGE_EVENT;
 use klobuk_core::run::{
     ANSWER_SENT, DIALOG_ASKED, DIALOG_CLOSED, OWNER_WAIT, PERMISSION_ANSWERED, PERMISSION_ASKED, RUN_LOST,
 };
+use klobuk_core::GateResult;
 use klobuk_core::{Event, IssueId, IssueType, MergeItem};
 use klobuk_core::{PLAN_FAILED, PLAN_FINISHED, PLAN_STARTED, PLAN_STEP_ENDED, PLAN_STEP_STARTED};
 
@@ -285,7 +286,8 @@ fn worker_started(snap: &Snapshot, e: &Event) -> Option<Said> {
 
 /// How the gates of one merge attempt ended.
 enum Gates {
-    Passed(Vec<String>),
+    /// The gates that ran and those their `paths` left out.
+    Passed(Vec<String>, Vec<String>),
     Failed(Option<String>),
     Running,
     /// Stopped by the infrastructure: the item is queued to run them again, and that event has its line.
@@ -334,16 +336,23 @@ fn gates_after(snap: &Snapshot, idx: usize, merge_id: i64) -> Gates {
     let later_attempt = newer.iter().any(|e| merge_to(e, merge_id) == Some("gating"));
     if !later_attempt {
         if let Some(item) = find_merge(snap, merge_id).filter(|m| !m.gate_results.is_empty()) {
-            return match item.gate_results.iter().find(|g| !g.ok) {
+            return match item.gate_results.iter().find(|g| g.failed()) {
                 Some(bad) => Gates::Failed(Some(bad.name.clone())),
-                None => Gates::Passed(item.gate_results.iter().map(|g| g.name.clone()).collect()),
+                None => {
+                    let (skipped, ran): (Vec<&GateResult>, Vec<&GateResult>) =
+                        item.gate_results.iter().partition(|g| g.skipped.is_some());
+                    let names = |of: Vec<&GateResult>| of.iter().map(|g| g.name.clone()).collect();
+                    Gates::Passed(names(ran), names(skipped))
+                }
             };
         }
     }
     for e in newer.iter().rev() {
         match merge_to(e, merge_id) {
             Some("gating") => break,
-            Some("reviewing" | "merging" | "merged" | "pr_open") => return Gates::Passed(Vec::new()),
+            Some("reviewing" | "merging" | "merged" | "pr_open") => {
+                return Gates::Passed(Vec::new(), Vec::new())
+            }
             Some("failed" | "blocked" | "queued") => return Gates::Failed(None),
             _ => {}
         }
@@ -401,9 +410,15 @@ fn merge_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
         }
         // rebasing is folded into the gate line that follows it
         "gating" => match gates_after(snap, idx, merge_id) {
-            Gates::Passed(names) => {
-                let names = (!names.is_empty()).then(|| names.join(", "));
-                said(Sym::Done, "gates passed after rebase", &[names])
+            Gates::Passed(ran, skipped) if ran.is_empty() && !skipped.is_empty() => said(
+                Sym::Waiting,
+                "gates skipped after rebase",
+                &[Some(skipped.join(", "))],
+            ),
+            Gates::Passed(ran, skipped) => {
+                let ran = (!ran.is_empty()).then(|| ran.join(", "));
+                let skipped = (!skipped.is_empty()).then(|| format!("{} skipped", skipped.join(", ")));
+                said(Sym::Done, "gates passed after rebase", &[ran, skipped])
             }
             Gates::Failed(Some(name)) => said(
                 Sym::Failed,

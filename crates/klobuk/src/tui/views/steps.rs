@@ -22,6 +22,8 @@ pub const WHEN_SKIPPED: &str = "gate skipped: when-condition";
 pub const REVIEW_SKIPPED: &str = "review skipped: this patch was approved before";
 /// What it says of the gates that the worker's verification already passed on this commit.
 pub const REUSED: &str = GATES_REUSED_TEXT;
+/// What it says of a gate the branch changed no file for (`[[gate]]` `paths`).
+pub const PATHS_SKIPPED: &str = "skipped";
 /// A step behind a failure.
 pub const NOT_RUN: &str = "not run";
 
@@ -352,7 +354,12 @@ fn gate_steps(snap: &Snapshot, item: &MergeItem, stage: &Stage) -> Vec<Step> {
             continue;
         }
         let result = item.gate_results.iter().find(|g| g.name == name);
+        // the gate run in flight lists only the gates it runs
+        let left_out = result.is_some_and(|g| g.skipped.is_some());
         let step = match stage {
+            Stage::Done(_) | Stage::Failed(_) if left_out => {
+                Step::new(kind, StepMark::Skipped, label).note(PATHS_SKIPPED)
+            }
             Stage::Done(_) if reused => Step::new(kind, StepMark::Skipped, label).note(REUSED),
             Stage::Done(_) => {
                 Step::new(kind, StepMark::Done, label).took(result.map(|g| (g.duration_ms / 1000) as i64))
@@ -380,6 +387,9 @@ fn gate_steps(snap: &Snapshot, item: &MergeItem, stage: &Stage) -> Vec<Step> {
                     None if l.gate == name => Step::new(kind, StepMark::Running, label)
                         .note("running")
                         .since(Some(l.gate_started_at.clone())),
+                    None if !l.gates.contains(&name) => {
+                        Step::new(kind, StepMark::Skipped, label).note(PATHS_SKIPPED)
+                    }
                     None => Step::new(kind, StepMark::Waiting, label),
                 },
                 None => Step::new(kind, StepMark::Waiting, label).note("no live report"),
@@ -451,16 +461,34 @@ pub fn verification_steps(snap: &Snapshot, issue: &IssueId, last: Option<&Valida
             s.note("failed")
         }
     };
+    let skipped = |name: &str| {
+        Step::new(
+            StepKind::Gate(name.to_string()),
+            StepMark::Skipped,
+            format!("gate {name}"),
+        )
+        .note(PATHS_SKIPPED)
+    };
     if let Some(live) = snap
         .gate_live
         .as_ref()
         .filter(|l| l.kind == "verify" && &l.issue == issue)
     {
-        return live
+        // the report lists only the gates it runs: the rest of the stage, in config order, is skipped
+        let mut names: Vec<&String> = snap
             .gates
             .iter()
+            .filter(|g| g.when.contains(&GateWhen::Verify))
+            .map(|g| &g.name)
+            .collect();
+        if !live.gates.iter().all(|g| names.contains(&g)) {
+            names = live.gates.iter().collect();
+        }
+        return names
+            .into_iter()
             .map(|name| match live.finished.iter().find(|g| &g.name == name) {
                 Some(g) => step(name, g.ok, g.duration_ms),
+                None if !live.gates.contains(name) => skipped(name),
                 None => {
                     let kind = StepKind::Gate(name.clone());
                     let label = format!("gate {name}");
@@ -478,7 +506,10 @@ pub fn verification_steps(snap: &Snapshot, issue: &IssueId, last: Option<&Valida
     last.map_or_else(Vec::new, |v| {
         v.gates
             .iter()
-            .map(|g| step(&g.name, g.ok, g.duration_ms))
+            .map(|g| match g.skipped {
+                Some(_) => skipped(&g.name),
+                None => step(&g.name, g.ok, g.duration_ms),
+            })
             .collect()
     })
 }

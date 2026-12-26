@@ -872,3 +872,42 @@ fn the_commit_rules_are_edited_like_the_other_keys() {
         list.mode()
     );
 }
+
+#[test]
+fn the_gates_and_their_paths_are_listed_under_the_settings_at_80_columns() {
+    let info = |name: &str, paths: Option<&[&str]>| crate::tui::snapshot::GateInfo {
+        name: name.into(),
+        when: klobuk_core::config::GateWhen::ALL.to_vec(),
+        paths: paths.map(|p| p.iter().map(|s| s.to_string()).collect()),
+    };
+    let mut s = snapshot();
+    s.config = config_rows(Config::default_toml());
+    s.gates = vec![
+        info("fmt", None),
+        info(
+            "web-test",
+            Some(&[
+                "web/**",
+                "api/schemas/**",
+                "shared/contracts/**",
+                "tools/codegen/**",
+            ]),
+        ),
+    ];
+    let mut a = board_app(s);
+    a.handle_key(key('7'));
+    // the last setting brings the gates, which no key can select, onto the screen
+    for _ in 0..fields().len() {
+        a.handle_key(key('j'));
+    }
+    let t = render_to_text(&a, 80, 24);
+    assert!(t.contains(" GATES"), "{t}");
+    assert!(row(&t, "fmt ").contains("every change"), "{t}");
+    assert!(row(&t, "web-test").contains("web/**, api/schemas/**,"), "{t}");
+    // every pattern is on screen, however long the list
+    assert!(t.contains("tools/codegen/**"), "{t}");
+    assert!(t.contains(fields().last().unwrap().label), "{t}");
+    // no gates, no section
+    let t = render_to_text(&view(Config::default_toml()), 120, 57);
+    assert!(!t.contains(" GATES"), "{t}");
+}

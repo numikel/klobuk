@@ -323,12 +323,15 @@ struct Listing {
     lines: Vec<Line<'static>>,
     /// First and last line to keep on screen for the selection; a first row brings its group title.
     keep: (usize, usize),
+    /// The line of the selected row.
+    selected_at: usize,
 }
 
 fn listing(snap: &Snapshot, state: &State, width: usize, theme: &Theme) -> Listing {
     let sel = selected(snap, state);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut keep = (0, 0);
+    let mut selected_at = 0;
     for (g, group) in ConfigGroup::ALL.iter().enumerate() {
         if g > 0 {
             lines.push(Line::raw(""));
@@ -364,12 +367,57 @@ fn listing(snap: &Snapshot, state: &State, width: usize, theme: &Theme) -> Listi
                 }
             }
             if i == sel {
+                selected_at = start;
                 keep = (if first { title_at } else { start }, lines.len() - 1);
             }
             first = false;
         }
     }
-    Listing { lines, keep }
+    if !snap.gates.is_empty() {
+        gate_lines(snap, width, theme, &mut lines);
+        // shortcut: the section scrolls only as far as the last setting takes it; more gate rows than
+        // the screen holds need keys of their own
+        if sel + 1 == fields().len() {
+            keep.1 = lines.len() - 1;
+        }
+    }
+    Listing {
+        lines,
+        keep,
+        selected_at,
+    }
+}
+
+/// The gates of the config with their `paths`, under the settings: read only, so no row is selected.
+fn gate_lines(snap: &Snapshot, width: usize, theme: &Theme, lines: &mut Vec<Line<'static>>) {
+    lines.push(Line::raw(""));
+    let at = help_x(width);
+    let mut title = vec![Span::styled(" GATES", theme.bold())];
+    title.push(Span::raw(" ".repeat(at.saturating_sub(" GATES".len()))));
+    title.extend(clip(
+        vec![("read only, set in config.toml".to_string(), theme.dim())],
+        width.saturating_sub(at + 1),
+    ));
+    lines.push(Line::from(title));
+    lines.push(Line::raw(""));
+    let room = width.saturating_sub(VALUE_X + 1);
+    for gate in &snap.gates {
+        let text = match &gate.paths {
+            Some(paths) => format!("paths: {}", paths.join(", ")),
+            None => "every change".to_string(),
+        };
+        for (i, part) in wrap_text(&text, room).into_iter().enumerate() {
+            let name = if i == 0 { gate.name.as_str() } else { "" };
+            let mut spans = vec![Span::raw(" ".repeat(LABEL_X))];
+            spans.extend(clip(
+                vec![(name.to_string(), Style::default())],
+                VALUE_X - LABEL_X - 1,
+            ));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(part, theme.dim()));
+            lines.push(Line::from(spans));
+        }
+    }
 }
 
 /// The hint of `klobuk config set` about an uncommitted config file, in as few rows as the list can
@@ -402,7 +450,11 @@ fn commit_hint(snap: &Snapshot, width: usize) -> Vec<String> {
 pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, theme: &Theme) {
     let width = area.width as usize;
     let height = area.height as usize;
-    let Listing { lines, keep } = listing(snap, state, width, theme);
+    let Listing {
+        lines,
+        keep,
+        selected_at,
+    } = listing(snap, state, width, theme);
     // The note and the commit hint follow the list after a blank line; when the list is taller they
     // keep the last rows, and leave the list at least three.
     let mut hint = commit_hint(snap, width.saturating_sub(2));
@@ -418,7 +470,7 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
     if keep.0 < top {
         top = keep.0;
     } else if keep.1 >= top + list_h {
-        top = keep.1 + 1 - list_h;
+        top = (keep.1 + 1 - list_h).min(selected_at);
     }
     state.top.set(top);
     let visible: Vec<Line> = lines.into_iter().skip(top).take(list_h).collect();

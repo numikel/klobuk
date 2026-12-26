@@ -17,6 +17,7 @@ use ratatui::Frame;
 
 use super::steps::{
     duration, item_steps, run_gate_text, verification_steps, ItemSteps, Step, StepKind, StepMark,
+    PATHS_SKIPPED,
 };
 use crate::commands::merge::GATES_REUSED;
 use crate::tui::app::{Action, View};
@@ -419,11 +420,18 @@ fn gates_done(snap: &Snapshot, item: &MergeItem) -> Stage {
     if gates_reused(snap, item) {
         return Stage::Done("reused".into());
     }
-    match item.gate_results.len() {
-        0 => Stage::Done("done".into()),
-        n => Stage::Done(format!("{n} of {n}")),
+    let all = item.gate_results.len();
+    let skipped = item.gate_results.iter().filter(|g| g.skipped.is_some()).count();
+    match (all, skipped) {
+        (0, _) => Stage::Done("done".into()),
+        (n, 0) => Stage::Done(format!("{n} of {n}")),
+        (n, s) if n == s => Stage::Done(ALL_SKIPPED.into()),
+        (n, s) => Stage::Done(format!("{}, {s} skip", n - s)),
     }
 }
+
+/// The gates cell of an item none of whose gates had a changed file to check: nothing passed.
+const ALL_SKIPPED: &str = "[-] skipped";
 
 /// The failing gate the item stopped at. `klobuk merge retry` clears the error but keeps the gate results,
 /// and a rebase or scope failure keeps them too, so a failed gate is only the cause when the error says
@@ -433,7 +441,7 @@ fn failed_gate(item: &MergeItem) -> Option<&GateResult> {
     let bad = |name: Option<&str>| {
         item.gate_results
             .iter()
-            .find(|g| !g.ok && name.is_none_or(|n| g.name == n))
+            .find(|g| g.failed() && name.is_none_or(|n| g.name == n))
     };
     match item.last_error.as_deref().and_then(first_line) {
         None => bad(None),
@@ -558,6 +566,7 @@ pub fn stages(snap: &Snapshot, item: &MergeItem) -> [Stage; 5] {
 /// The text and style of one stage cell.
 fn cell(stage: &Stage, theme: &Theme) -> (String, Style) {
     match stage {
+        Stage::Done(t) if t == ALL_SKIPPED => (t.clone(), theme.dim()),
         Stage::Done(t) => (format!("✓ {t}"), theme.dim()),
         Stage::Running(t) => (format!("{RUNNING} {t}"), theme.accent()),
         Stage::Failed(t) => (format!("✗ {t}"), theme.danger()),
@@ -696,7 +705,14 @@ fn layout(avail: usize, entries: &[Entry], id: usize) -> Cols {
         w[i + 1] = WANT[i].max(widest(i));
         content_min[i + 1] = widest(i);
     }
-    let cut_min = [10, 8, 8, 8, 8, 8, 8];
+    let mut cut_min = [10, 8, 8, 8, 8, 8, 8];
+    // a gates cell that speaks of a skip is not cut: `✓ 2, …` would read as two gates passed of two
+    cut_min[3] = entries
+        .iter()
+        .map(|e| &e.cells[2].0)
+        .filter(|t| t.contains("skip"))
+        .map(|t| text_width(t) + GAP)
+        .fold(cut_min[3], usize::max);
     let last_min = [6, 4, 4, 4, 4, 4, 4];
     let order = [0, 1, 4, 3, 6, 5, 2];
     for min in [content_min, cut_min, last_min] {
@@ -753,7 +769,7 @@ fn entry(snap: &Snapshot, row: &Row, theme: &Theme) -> Option<Entry> {
                 Phase::Failed | Phase::SentBack => {
                     let what = v
                         .last
-                        .and_then(|l| l.gates.iter().find(|g| !g.ok))
+                        .and_then(|l| l.gates.iter().find(|g| g.failed()))
                         .map_or_else(|| "checks".to_string(), |g| g.name.clone());
                     let mark = if v.phase == Phase::Failed {
                         Mark::Needs
@@ -1102,11 +1118,11 @@ fn merged_line(
 /// The glyph and style of a step mark.
 fn step_mark(mark: StepMark, theme: &Theme) -> (&'static str, Style) {
     match mark {
-        StepMark::Done => ("✓", theme.ok()),
-        StepMark::Running => ("●", theme.accent()),
-        StepMark::Waiting => ("○", Style::default()),
-        StepMark::Failed => ("✗", theme.danger()),
-        StepMark::Skipped => ("–", theme.dim()),
+        StepMark::Done => ("[x]", theme.ok()),
+        StepMark::Running => ("[>]", theme.accent()),
+        StepMark::Waiting => ("[ ]", Style::default()),
+        StepMark::Failed => ("[!]", theme.danger()),
+        StepMark::Skipped => ("[-]", theme.dim()),
     }
 }
 
@@ -1128,7 +1144,7 @@ fn step_line(
         (true, false) => time,
         (false, false) => format!("{}  {time}", step.note),
     };
-    let lead = under + 2 + 2;
+    let lead = under + 2 + 4;
     let right_w = text_width(&right);
     let room = avail.saturating_sub(lead + right_w + 2).max(8);
     let label = fit(&step.label, room.min(text_width(&step.label).max(1)));
@@ -1283,7 +1299,7 @@ fn history_lines(
                 out.push(step_line(snap, &step, under, on_cursor, avail, theme));
                 if state.validation == Some(r) {
                     if let Some(note) = &v.note {
-                        out.push(dim(under + 6, note));
+                        out.push(dim(under + 8, note));
                     }
                 }
             }
@@ -1299,10 +1315,13 @@ fn history_lines(
                 if gate.attempts > 1 {
                     step.note = format!("reruns {}", gate.attempts - 1);
                 }
+                if gate.skipped.is_some() {
+                    (step.mark, step.note, step.took) = (StepMark::Skipped, PATHS_SKIPPED.into(), None);
+                }
                 out.push(step_line(snap, &step, under + 4, on_cursor, avail, theme));
                 let lines: Vec<&str> = gate.tail.trim_end().lines().collect();
                 for line in &lines[lines.len().saturating_sub(TAIL_SHOWN)..] {
-                    out.push(dim(under + 10, line));
+                    out.push(dim(under + 12, line));
                 }
             }
         }
@@ -1440,6 +1459,9 @@ pub fn render(frame: &mut Frame, area: Rect, snap: &Snapshot, state: &State, the
 
 /// One gate as the output window shows it: its verdict and exit code, then the tail it kept.
 fn gate_section(g: &GateResult) -> String {
+    if let Some(reason) = &g.skipped {
+        return format!("gate {}: skipped\n{reason}\n", g.name);
+    }
     let verdict = if g.ok { "ok" } else { "FAILED" };
     let exit = g.exit_code.map_or_else(|| "none".to_string(), |c| c.to_string());
     let mut out = format!("gate {}: {verdict} (exit {exit})\n", g.name);
@@ -1524,6 +1546,19 @@ fn activate_step(snap: &Snapshot, item: &MergeItem, step: &Step) -> Action {
             match finished_gate_output(snap, item, name) {
                 Some(body) => open_text(item, body),
                 None => Action::Status(format!("{id}: no output kept for gate {name}")),
+            }
+        }
+        (StepKind::Gate(name), StepMark::Skipped) if step.note == PATHS_SKIPPED => {
+            // while the gates run, the item still holds the results of an earlier attempt
+            let skipped = item
+                .gate_results
+                .iter()
+                .find(|g| &g.name == name && g.skipped.is_some() && item.state != MergeState::Gating);
+            match skipped {
+                Some(g) => open_text(item, gate_section(g)),
+                None => Action::Status(format!(
+                    "{id}: gate {name} skipped, no changed file matches its paths"
+                )),
             }
         }
         (StepKind::Review, _) => match snap.verdicts.get(id) {

@@ -268,6 +268,7 @@ pub fn snapshot() -> Snapshot {
             .map(|name| GateInfo {
                 name: (*name).into(),
                 when: GateWhen::ALL.to_vec(),
+                paths: None,
             })
             .collect(),
         gate_live: Some(GateLive {

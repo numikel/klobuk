@@ -1478,3 +1478,33 @@ fn every_planning_event_has_its_sentence_and_a_dry_run_says_so() {
         ]
     );
 }
+
+#[test]
+fn the_log_says_which_gates_a_merge_skipped() {
+    let skipped = |n: &str| GateResult::skipped(n, "no changed file matches its paths: web/**");
+    for (results, said) in [
+        (
+            vec![gate("fmt", true), skipped("web")],
+            "✓ gates passed after rebase · fmt · web skipped",
+        ),
+        (vec![skipped("web")], "– gates skipped after rebase · web"),
+    ] {
+        let mut s = desk(vec![]);
+        s.events = vec![ev(
+            1,
+            NOW,
+            "merge.state",
+            Some("asf-25"),
+            serde_json::json!({"merge_id":4,"from":"rebasing","to":"gating"}),
+        )];
+        let mut item = merge_item(4, "asf-25", MergeState::Reviewing, None, NOW);
+        item.gate_results = results;
+        s.queue = vec![item];
+        let lines = lines(&s);
+        assert!(
+            lines[0].ends_with(&said[said.find("gates").unwrap()..]),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("failed"), "{lines:?}");
+    }
+}

@@ -285,9 +285,9 @@ fn the_history_lists_validations_newest_first_and_one_opens_to_its_gates_and_tai
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Enter);
     let t = screen(&a);
-    assert!(row(&t, "✓ gate test").contains("41 s"), "{t}");
+    assert!(row(&t, "[x] gate test").contains("41 s"), "{t}");
     assert!(t.contains("boom in the orchard"), "{t}");
-    assert!(row(&t, "✓ gate test").contains("reruns 1"), "{t}");
+    assert!(row(&t, "[x] gate test").contains("reruns 1"), "{t}");
 }
 
 #[test]
@@ -421,7 +421,7 @@ fn keys_of_the_open_list_and_of_one_open_validation() {
     press(&mut a, KeyCode::Enter);
     let t = screen(&a);
     assert!(
-        t.find("verify · attempt 1").unwrap() < t.find("✓ gate test").unwrap(),
+        t.find("verify · attempt 1").unwrap() < t.find("[x] gate test").unwrap(),
         "{t}"
     );
     // open validation: H would close the whole history; down reaches its gates, Enter opens the whole output of one
@@ -437,7 +437,7 @@ fn keys_of_the_open_list_and_of_one_open_validation() {
     press(&mut a, KeyCode::Esc);
     let t = screen(&a);
     assert!(
-        !t.contains("✓ gate test") && t.contains("verify · attempt 1"),
+        !t.contains("[x] gate test") && t.contains("verify · attempt 1"),
         "{t}"
     );
     press(&mut a, KeyCode::Esc);
@@ -447,14 +447,14 @@ fn keys_of_the_open_list_and_of_one_open_validation() {
     a.handle_key(key('H'));
     press(&mut a, KeyCode::Down);
     a.handle_key(key('l'));
-    assert!(screen(&a).contains("✓ gate test"));
+    assert!(screen(&a).contains("[x] gate test"));
     a.handle_key(key('H'));
     assert!(!screen(&a).contains("attempt 1"));
     a.handle_key(key('H'));
     press(&mut a, KeyCode::Down);
     a.handle_key(key('l'));
     a.handle_key(key('h'));
-    assert!(!screen(&a).contains("✓ gate test"));
+    assert!(!screen(&a).contains("[x] gate test"));
     a.handle_key(key('h'));
     assert!(!screen(&a).contains("attempt 1"));
 }
@@ -556,11 +556,11 @@ fn enter_closes_the_list_without_a_cursor_and_a_validation_on_its_own_line() {
     a.handle_key(key('H'));
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Enter);
-    assert!(screen(&a).contains("✓ gate test"));
+    assert!(screen(&a).contains("[x] gate test"));
     press(&mut a, KeyCode::Enter);
     let t = screen(&a);
     assert!(
-        !t.contains("✓ gate test") && t.contains("merge · attempt 1"),
+        !t.contains("[x] gate test") && t.contains("merge · attempt 1"),
         "{t}"
     );
 }
@@ -621,5 +621,29 @@ fn a_new_record_does_not_move_the_open_validation() {
     assert!(row(&t, "merge · attempt 1").contains('▸'), "{t}");
     // the cursor is still on it: Enter closes it
     press(&mut a, KeyCode::Enter);
-    assert!(!screen(&a).contains("✓ gate test"));
+    assert!(!screen(&a).contains("[x] gate test"));
+}
+
+#[test]
+fn a_skipped_gate_of_a_validation_is_neither_red_nor_passed() {
+    let mut s = red(RunState::Failed);
+    let v = &mut s.validations.get_mut(&id("asf-1")).unwrap()[0];
+    v.gates.insert(
+        0,
+        GateResult::skipped("web", "no changed file matches its paths: web/**"),
+    );
+    s.derive();
+    let mut a = view(s);
+    select(&mut a, "asf-1");
+    let t = render_to_text(&a, 80, 40);
+    // the row names the gate that failed, not the one before it that did not run
+    assert!(row(&t, "asf-1").contains("✗ test"), "{t}");
+    a.handle_key(key('H'));
+    a.handle_key(code(KeyCode::Down));
+    a.handle_key(code(KeyCode::Enter));
+    let t = render_to_text(&a, 80, 40);
+    let web = row(&t, "gate web");
+    assert!(web.contains("[-] gate web") && web.contains("skipped"), "{t}");
+    assert!(row(&t, "gate fmt").contains("[x] gate fmt"), "{t}");
+    assert!(row(&t, "gate test").contains("[!] gate test"), "{t}");
 }

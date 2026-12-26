@@ -66,7 +66,7 @@ fn the_queue_shows_a_parked_item_as_approved_and_waiting() {
         .lines()
         .find(|l| l.contains("review · round 1"))
         .unwrap_or_else(|| panic!("{t}"));
-    assert!(review.contains('✓') && review.contains("approve"), "{review}");
+    assert!(review.contains("[x]") && review.contains("approve"), "{review}");
 }
 
 #[test]
