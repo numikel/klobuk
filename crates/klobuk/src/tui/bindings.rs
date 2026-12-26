@@ -152,6 +152,9 @@ pub const HELP_MOVE: &str = "move down / up (arrows work too)";
 pub const HELP_OPEN: &str = "open what is selected";
 pub const HELP_ANSWER: &str = "answer: shows the agent's question,\nthen 1-4, Enter or t to reply";
 pub const HELP_FOCUS: &str = "focus the agent's own Herdr pane";
+/// What `e` does, the same line in the three views that have it, so the help page shows it once.
+pub const HELP_EXTRA_ROUND: &str = "one more review round when used up";
+
 pub const HELP_REPLY: &str = "send the agent a message";
 pub const HELP_VERIFY: &str = "check a failed run again";
 pub const HELP_ABORT: &str = "stop the agent (asks first)";

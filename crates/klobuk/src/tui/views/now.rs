@@ -186,6 +186,15 @@ pub const BINDINGS: &[Binding] = &[
         NORMAL,
         Slot::None,
     ),
+    b(
+        "e",
+        "extra round",
+        HELP_EXTRA_ROUND,
+        Group::NeedsYou,
+        NOW,
+        NORMAL,
+        Slot::None,
+    ),
 ];
 
 const NOW: &[View] = &[View::Now];
@@ -545,7 +554,12 @@ fn row_step(snap: &Snapshot, need: &Need) -> (String, Option<String>) {
         let step = format!("{PARKED_ADVICE}; the next tick goes on with the merge");
         ("Enter open".into(), Some(step))
     } else if spent(snap, need) {
-        ("raise limit".into(), Some(snap.raise_rounds_step()))
+        let hint = if snap.offers_extra_round(&need.issue) {
+            "e extra round"
+        } else {
+            "raise limit"
+        };
+        (hint.into(), Some(snap.rounds_step(&need.issue)))
     } else {
         (need.act.hint(), None)
     }
@@ -933,6 +947,15 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
         KeyCode::Char('a') => answer(snap, row),
         KeyCode::Char('v') => verify(row),
         KeyCode::Char('r') => retry(snap, row),
+        KeyCode::Char('e') => match row {
+            Some(NowRow::Need(n)) if spent(snap, &n) => snap.extra_round_action(&n.issue),
+            Some(row) => Action::Status(format!(
+                "{}: e gives an extra round when the review rounds are used up; {}",
+                row.name(),
+                row.advice()
+            )),
+            None => Action::None,
+        },
         KeyCode::Char('x') => abort(row),
         KeyCode::Char('b') => match row {
             Some(NowRow::Need(n)) => budget_input(snap, n.issue),
@@ -1036,7 +1059,7 @@ fn retry(snap: &Snapshot, row: Option<NowRow>) -> Action {
     match row {
         Some(NowRow::Need(n)) if n.is_parked() => Action::Status(format!("{}: {PARKED_ADVICE}", n.issue)),
         Some(NowRow::Need(n)) if spent(snap, &n) => {
-            Action::Status(format!("{}: {}", n.issue, snap.raise_rounds_step()))
+            Action::Status(format!("{}: {}", n.issue, snap.rounds_step(&n.issue)))
         }
         Some(NowRow::Need(n)) if matches!(n.source, NeedSource::Merge(_)) => Action::Retry(n.issue),
         Some(row) => Action::Status(format!(

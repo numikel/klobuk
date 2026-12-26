@@ -209,6 +209,25 @@ fn changes(state: Option<RunState>) -> Snapshot {
     s
 }
 
+/// The newest verdict of asf-2 asked for changes, `rounds` times so far.
+fn used_up(s: &mut Snapshot, rounds: usize) {
+    s.changes_rounds.insert(id("asf-2"), rounds);
+    s.verdicts.insert(
+        id("asf-2"),
+        Comment {
+            id: 1,
+            issue_id: id("asf-2"),
+            author: "agent:asf-9".into(),
+            kind: CommentType::Decision,
+            to_lane: "human".into(),
+            body: "changes:\n- x".into(),
+            reply_to: None,
+            resolved_at: None,
+            created_at: NOW.into(),
+        },
+    );
+}
+
 #[test]
 fn changes_sent_to_the_worker_ask_nothing_of_the_owner() {
     let mut a = view(changes(Some(RunState::Working)));
@@ -239,12 +258,11 @@ fn changes_nobody_works_on_say_that_the_owner_must_act_and_how() {
         actor: None,
         payload: serde_json::json!({ "round": 3 }),
     });
+    used_up(&mut limit, 3);
+    limit.derive();
     let t = screen(&view(limit));
     // r alone would only block the item again
-    assert!(
-        t.contains("you must act: raise review.max_rounds (limit 3 reached)"),
-        "{t}"
-    );
+    assert!(t.contains("you must act: e gives round 4 of 3+1"), "{t}");
 
     let mut stopped = changes(Some(RunState::Working));
     stopped.serve = Some(LoopInfo::new(LoopState::NeverStarted, ServeMode::Dispatch));
@@ -468,6 +486,7 @@ fn limit_blocked(max: u32) -> Snapshot {
             .into(),
     );
     s.review_max_rounds = max;
+    used_up(&mut s, 3);
     s.events.push(Event {
         seq: 1,
         ts: NOW.into(),
@@ -482,12 +501,9 @@ fn limit_blocked(max: u32) -> Snapshot {
 }
 
 #[test]
-fn an_item_blocked_at_the_round_limit_says_to_raise_it_first() {
+fn an_item_blocked_at_the_round_limit_offers_the_extra_round_first() {
     let t = screen(&view(limit_blocked(3)));
-    assert!(
-        t.contains("you must act: raise review.max_rounds (limit 3 reached)"),
-        "{t}"
-    );
+    assert!(t.contains("you must act: e gives round 4 of 3+1"), "{t}");
     // once raised, the fix and r are what is left
     let t = screen(&view(limit_blocked(4)));
     assert!(t.contains("you must act: no worker is on it"), "{t}");

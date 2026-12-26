@@ -849,6 +849,11 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
                 &[(!why.is_empty()).then_some(why)],
             )
         }
+        "merge.extra_round" => said(
+            Sym::Waiting,
+            "one extra review round given by you",
+            &[count(e, "round").map(|r| format!("round {r}"))],
+        ),
         "merge.retried" => said(
             Sym::Waiting,
             "merge retried by you",

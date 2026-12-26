@@ -22,7 +22,7 @@ use time::{OffsetDateTime, UtcOffset};
 use super::app::Action;
 use super::overlays::InputTarget;
 use super::theme::Mark;
-use crate::commands::merge::{PARKED, PARKED_ERROR};
+use crate::commands::merge::{EXTRA_ROUND, PARKED, PARKED_ERROR};
 use crate::commands::remind::{one_wait_per_ask, owner_asks, waiting_runs, Ask};
 use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
@@ -212,6 +212,8 @@ pub struct Snapshot {
     pub validations: BTreeMap<IssueId, Vec<Validation>>,
     /// `[review] max_rounds`: after that many rounds the worker is not sent back any more.
     pub review_max_rounds: u32,
+    /// The extra rounds of each issue that was given one ([`extra_rounds`]).
+    pub extra_rounds: BTreeMap<IssueId, ExtraRounds>,
     /// The newest verdict (a DECISION of a review issue's lane) on each live issue: what the review
     /// step of a queue item shows.
     pub verdicts: BTreeMap<IssueId, Comment>,
@@ -345,17 +347,71 @@ impl Snapshot {
     /// asked for changes and the newest one did not approve.
     pub fn rounds_spent(&self, id: &IssueId) -> bool {
         let rounds = self.changes_rounds.get(id).copied().unwrap_or(0);
+        let (limit, _) = self.round_limit(id);
         let approved = self
             .verdicts
             .get(id)
             .is_some_and(|c| matches!(parse_verdict(&c.body), Some(Verdict::Approve)));
-        self.review_asked(id) && rounds >= self.review_max_rounds as usize && !approved
+        self.review_asked(id) && rounds >= limit && !approved
     }
 
     /// What the owner does about an item whose rounds are used up.
-    pub fn raise_rounds_step(&self) -> String {
-        let max = self.review_max_rounds;
-        format!("raise review.max_rounds (limit {max} reached), fix, then r")
+    pub fn rounds_step(&self, id: &IssueId) -> String {
+        if self.offers_extra_round(id) {
+            return format!(
+                "e gives round {} and sends the findings back",
+                self.offered_round(id)
+            );
+        }
+        let (limit, _) = self.round_limit(id);
+        format!("raise review.max_rounds (limit {limit} reached), fix, then r")
+    }
+
+    /// The `changes` rounds `id` may have, `[review] max_rounds` and its extra ones, and how many of
+    /// them are extra (as `commands/merge.rs` counts them).
+    fn round_limit(&self, id: &IssueId) -> (usize, usize) {
+        let max = self.review_max_rounds as usize;
+        let given = self.extra_rounds.get(id).copied().unwrap_or_default();
+        let limit = (max + given.count).max(given.last);
+        (limit, limit - max)
+    }
+
+    /// Whether `klobuk merge extra-round` would take a failed or blocked item of `id`: its rounds are
+    /// used up and the newest verdict asked for changes.
+    pub fn offers_extra_round(&self, id: &IssueId) -> bool {
+        self.rounds_spent(id)
+            && self
+                .verdicts
+                .get(id)
+                .is_some_and(|c| matches!(parse_verdict(&c.body), Some(Verdict::Changes(_))))
+    }
+
+    /// `4 of 3+1`: the round the key would give.
+    pub fn offered_round(&self, id: &IssueId) -> String {
+        let max = self.review_max_rounds as usize;
+        let round = self.changes_rounds.get(id).copied().unwrap_or(0) + 1;
+        let given = self.extra_rounds.get(id).map_or(0, |g| g.count);
+        format!("{round} of {max}+{}", (max + given + 1).max(round) - max)
+    }
+
+    /// `round 4 of 3+1`, the round an issue with an extra one is at; `None` without one.
+    pub fn given_round(&self, id: &IssueId) -> Option<String> {
+        let (_, extra) = self.round_limit(id);
+        let round = self.changes_rounds.get(id).copied().unwrap_or(0) + 1;
+        (extra > 0).then(|| format!("round {round} of {}+{extra}", self.review_max_rounds))
+    }
+
+    /// What `e` does on a failed or blocked item of `id`: asks before the round is given.
+    pub fn extra_round_action(&self, id: &IssueId) -> Action {
+        if !self.offers_extra_round(id) {
+            return Action::Status(format!(
+                "{id}: e gives an extra round when the review rounds are used up and the last verdict is changes"
+            ));
+        }
+        Action::Confirm {
+            what: format!("give {id} one more review round ({})?", self.offered_round(id)),
+            then: Box::new(Action::ExtraRound(id.clone())),
+        }
     }
 
     /// The row of a stopped worker of `id` that waits for a reply.
@@ -496,6 +552,9 @@ impl Snapshot {
         for (review, round) in review_rounds(&self.issues, &self.events) {
             self.review_rounds.entry(review).or_insert(round);
         }
+        for (id, given) in extra_rounds(&self.events) {
+            self.extra_rounds.entry(id).or_insert(given);
+        }
     }
 
     /// Adds the link of every review issue with a parent and the round of the newest
@@ -623,6 +682,25 @@ pub struct ReviewLink {
     pub reviews: IssueId,
     /// The round from the newest `merge.review_started` event of the reviewed issue.
     pub round: Option<i64>,
+}
+
+/// The extra review rounds of one issue: how many the owner gave and the round of the newest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtraRounds {
+    pub count: usize,
+    pub last: usize,
+}
+
+fn extra_rounds(events: &[Event]) -> BTreeMap<IssueId, ExtraRounds> {
+    let mut all: BTreeMap<IssueId, ExtraRounds> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.kind == EXTRA_ROUND) {
+        let Some(id) = &e.issue_id else { continue };
+        let given = all.entry(id.clone()).or_default();
+        given.count += 1;
+        let round = e.payload["round"].as_u64().unwrap_or(0) as usize;
+        given.last = given.last.max(round);
+    }
+    all
 }
 
 /// The round of every review issue: the one of the newest `merge.review_started` event of its task
@@ -1334,6 +1412,7 @@ pub fn load_snapshot(
         .collect(); // ordered by seq: the last (newest) round of an issue wins
     let issues = store.list_issues(&IssueFilter::default())?;
     let review_rounds = review_rounds(&issues, &events);
+    let extra_rounds = extra_rounds(&events);
     let plans = load_plans(ctx, &events)?;
     let mut older: Vec<Event> = Vec::new();
     if events.len() > LOG_LIMIT {
@@ -1570,6 +1649,7 @@ pub fn load_snapshot(
         uncommitted,
         validations: BTreeMap::new(),
         review_max_rounds: cfg.review.max_rounds,
+        extra_rounds,
     };
     // the lock of the loop, or for a pulse without it the age only: a process lookup is a child process on
     // Windows and the snapshot refreshes every few seconds

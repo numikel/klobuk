@@ -115,6 +115,7 @@ fn an_item_with_used_up_rounds_names_the_step_instead_of_a_retry() {
     s.review_required = true;
     s.review_max_rounds = 2;
     s.changes_rounds.insert(id("asf-2"), 2);
+    s.verdicts.insert(id("asf-2"), asks_changes());
     s.queue.push(merge_item(
         1,
         "asf-2",
@@ -123,7 +124,7 @@ fn an_item_with_used_up_rounds_names_the_step_instead_of_a_retry() {
         "2026-11-06T11:00:00Z",
     ));
     s.derive();
-    let step = "raise review.max_rounds (limit 2 reached)";
+    let step = "e gives round 3 of 2+1 and sends the findings back";
 
     let (_, queue) = shown(s.clone(), View::Queue);
     assert!(queue.contains(step), "{queue}");
@@ -138,6 +139,7 @@ fn spent_item() -> Snapshot {
     let mut s = desk(live(&["asf-2"]));
     s.review_max_rounds = 2;
     s.changes_rounds.insert(id("asf-2"), 2);
+    s.verdicts.insert(id("asf-2"), asks_changes());
     s.queue.push(merge_item(
         1,
         "asf-2",
@@ -174,17 +176,170 @@ fn r_on_a_spent_item_names_the_step_only_when_a_review_is_wanted() {
     let mut none_allowed = required.clone();
     none_allowed.review_max_rounds = 0;
     none_allowed.changes_rounds.clear();
+    none_allowed.verdicts.clear();
     none_allowed.queue[0].last_error = Some("gate `test` failed (exit Some(101)):\nboom".into());
     for view in [View::Queue, View::Now] {
-        for (s, limit) in [(&required, 2), (&labelled, 2), (&none_allowed, 0)] {
+        for (s, step) in [
+            (&required, "e gives round 3 of 2+1"),
+            (&labelled, "e gives round 3 of 2+1"),
+            (&none_allowed, "raise review.max_rounds (limit 0 reached)"),
+        ] {
             let (action, said) = press_r(s.clone(), view);
             assert_eq!(action, Action::None, "{view:?}");
-            assert!(
-                said.contains(&format!("raise review.max_rounds (limit {limit} reached)")),
-                "{view:?}: {said}"
-            );
+            assert!(said.contains(step), "{view:?}: {said}");
         }
         let (action, said) = press_r(spent_item(), view);
         assert_eq!(action, Action::Retry(id("asf-2")), "{view:?}: {said}");
     }
+}
+
+fn asks_changes() -> Comment {
+    Comment {
+        id: 1,
+        issue_id: id("asf-2"),
+        author: "agent:asf-9".into(),
+        kind: CommentType::Decision,
+        to_lane: "human".into(),
+        body: "changes:\n- x".into(),
+        reply_to: None,
+        resolved_at: None,
+        created_at: "2026-11-06T11:00:00Z".into(),
+    }
+}
+
+/// asf-2 failed with both rounds used up and the last verdict `changes`.
+fn spent_after_changes() -> Snapshot {
+    let mut s = spent_item();
+    s.review_required = true;
+    s.verdicts.insert(id("asf-2"), asks_changes());
+    s.derive();
+    s
+}
+
+/// The screen at 80 columns, its lines joined so that a wrapped sentence reads as one.
+fn narrow(s: Snapshot, view: View) -> String {
+    let mut a = App::new(s);
+    a.view = view;
+    let t = render_to_text(&a, 80, 30);
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn now_inbox_and_queue_offer_the_extra_round_instead_of_the_limit_at_80_columns() {
+    let now = narrow(spent_after_changes(), View::Now);
+    assert!(now.contains("e extra round"), "{now}");
+    assert!(
+        now.contains("you must act: e gives round 3 of 2+1 and sends the findings back"),
+        "{now}"
+    );
+    let queue = narrow(spent_after_changes(), View::Queue);
+    assert!(
+        queue.contains("you must act: e gives round 3 of 2+1 and sends the findings back"),
+        "{queue}"
+    );
+    let inbox = narrow(spent_after_changes(), View::Inbox);
+    assert!(inbox.contains("e extra round 3 of 2+1"), "{inbox}");
+    assert!(!inbox.contains("v verify again"), "{inbox}");
+    for t in [now, queue, inbox] {
+        assert!(!t.contains("raise"), "{t}");
+    }
+}
+
+#[test]
+fn e_asks_first_and_then_gives_the_round() {
+    for view in [View::Now, View::Queue, View::Inbox] {
+        let mut a = App::new(spent_after_changes());
+        a.view = view;
+        assert_eq!(a.handle_key(key('e')), Action::None, "{view:?}");
+        let t = render_to_text(&a, 80, 30);
+        assert!(
+            t.contains("give asf-2 one more review round (3 of 2+1)?"),
+            "{view:?}:\n{t}"
+        );
+        assert_eq!(
+            a.handle_key(key('y')),
+            Action::ExtraRound(id("asf-2")),
+            "{view:?}"
+        );
+    }
+}
+
+#[test]
+fn v_in_the_inbox_does_not_retry_a_spent_item() {
+    let mut a = App::new(spent_after_changes());
+    a.view = View::Inbox;
+    a.status = None;
+    assert_eq!(a.handle_key(key('v')), Action::None);
+    let said = a.status.clone().unwrap_or_default();
+    assert!(said.contains("e gives round 3 of 2+1"), "{said}");
+}
+
+#[test]
+fn e_says_why_not_while_rounds_are_left_or_after_an_approval() {
+    let mut left = spent_after_changes();
+    left.review_max_rounds = 3;
+    left.derive();
+    let mut approved = spent_after_changes();
+    approved.verdicts.get_mut(&id("asf-2")).unwrap().body = "approve".into();
+    approved.derive();
+    for view in [View::Now, View::Queue, View::Inbox] {
+        for s in [&left, &approved] {
+            let mut a = App::new(s.clone());
+            a.view = view;
+            a.status = None;
+            assert_eq!(a.handle_key(key('e')), Action::None, "{view:?}");
+            let said = a.status.clone().unwrap_or_default();
+            assert!(
+                said.contains("when the review rounds are used up"),
+                "{view:?}: {said}"
+            );
+            let t = render_to_text(&a, 80, 30);
+            assert!(!t.contains("one more review round ("), "{view:?}:\n{t}");
+        }
+    }
+}
+
+#[test]
+fn the_queue_counts_the_given_round_while_it_runs() {
+    let given = event(
+        9,
+        "merge.extra_round",
+        serde_json::json!({ "round": 3, "max_rounds": 2 }),
+    );
+    let mut fixing = spent_after_changes();
+    fixing.events.insert(0, given.clone());
+    let run = run_at("asf-2", RunState::Working, "2026-11-06T11:00:00Z");
+    fixing.runs.push(run.clone());
+    fixing.all_runs.push(run);
+    fixing.derive();
+    let t = narrow(fixing, View::Queue);
+    assert!(t.contains("round 3 of 2+1"), "{t}");
+
+    let mut reviewing = spent_after_changes();
+    reviewing.events.insert(0, given);
+    reviewing.queue[0].state = MergeState::Reviewing;
+    reviewing.queue[0].last_error = None;
+    reviewing.derive();
+    let t = narrow(reviewing, View::Queue);
+    assert!(t.contains("round 3 of 2+1"), "{t}");
+    assert!(!narrow(spent_after_changes(), View::Queue).contains("of 2+2"));
+}
+
+#[test]
+fn the_key_runs_merge_extra_round_and_says_whether_the_worker_got_the_findings() {
+    use crate::tui::{bg_outcome, BgKind};
+    let kind = BgKind::ExtraRound(id("asf-2"));
+    let said = |sent: bool| {
+        let out =
+            serde_json::json!({ "ok": true, "result": { "sent": sent, "message": "asf-2: round 3 of 2+1" } });
+        bg_outcome(&kind, &out.to_string(), "", Some(0))
+    };
+    assert_eq!(said(true), "✓ asf-2: round 3 of 2+1");
+    assert_eq!(said(false), "✗ asf-2: round 3 of 2+1");
+    let args = kind.args(std::path::Path::new("repo"));
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(
+        args,
+        ["--repo", "repo", "merge", "extra-round", "asf-2", "--json"]
+    );
 }

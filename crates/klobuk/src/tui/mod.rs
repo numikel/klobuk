@@ -178,6 +178,8 @@ pub(crate) enum BgKind {
     Verify(IssueId),
     /// `klobuk merge retry <id>`: the Now view's `r`.
     Retry(IssueId),
+    /// `klobuk merge extra-round <id>`: `e`.
+    ExtraRound(IssueId),
 }
 
 impl BgKind {
@@ -188,6 +190,7 @@ impl BgKind {
             BgKind::Start(id) => format!("starting {id}"),
             BgKind::Verify(id) => format!("verifying {id}"),
             BgKind::Retry(id) => format!("retrying {id}"),
+            BgKind::ExtraRound(id) => format!("giving {id} one more round"),
         }
     }
 
@@ -198,6 +201,7 @@ impl BgKind {
             BgKind::Start(id) => format!("start {id}"),
             BgKind::Verify(id) => format!("verify {id}"),
             BgKind::Retry(id) => format!("retry {id}"),
+            BgKind::ExtraRound(id) => format!("extra round for {id}"),
         }
     }
 
@@ -210,8 +214,9 @@ impl BgKind {
         let mut a: Vec<OsString> = vec!["--repo".into(), root.as_os_str().to_owned()];
         match self {
             BgKind::Tick => a.extend(["serve", "--once", "--json"].map(OsString::from)),
-            BgKind::Start(id) | BgKind::Verify(id) | BgKind::Retry(id) => {
+            BgKind::Start(id) | BgKind::Verify(id) | BgKind::Retry(id) | BgKind::ExtraRound(id) => {
                 let (group, verb) = match self {
+                    BgKind::ExtraRound(_) => ("merge", "extra-round"),
                     BgKind::Verify(_) => ("run", "verify"),
                     BgKind::Retry(_) => ("merge", "retry"),
                     _ => ("run", "start"),
@@ -277,6 +282,10 @@ pub(crate) fn bg_outcome(kind: &BgKind, stdout: &str, stderr: &str, code: Option
                     r["issue_id"].as_str().unwrap_or(id.as_str()),
                     r["id"].as_i64().map_or("?".to_string(), |n| n.to_string())
                 ),
+                BgKind::ExtraRound(_) => {
+                    let mark = if r["sent"] == true { '✓' } else { '✗' };
+                    format!("{mark} {}", r["message"].as_str().unwrap_or("round given"))
+                }
                 BgKind::Start(id) => {
                     let text = |p: &[&str]| {
                         p.iter()
@@ -339,6 +348,10 @@ impl Background {
         let mut command = Command::new(exe);
         if !kind.needs_telemetry_key() {
             klobuk_core::otel::withhold_keys(&mut command);
+        }
+        // the command is taken only from inside the repository, wherever the TUI was started
+        if matches!(kind, BgKind::ExtraRound(_)) {
+            command.current_dir(root);
         }
         let mut child = command
             .args(kind.args(root))
@@ -458,7 +471,9 @@ fn execute(action: Action, ctx: &Ctx, worker: &Worker<'_>) -> Result<Option<Stri
                 .map_err(|e| AppError::new(crate::output::ErrorCode::Backend, e.to_string()))?;
             Some(format!("focused the loop's workspace {workspace_id}"))
         }
-        Action::Tick | Action::Start(_) | Action::Verify(_) | Action::Retry(_) => None,
+        Action::Tick | Action::Start(_) | Action::Verify(_) | Action::Retry(_) | Action::ExtraRound(_) => {
+            None
+        }
         // The app consumed these itself; none of them reaches the event loop.
         Action::Status(_)
         | Action::OpenAnswer(_)
@@ -616,6 +631,7 @@ fn event_loop(
                     Action::Start(id) => Some(BgKind::Start(id.clone())),
                     Action::Verify(id) => Some(BgKind::Verify(id.clone())),
                     Action::Retry(id) => Some(BgKind::Retry(id.clone())),
+                    Action::ExtraRound(id) => Some(BgKind::ExtraRound(id.clone())),
                     _ => None,
                 };
                 if action == Action::StartLoop {

@@ -115,6 +115,15 @@ pub const BINDINGS: &[Binding] = &[
         Slot::None,
     ),
     b(
+        "e",
+        "extra round",
+        HELP_EXTRA_ROUND,
+        Group::NeedsYou,
+        INBOX,
+        NORMAL,
+        Slot::None,
+    ),
+    b(
         "r",
         "reply",
         HELP_REPLY,
@@ -415,40 +424,53 @@ fn need_kind(need: &Need) -> &'static str {
 enum Part {
     Text(&'static str),
     /// A key and what it does.
-    Key(&'static str, &'static str),
+    Key(&'static str, String),
+}
+
+/// Whether `need` is a failed or blocked merge that `e` gives one more review round.
+fn offers(snap: &Snapshot, need: &Need) -> bool {
+    matches!(need.source, NeedSource::Merge(_)) && !need.is_parked() && snap.offers_extra_round(&need.issue)
 }
 
 /// What to do about `need` and the keys that do it (`Enter` only when there is a comment to open).
 fn hint_parts(snap: &Snapshot, need: &Need) -> Vec<Part> {
-    let enter = |label| need_comment(snap, need).map(|_| Part::Key("Enter", label));
+    let enter = |label: &str| need_comment(snap, need).map(|_| Part::Key("Enter", label.to_string()));
     let parts: Vec<Option<Part>> = match need.source {
         NeedSource::BlockedRun => vec![
             enter("full question").filter(|_| snap.open_dialogs.contains_key(&need.issue)),
             Some(Part::Text("asked in the worker pane")),
-            Some(Part::Key("a", "answer")),
+            Some(Part::Key("a", "answer".into())),
         ],
-        NeedSource::Question(_) => vec![enter("full question"), Some(Part::Key("a", "answer"))],
-        NeedSource::Permission(_) => vec![Some(Part::Key("a", "see it in full and answer"))],
+        NeedSource::Question(_) => vec![enter("full question"), Some(Part::Key("a", "answer".into()))],
+        NeedSource::Permission(_) => vec![Some(Part::Key("a", "see it in full and answer".into()))],
         NeedSource::Reply(_) => vec![
             enter("full comment"),
-            Some(Part::Key("a", "reply")),
+            Some(Part::Key("a", "reply".into())),
             Some(Part::Text("the worker goes on after it")),
         ],
         NeedSource::Run(RunState::Stalled) => vec![
             enter("full comment"),
-            Some(Part::Key("a", "answer")),
-            Some(Part::Key("r", "reply to the worker")),
+            Some(Part::Key("a", "answer".into())),
+            Some(Part::Key("r", "reply to the worker".into())),
         ],
         NeedSource::Run(RunState::OverBudget) => vec![
             enter("full comment"),
             Some(Part::Text("abort it in the Now view (1, then x)")),
-            Some(Part::Key("r", "reply to the worker")),
+            Some(Part::Key("r", "reply to the worker".into())),
         ],
         NeedSource::Merge(_) if need.is_parked() => vec![Some(Part::Text(PARKED_ADVICE))],
+        NeedSource::Merge(_) if offers(snap, need) => vec![
+            enter("full output"),
+            Some(Part::Key(
+                "e",
+                format!("extra round {}", snap.offered_round(&need.issue)),
+            )),
+            Some(Part::Key("r", "reply to the worker".into())),
+        ],
         NeedSource::Run(_) | NeedSource::Merge(_) => vec![
             enter("full output"),
-            Some(Part::Key("v", "verify again")),
-            Some(Part::Key("r", "reply to the worker")),
+            Some(Part::Key("v", "verify again".into())),
+            Some(Part::Key("r", "reply to the worker".into())),
         ],
     };
     parts.into_iter().flatten().collect()
@@ -832,6 +854,7 @@ pub fn handle_key(key: KeyEvent, snap: &Snapshot, state: &mut State) -> Action {
                 KeyCode::Char('a') => answer(snap, &row),
                 KeyCode::Char('v') => verify(snap, &row),
                 KeyCode::Char('r') => reply_input(row.issue().clone()),
+                KeyCode::Char('e') => snap.extra_round_action(row.issue()),
                 _ => Action::None,
             }
         }
@@ -888,6 +911,7 @@ fn answer(snap: &Snapshot, row: &Row) -> Action {
 /// runs the gates again). `klobuk run verify` refuses a worker that is still active, so those rows say so.
 fn verify(snap: &Snapshot, row: &Row) -> Action {
     match need_of(snap, row) {
+        Some(n) if offers(snap, n) => Action::Status(format!("{}: {}", n.issue, snap.rounds_step(&n.issue))),
         Some(n) if n.source == NeedSource::Run(RunState::Failed) => Action::Verify(n.issue.clone()),
         Some(n) if matches!(n.source, NeedSource::Merge(_)) && !n.is_parked() => {
             Action::Retry(n.issue.clone())

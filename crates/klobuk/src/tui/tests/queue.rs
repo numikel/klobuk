@@ -689,7 +689,7 @@ fn the_footer_and_the_help_page_list_the_queue_keys() {
         .find(|s| s.title == "QUEUE")
         .expect("a QUEUE heading");
     let keys: Vec<&str> = queue.items.iter().map(|(k, _)| *k).collect();
-    assert_eq!(keys, ["r", "v", "Enter", "l / h", "H", "o", "f"]);
+    assert_eq!(keys, ["r", "e", "v", "Enter", "l / h", "H", "o", "f"]);
 }
 
 #[test]

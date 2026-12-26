@@ -117,6 +117,8 @@ pub enum Action {
     Verify(IssueId),
     /// Re-queue the issue's failed or blocked merge item in the background (`klobuk merge retry <id>`).
     Retry(IssueId),
+    /// Give the issue one more review round in the background (`klobuk merge extra-round <id>`).
+    ExtraRound(IssueId),
     /// Load the comments and dependency status of an issue into `Snapshot::detail`.
     LoadDetail(IssueId),
     /// Start `klobuk serve --dispatch` in a Herdr workspace of its own.
@@ -156,7 +158,7 @@ impl Action {
     fn is_background(&self) -> bool {
         matches!(
             self,
-            Action::Tick | Action::Start(_) | Action::Verify(_) | Action::Retry(_)
+            Action::Tick | Action::Start(_) | Action::Verify(_) | Action::Retry(_) | Action::ExtraRound(_)
         )
     }
 }
