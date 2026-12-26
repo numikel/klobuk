@@ -263,6 +263,8 @@ struct RoundLimit {
     rounds: usize,
     /// The part above `[review] max_rounds`.
     extra: usize,
+    /// The grants this limit was counted from: a new one is written only while there are no more.
+    grants: usize,
 }
 
 impl std::fmt::Display for RoundLimit {
@@ -287,6 +289,7 @@ fn round_limit(ctx: &Ctx, id: &IssueId) -> Result<RoundLimit, AppError> {
     Ok(RoundLimit {
         rounds,
         extra: rounds - max,
+        grants: given.len(),
     })
 }
 
@@ -298,13 +301,14 @@ fn last_verdict_changes(ctx: &Ctx, id: &IssueId) -> Result<bool, AppError> {
     ))
 }
 
-/// The command that lets an item with used up rounds reach a reviewer again.
-fn more_rounds(ctx: &Ctx, id: &IssueId, rounds: usize) -> Result<String, AppError> {
-    Ok(if last_verdict_changes(ctx, id)? {
-        format!("`klobuk merge extra-round {id}`")
-    } else {
-        format!("`klobuk config set review.max_rounds {}`", rounds + 1)
-    })
+/// Raises `[review] max_rounds` by enough for one more reviewer after `rounds` of `changes`.
+fn raise_limit(rounds: usize) -> String {
+    format!("`klobuk config set review.max_rounds {}`", rounds + 1)
+}
+
+/// What a BLOCKER offers when the rounds are used up and there are findings to send back.
+fn extra_round_way(id: &IssueId) -> String {
+    format!("`klobuk merge extra-round {id}` (one more round, the findings go back to the worker)")
 }
 
 /// Refuses to retry an item that would need a reviewer when its review rounds are used up.
@@ -317,10 +321,7 @@ fn refuse_spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<(), AppError> {
     let more = if last_verdict_changes(ctx, id)? {
         format!("`klobuk merge extra-round {id}` gives one more and sends the findings back to the worker")
     } else {
-        format!(
-            "Allow one more with {}, then retry",
-            more_rounds(ctx, id, rounds)?
-        )
+        format!("Allow one more with {}, then retry", raise_limit(rounds))
     };
     Err(AppError::conflict(format!(
         "{id}: review rounds are used up ({rounds} ended in `changes`, [review] max_rounds is {limit}). {more}; \
@@ -339,11 +340,15 @@ fn spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<Option<usize>, AppError> 
     Ok(spent.then_some(rounds))
 }
 
-/// The command a BLOCKER ends with: the retry, after what it needs when the rounds are used up.
+/// The command a BLOCKER ends with: the retry, after a raised limit when the rounds are used up and
+/// no verdict asks for changes. After `changes` it is the extra round alone: that sends the worker
+/// back, whose next finish queues the item, and a retry meanwhile is refused.
 fn retry_step(ctx: &Ctx, item: &MergeItem) -> Result<String, AppError> {
-    let retry = format!("`klobuk merge retry {}`", item.issue_id);
+    let id = &item.issue_id;
+    let retry = format!("`klobuk merge retry {id}`");
     Ok(match spent_rounds(ctx, item)? {
-        Some(rounds) => format!("{}, then {retry}", more_rounds(ctx, &item.issue_id, rounds)?),
+        Some(_) if last_verdict_changes(ctx, id)? => extra_round_way(id),
+        Some(rounds) => format!("{}, then {retry}", raise_limit(rounds)),
         None => retry,
     })
 }
@@ -359,6 +364,20 @@ struct ExtraRound {
     /// Whether the worker got the findings.
     sent: bool,
     message: String,
+}
+
+/// Writes the grant of `round` to the history of the item's issue, unless another call granted one
+/// since `checked` was read; `false` then, and nothing is written.
+fn grant_round(ctx: &Ctx, item: &MergeItem, checked: RoundLimit, round: usize) -> Result<bool, AppError> {
+    let id = &item.issue_id;
+    let given = NewEvent {
+        kind: EXTRA_ROUND.into(),
+        issue_id: Some(id.clone()),
+        run_id: item.run_id.clone(),
+        actor: Some(LANE_HUMAN.into()),
+        payload: serde_json::json!({ "round": round, "max_rounds": ctx.config.review.max_rounds }),
+    };
+    Ok(ctx.store.append_nth_event(&given, checked.grants)?)
 }
 
 /// `klobuk merge extra-round <id>`: one more review round for one issue whose rounds are used up and
@@ -397,15 +416,7 @@ fn extra_round(ctx: &Ctx, id: &IssueId) -> Result<Rendered, AppError> {
         )));
     }
     let max = ctx.config.review.max_rounds;
-    let before = events_of(ctx, id, &[EXTRA_ROUND])?.len();
-    let given = NewEvent {
-        kind: EXTRA_ROUND.into(),
-        issue_id: Some(id.clone()),
-        run_id: item.run_id.clone(),
-        actor: Some(LANE_HUMAN.into()),
-        payload: serde_json::json!({ "round": rounds + 1, "max_rounds": max }),
-    };
-    if !ctx.store.append_nth_event(&given, before)? {
+    if !grant_round(ctx, &item, limit, rounds + 1)? {
         return Err(AppError::conflict(format!(
             "{id}: another call has just given the extra round"
         )));
@@ -2087,7 +2098,7 @@ fn enter_review(ctx: &Ctx, item: &MergeItem, run: &Option<Run>) -> Result<MergeI
             .set_status(&item.issue_id, Status::Blocked, LANE_ORCHESTRATOR);
         let id = &item.issue_id;
         let way = if last_verdict_changes(ctx, id)? {
-            format!("`klobuk merge extra-round {id}` (one more round, the findings go back to the worker)")
+            extra_round_way(id)
         } else {
             format!(
                 "fix the findings in the worktree, then {}",
@@ -2519,21 +2530,32 @@ fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<M
     if let Some(Err(e)) = told {
         unreachable = Some(e.message);
     }
+    let id = &item.issue_id;
+    let way = if spent_rounds(ctx, item)?.is_some() {
+        format!(
+            "Please decide: {}, or `klobuk merge skip {id}`.",
+            extra_round_way(id)
+        )
+    } else {
+        format!(
+            "Fix the findings in the worktree, then {}.",
+            retry_step(ctx, item)?
+        )
+    };
     comment(
         ctx,
         &item.issue_id,
         CommentType::Blocker,
         LANE_HUMAN,
         format!(
-            "{msg}\n\n{}Fix the findings in the worktree, then {}.",
+            "{msg}\n\n{}{way}",
             match (replied, &unreachable) {
                 (true, _) => "The running worker was sent the findings. ".to_string(),
                 (false, Some(why)) => {
                     format!("The worker could not be reached, so it was not sent the findings ({why}). ")
                 }
                 (false, None) => String::new(),
-            },
-            retry_step(ctx, item)?
+            }
         ),
     )?;
     Ok(updated)
@@ -3189,6 +3211,18 @@ fn integrate_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two presses at once: the one whose check of the limit is older than the other's grant.
+    #[test]
+    fn a_grant_checked_before_another_grant_is_not_written() {
+        let (_d, ctx, item) = queued_item(MergeState::Failed);
+        let id = &item.issue_id;
+        let checked = round_limit(&ctx, id).unwrap();
+        let other = round_limit(&ctx, id).unwrap();
+        assert!(grant_round(&ctx, &item, other, checked.rounds + 1).unwrap());
+        assert!(!grant_round(&ctx, &item, checked, checked.rounds + 1).unwrap());
+        assert_eq!(events_of(&ctx, id, &[EXTRA_ROUND]).unwrap().len(), 1);
+    }
 
     fn item(id: i64, state: MergeState) -> MergeItem {
         MergeItem {

@@ -1693,7 +1693,8 @@ fn the_round_that_reaches_max_rounds_asks_the_human_and_sends_nothing_to_the_wor
     assert_eq!(last.to_lane, "human");
     assert!(last.body.contains("round 2 finding"), "{}", last.body);
     assert!(
-        last.body.contains(&format!("klobuk merge retry {}", f.issue)),
+        last.body
+            .contains(&format!("klobuk merge extra-round {}", f.issue)),
         "{}",
         last.body
     );
@@ -5397,4 +5398,52 @@ fn an_extra_round_for_a_worker_that_still_runs_tells_to_wait_for_it() {
     assert!(message.contains("wait until it has finished"), "{message}");
     assert!(!message.contains("Fix them in"), "{message}");
     assert!(send_back_prompts(&f).is_empty());
+}
+
+/// The advice of a BLOCKER, followed as written with a worker that can be resumed: the extra round
+/// is all it takes, and nothing tells the owner to do the worker's fix or to retry under its feet.
+#[test]
+fn the_blocker_of_the_last_round_is_followed_by_the_extra_round_alone() {
+    let f = rounds_used_up();
+    let blocker = last_blocker(&f);
+    assert!(
+        blocker.contains(&format!("klobuk merge extra-round {}", f.issue)),
+        "{blocker}"
+    );
+    assert!(!blocker.contains("in the worktree"), "{blocker}");
+    assert!(!blocker.contains("klobuk merge retry"), "{blocker}");
+
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_eq!(res["sent"], true, "{res}");
+    finish_again(&f, "src/greet_test.rs", "// tested\n");
+    assert_eq!(store(&f).merge_queue().unwrap()[0].state, MergeState::Queued);
+}
+
+/// The same for a BLOCKER that is not about the findings: what it names first, then the extra round.
+#[test]
+fn another_blocker_with_used_up_rounds_ends_with_the_extra_round_alone() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    decide_as(&f, &rid, "changes:\n- src/greet.rs: hello() has no test");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    finish_again(&f, "src/lib.rs", "// fixed\n");
+    set_config(&f, "required = true", "required = true\nmax_rounds = 1");
+    let lib = f.repo.path().join("src/lib.rs");
+    let clean = std::fs::read_to_string(&lib).unwrap();
+    std::fs::write(&lib, "dirty\n").unwrap();
+
+    f.repo.ok(&["merge", "tick", "--once"]);
+    let blocker = last_blocker(&f);
+    assert!(blocker.contains("uncommitted changes"), "{blocker}");
+    assert!(
+        blocker.contains(&format!("klobuk merge extra-round {}", f.issue)),
+        "{blocker}"
+    );
+    assert!(!blocker.contains("klobuk merge retry"), "{blocker}");
+
+    std::fs::write(&lib, clean).unwrap();
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_eq!(res["sent"], true, "{res}");
+    finish_again(&f, "src/greet_test.rs", "// tested\n");
+    assert_eq!(store(&f).merge_queue().unwrap()[0].state, MergeState::Queued);
 }

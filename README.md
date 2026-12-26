@@ -995,8 +995,9 @@ refused inside a worker or reviewer session, from a worktree and from outside th
 the `e` of a TUI started there). It works only when the item is
 `failed` or `blocked`, the rounds are used up and the last verdict is `changes`, so two presses never
 give two rounds. The consent is kept in the history of the task, and the views count it, for example
-`round 3 of 2+1`. When the worker cannot be resumed, the round is kept and a BLOCKER tells you to fix
-the findings in the worktree, commit and `klobuk merge retry <id>`. After a newest verdict of
+`round 3 of 2+1`. When the findings cannot be sent, the round is kept and a BLOCKER says what to do:
+wait while the worker is still running, or, when it cannot be resumed, fix the findings in the
+worktree, commit and `klobuk merge retry <id>`. After a newest verdict of
 `approve` there are no findings to send back: there, raise the limit with
 `klobuk config set review.max_rounds <n>` and retry.
 

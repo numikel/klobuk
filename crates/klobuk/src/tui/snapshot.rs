@@ -394,11 +394,12 @@ impl Snapshot {
         format!("{round} of {max}+{}", (max + given + 1).max(round) - max)
     }
 
-    /// `round 4 of 3+1`, the round an issue with an extra one is at; `None` without one.
+    /// `round 4 of 3+1`, the round an issue with an extra one is at; `None` without one, and once
+    /// its rounds have all ended in `changes`.
     pub fn given_round(&self, id: &IssueId) -> Option<String> {
-        let (_, extra) = self.round_limit(id);
+        let (limit, extra) = self.round_limit(id);
         let round = self.changes_rounds.get(id).copied().unwrap_or(0) + 1;
-        (extra > 0).then(|| format!("round {round} of {}+{extra}", self.review_max_rounds))
+        (extra > 0 && round <= limit).then(|| format!("round {round} of {}+{extra}", self.review_max_rounds))
     }
 
     /// What `e` does on a failed or blocked item of `id`: asks before the round is given.

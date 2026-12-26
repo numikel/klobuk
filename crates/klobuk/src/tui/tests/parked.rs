@@ -356,3 +356,27 @@ fn the_log_tells_of_the_given_round() {
     assert!(t.contains("one extra review round given by you"), "{t}");
     assert!(t.contains("round 3"), "{t}");
 }
+
+/// The extra round ended in `changes` too: there is no round 4 of 2+1 to speak of.
+#[test]
+fn the_queue_counts_no_round_past_the_limit() {
+    let given = event(
+        9,
+        "merge.extra_round",
+        serde_json::json!({ "round": 3, "max_rounds": 2 }),
+    );
+    let mut fixing = spent_after_changes();
+    fixing.events.insert(0, given);
+    fixing.changes_rounds.insert(id("asf-2"), 3);
+    let mut queued = fixing.clone();
+    let run = run_at("asf-2", RunState::Working, "2026-11-06T11:00:00Z");
+    fixing.runs.push(run.clone());
+    fixing.all_runs.push(run);
+    queued.queue[0].state = MergeState::Queued;
+    queued.queue[0].last_error = None;
+    for mut s in [fixing, queued] {
+        s.derive();
+        let t = narrow(s, View::Queue);
+        assert!(!t.contains("of 2+1"), "{t}");
+    }
+}

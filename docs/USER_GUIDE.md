@@ -1217,8 +1217,13 @@ The same from the terminal, in the folder of the project:
 klobuk merge extra-round tet-4
 ```
 
-If Klobuk says that the round is kept but the findings were not sent, the agent's window is gone.
-Fix the findings in `.worktrees/tet-4`, commit there and type `klobuk merge retry tet-4`.
+If Klobuk says that the round is kept but the findings were not sent, do what the rest of the
+message says. You do not get the round a second time, and you do not lose it:
+
+- **The agent is still working.** Wait until it has finished, and do not edit its folder meanwhile. If
+  the task is then still failed, type `klobuk merge retry tet-4`.
+- **The agent cannot be reached.** Fix the findings in `.worktrees/tet-4`, commit there and type
+  `klobuk merge retry tet-4`.
 
 > **Warning:** do not retry the merge before the findings are fixed: not with `klobuk merge retry`,
 > not with `r` in the Queue view, not with `r` on the merge row in the Now view and not with `v` in
