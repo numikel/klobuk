@@ -106,6 +106,9 @@ pub trait IssueStore: Send + Sync {
 
     fn append_event(&self, e: &NewEvent) -> Result<u64, StoreError>;
     fn events_since(&self, seq: u64, limit: usize) -> Result<Vec<Event>, StoreError>;
+    /// Appends `e` only while its issue has exactly `before` events of its kind: check and write are
+    /// one transaction, so of two callers that read the same history one gets `false`.
+    fn append_nth_event(&self, e: &NewEvent, before: usize) -> Result<bool, StoreError>;
     /// The newest event of `kind` that belongs to run `run_id`, if there is one.
     fn last_run_event(&self, run_id: &str, kind: &str) -> Result<Option<Event>, StoreError>;
 

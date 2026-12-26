@@ -546,7 +546,7 @@ fn a_dirty_factory_file_with_a_quoted_name_parks_once_and_moves_nothing() {
 
 /// The limit can be lowered below the rounds already used: the advice must still be enough.
 #[test]
-fn the_blocker_at_the_round_limit_names_a_limit_that_lets_the_retry_through() {
+fn the_blocker_at_the_round_limit_names_a_command_that_lets_the_retry_through() {
     let f = reviewing();
     let rid = review_id(&f);
     lose_the_worker(&f);
@@ -563,9 +563,15 @@ fn the_blocker_at_the_round_limit_names_a_limit_that_lets_the_retry_through() {
     f.repo.ok(&["merge", "tick", "--once"]);
     let blocker = last_blocker(&f);
     assert!(
-        blocker.contains("klobuk config set review.max_rounds 3"),
+        blocker.contains(&format!("klobuk merge extra-round {}", f.issue)),
         "{blocker}"
     );
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert!(
+        res["message"].as_str().unwrap().contains("round 3 of 1+2"),
+        "{res}"
+    );
+    f.repo.ok(&["merge", "retry", &f.issue]);
 }
 
 #[test]
@@ -577,11 +583,9 @@ fn retry_with_used_up_review_rounds_is_refused_before_any_gate() {
     decide_as(&f, &rid, "changes:\n- no test");
     f.repo.ok(&["merge", "tick", "--once"]);
     let blocker = last_blocker(&f);
-    let raise = blocker.find("klobuk config set review.max_rounds 2");
-    assert!(
-        raise.is_some() && raise < blocker.find("klobuk merge retry"),
-        "{blocker}"
-    );
+    let extra = format!("klobuk merge extra-round {}", f.issue);
+    assert!(blocker.contains(&extra), "{blocker}");
+    assert!(!blocker.contains("config set review.max_rounds"), "{blocker}");
     let validations = store(&f)
         .validations(Some(&f.issue.parse().unwrap()))
         .unwrap()
@@ -589,10 +593,7 @@ fn retry_with_used_up_review_rounds_is_refused_before_any_gate() {
 
     let (code, ecode, message) = f.repo.err(&["merge", "retry", &f.issue]);
     assert_eq!((code, ecode.as_str()), (3, "conflict"), "{message}");
-    assert!(
-        message.contains("klobuk config set review.max_rounds 2"),
-        "{message}"
-    );
+    assert!(message.contains(&extra), "{message}");
     assert_eq!(store(&f).merge_queue().unwrap()[0].state, MergeState::Failed);
     assert_eq!(f.repo.ok(&["merge", "tick", "--once"])["processed"], 0);
     assert_eq!(
@@ -5210,4 +5211,175 @@ fn verification_runs_every_gate_when_the_changed_files_cannot_be_listed() {
         "{detail}"
     );
     assert_eq!(web_runs(&logs), (1, 1), "every gate ran");
+}
+
+// ---- `klobuk merge extra-round`: one more review round for one task -------------------------------
+
+/// An item whose only review round (`[review] max_rounds = 1`) ended in `changes`: the worker is
+/// still in its pane, nothing was sent to it and a BLOCKER waits for the owner.
+fn rounds_used_up() -> F {
+    let f = reviewing();
+    let rid = review_id(&f);
+    set_config(&f, "required = true", "required = true\nmax_rounds = 1");
+    decide_as(&f, &rid, "changes:\n- src/greet.rs: hello() has no test");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "failed", "{res}");
+    assert!(send_back_prompts(&f).is_empty());
+    f
+}
+
+fn config_text(f: &F) -> String {
+    std::fs::read_to_string(f.repo.path().join(".factory/config.toml")).unwrap()
+}
+
+/// What a refused `extra-round` must leave behind: no consent, no prompt, the item as it was.
+fn assert_refused(f: &F, part: &str) {
+    let given = events_of(f, "merge.extra_round").len();
+    let prompts = send_back_prompts(f).len();
+    let comments = comment_count(f);
+    let state = store(f).merge_queue().unwrap()[0].state;
+    let (code, ecode, message) = f.repo.err(&["merge", "extra-round", &f.issue]);
+    assert_eq!((code, ecode.as_str()), (3, "conflict"), "{message}");
+    assert!(message.contains(part), "{message}");
+    assert_eq!(events_of(f, "merge.extra_round").len(), given);
+    assert_eq!(send_back_prompts(f).len(), prompts);
+    assert_eq!(comment_count(f), comments);
+    assert_eq!(store(f).merge_queue().unwrap()[0].state, state);
+}
+
+#[test]
+fn an_extra_round_sends_the_worker_back_with_the_last_findings_and_leaves_the_config() {
+    let f = rounds_used_up();
+    let config = config_text(&f);
+
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_eq!(res["sent"], true, "{res}");
+    assert_eq!(
+        (&res["round"], &res["max_rounds"], &res["extra"]),
+        (&2.into(), &1.into(), &1.into())
+    );
+    assert!(
+        res["message"].as_str().unwrap().contains("round 2 of 1+1"),
+        "{res}"
+    );
+    assert_eq!(config_text(&f), config, "the config does not change");
+
+    let text = std::fs::read_to_string(review_file(&f, 1)).expect("review-1.md is written");
+    assert!(text.contains("- src/greet.rs: hello() has no test"), "{text}");
+    assert!(
+        text.contains("review round 1 of 2"),
+        "counts the extra round:\n{text}"
+    );
+    assert_eq!(send_back_prompts(&f).len(), 1);
+    assert_eq!(status_of(&f, &f.issue), "in-progress");
+    assert_eq!(worker_run(&f).state, RunState::Working);
+
+    // the consent is in the history of the issue
+    let given = events_of(&f, "merge.extra_round");
+    assert_eq!(given.len(), 1, "{given:?}");
+    assert_eq!(given[0].actor.as_deref(), Some("human"));
+    assert!(
+        comments_of(&f, CommentType::Status)
+            .iter()
+            .any(|c| c.author == "human" && c.body.contains("one extra review round")),
+        "{:?}",
+        comments_of(&f, CommentType::Status)
+    );
+}
+
+#[test]
+fn a_second_extra_round_before_the_first_is_used_is_refused_and_the_next_is_given_after_it() {
+    let f = rounds_used_up();
+    f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_refused(&f, "1 of 1+1 review rounds");
+
+    // the extra round is used: the fix, a second reviewer, `changes` again
+    finish_again(&f, "src/greet_test.rs", "// covers hello()\n");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    decide_as(&f, &review_id(&f), "changes:\n- round 2 finding");
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "failed", "{res}");
+    assert_eq!(send_back_prompts(&f).len(), 1, "the limit of this task is 2 now");
+    assert!(last_blocker(&f).contains(&format!("klobuk merge extra-round {}", f.issue)));
+
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_eq!((&res["round"], &res["extra"]), (&3.into(), &2.into()), "{res}");
+    assert!(
+        res["message"].as_str().unwrap().contains("round 3 of 1+2"),
+        "{res}"
+    );
+}
+
+#[test]
+fn an_extra_round_is_refused_while_rounds_are_left() {
+    let f = reviewing();
+    let rid = review_id(&f);
+    lose_the_worker(&f);
+    assert_refused(&f, "no failed or blocked merge item");
+    decide_as(&f, &rid, "changes:\n- no test");
+    f.repo.ok(&["merge", "tick", "--once"]);
+    assert_refused(&f, "1 of 2 review rounds");
+}
+
+#[test]
+fn an_extra_round_is_refused_when_the_last_verdict_is_not_changes() {
+    let f = rounds_used_up();
+    let rid = reviews_of(&f, &f.issue).pop().unwrap().id.to_string();
+    decide_as(&f, &rid, "approve");
+    assert_refused(&f, "did not ask for changes");
+}
+
+#[test]
+fn a_worker_or_reviewer_session_cannot_give_an_extra_round() {
+    let f = rounds_used_up();
+    let args = |lane: &'static str| ["--lane", lane, "merge", "extra-round", f.issue.as_str(), "--json"];
+    let run_id = worker_run(&f).id;
+    let worktree = f.repo.path().join(".worktrees").join(&f.issue);
+    let mut tries: Vec<(&str, std::process::Command)> = Vec::new();
+    let mut in_run = f.repo.klobuk();
+    in_run.env("KLOBUK_RUN", &run_id).args(args("human"));
+    tries.push(("KLOBUK_RUN", in_run));
+    let mut in_lane = f.repo.klobuk();
+    in_lane.env("KLOBUK_ISSUE", "asf-9").args(args("human"));
+    tries.push(("KLOBUK_ISSUE", in_lane));
+    let mut in_worktree = f.repo.klobuk_in(&worktree);
+    in_worktree.args(args("human"));
+    tries.push(("a worktree", in_worktree));
+    let mut as_reviewer = f.repo.klobuk();
+    as_reviewer.args(args("asf-9"));
+    tries.push(("a reviewer's lane", as_reviewer));
+    for (name, mut command) in tries {
+        let out = command.output().unwrap();
+        assert!(!out.status.success(), "{name} must be refused");
+    }
+    assert!(events_of(&f, "merge.extra_round").is_empty());
+    assert!(send_back_prompts(&f).is_empty());
+}
+
+#[test]
+fn an_extra_round_is_kept_when_the_worker_cannot_be_resumed() {
+    let f = rounds_used_up();
+    lose_the_worker(&f);
+
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_eq!(res["sent"], false, "{res}");
+    let message = res["message"].as_str().unwrap();
+    assert!(message.contains("round 2 of 1+1"), "{message}");
+    assert!(message.contains("kept"), "{message}");
+    assert!(
+        message.contains(&format!("klobuk merge retry {}", f.issue)),
+        "{message}"
+    );
+    let blocker = last_blocker(&f);
+    assert!(blocker.contains("kept"), "{blocker}");
+    assert_eq!(status_of(&f, &f.issue), "blocked");
+    // every command is a new process: the grant outlives the loop and is not given twice
+    assert_refused(&f, "1 of 1+1 review rounds");
+
+    // the advice works: the round that was given takes the retry to a reviewer
+    f.repo.ok(&["merge", "retry", &f.issue]);
+    let res = f.repo.ok(&["merge", "tick", "--once"]);
+    assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
+    assert_eq!(events_of(&f, "merge.extra_round").len(), 1);
 }

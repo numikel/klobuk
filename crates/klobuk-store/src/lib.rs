@@ -885,6 +885,23 @@ impl IssueStore for SqliteStore {
         self.with_tx(|tx| append_event_tx(tx, e))
     }
 
+    fn append_nth_event(&self, e: &NewEvent, before: usize) -> Result<bool, StoreError> {
+        self.with_tx(|tx| {
+            let held: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE kind = ?1 AND issue_id IS ?2",
+                    params![e.kind, e.issue_id.as_ref().map(|i| i.as_str())],
+                    |r| r.get(0),
+                )
+                .map_err(backend)?;
+            if held != before as i64 {
+                return Ok(false);
+            }
+            append_event_tx(tx, e)?;
+            Ok(true)
+        })
+    }
+
     fn events_since(&self, seq: u64, limit: usize) -> Result<Vec<Event>, StoreError> {
         self.read(|c| row::events_since(c, seq, limit))
     }

@@ -354,7 +354,7 @@ fn list_permissions(ctx: &Ctx) -> Result<Rendered, AppError> {
 
 /// Whether the current directory is inside the repository and outside its worktrees directory, both
 /// resolved on disk. A directory that cannot be resolved is a no.
-fn in_the_owners_place(ctx: &Ctx) -> bool {
+pub(super) fn in_the_owners_place(ctx: &Ctx) -> bool {
     let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
     let worktrees = ctx.root.join(&ctx.config.repo.worktrees_dir);
     let cwd = std::env::current_dir().ok().and_then(|d| real(&d));

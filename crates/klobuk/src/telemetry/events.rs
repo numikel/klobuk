@@ -36,6 +36,7 @@ pub(super) const ALLOWED: &[(&str, Level, &[&str])] = &[
     ("merge.clean_refused", Warn, &["kind"]),
     ("merge.cleaned", Info, &["kind"]),
     ("merge.enqueued", Info, &["merge_id", "branch"]),
+    ("merge.extra_round", Info, &["round", "max_rounds"]),
     ("merge.gate_rerun", Info, &["merge_id", "attempt", "head", "gate", "reason", "limit_s"]),
     ("merge.gate_rerun_foreign", Info, &["gate", "branch"]),
     ("merge.gates_reused", Info, &["merge_id", "attempt", "head", "gates"]),

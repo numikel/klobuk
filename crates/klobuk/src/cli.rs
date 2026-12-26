@@ -410,6 +410,9 @@ pub enum MergeCmd {
     },
     /// Re-queue a failed or blocked item.
     Retry { id: IssueId },
+    /// Give one issue one more review round and send its worker back with the last findings. The
+    /// owner's alone; `[review] max_rounds` stays as it is.
+    ExtraRound { id: IssueId },
     /// Drop a pending item (the issue can be enqueued again later).
     Skip { id: IssueId },
     /// Every recorded validation of an issue (worker verification, queue gates, main gates), newest first.

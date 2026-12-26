@@ -58,6 +58,10 @@ const REVIEW_HELD: &str = "merge.review_held";
 /// longer count towards `REVIEW_START_ATTEMPTS`.
 const MERGE_RETRIED: &str = "merge.retried";
 
+/// Event `klobuk merge extra-round` appends: the owner gave one issue one more review round. Its
+/// payload has the `round` that was given and `[review] max_rounds` at that moment.
+pub const EXTRA_ROUND: &str = "merge.extra_round";
+
 /// Failed reviewer starts in a row after which the item fails instead of going back to the queue.
 const REVIEW_START_ATTEMPTS: usize = 2;
 
@@ -219,6 +223,7 @@ pub fn run(cli: &Cli, cmd: &MergeCmd) -> Result<Rendered, AppError> {
             }
             Rendered::new(&updated, format!("#{} {} re-queued", updated.id, id))
         }
+        MergeCmd::ExtraRound { id } => extra_round(&ctx, id),
         MergeCmd::History { id } => {
             if ctx.store.get_issue(id)?.is_none() {
                 return Err(AppError::not_found(format!("issue {id} not found")));
@@ -251,41 +256,200 @@ pub fn run(cli: &Cli, cmd: &MergeCmd) -> Result<Rendered, AppError> {
     }
 }
 
-/// Refuses to retry an item that would need a reviewer when `[review] max_rounds` is used up.
+/// How many `changes` verdicts `id` may have before the owner decides: `[review] max_rounds` and the
+/// extra rounds the owner gave this issue.
+#[derive(Clone, Copy)]
+struct RoundLimit {
+    rounds: usize,
+    /// The part above `[review] max_rounds`.
+    extra: usize,
+}
+
+impl std::fmt::Display for RoundLimit {
+    /// `3`, or `3+1` with an extra round.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.extra {
+            0 => write!(f, "{}", self.rounds),
+            extra => write!(f, "{}+{extra}", self.rounds - extra),
+        }
+    }
+}
+
+fn round_limit(ctx: &Ctx, id: &IssueId) -> Result<RoundLimit, AppError> {
+    let max = ctx.config.review.max_rounds as usize;
+    let given = events_of(ctx, id, &[EXTRA_ROUND])?;
+    // a limit lowered below the rounds already used: the round that was given still stands
+    let last = given
+        .last()
+        .and_then(|e| e.payload["round"].as_u64())
+        .unwrap_or(0) as usize;
+    let rounds = (max + given.len()).max(last);
+    Ok(RoundLimit {
+        rounds,
+        extra: rounds - max,
+    })
+}
+
+/// Whether the newest verdict on `id` asked for changes, as `merge extra-round` needs.
+fn last_verdict_changes(ctx: &Ctx, id: &IssueId) -> Result<bool, AppError> {
+    Ok(matches!(
+        verdicts(ctx, id)?.last(),
+        Some((_, Verdict::Changes(_)))
+    ))
+}
+
+/// The command that lets an item with used up rounds reach a reviewer again.
+fn more_rounds(ctx: &Ctx, id: &IssueId, rounds: usize) -> Result<String, AppError> {
+    Ok(if last_verdict_changes(ctx, id)? {
+        format!("`klobuk merge extra-round {id}`")
+    } else {
+        format!("`klobuk config set review.max_rounds {}`", rounds + 1)
+    })
+}
+
+/// Refuses to retry an item that would need a reviewer when its review rounds are used up.
 fn refuse_spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<(), AppError> {
     let id = &item.issue_id;
     let Some(rounds) = spent_rounds(ctx, item)? else {
         return Ok(());
     };
-    let max = ctx.config.review.max_rounds;
+    let limit = round_limit(ctx, id)?;
+    let more = if last_verdict_changes(ctx, id)? {
+        format!("`klobuk merge extra-round {id}` gives one more and sends the findings back to the worker")
+    } else {
+        format!(
+            "Allow one more with {}, then retry",
+            more_rounds(ctx, id, rounds)?
+        )
+    };
     Err(AppError::conflict(format!(
-        "{id}: review rounds are used up ({rounds} ended in `changes`, [review] max_rounds is {max}). Allow one \
-         more with `klobuk config set review.max_rounds {}`, then retry; or `klobuk merge skip {id}`",
-        rounds + 1
+        "{id}: review rounds are used up ({rounds} ended in `changes`, [review] max_rounds is {limit}). {more}; \
+         or `klobuk merge skip {id}`"
     )))
 }
 
-/// The `changes` rounds of an item that needs a reviewer and has `[review] max_rounds` used up.
+/// The `changes` rounds of an item that needs a reviewer and has its review rounds used up.
 fn spent_rounds(ctx: &Ctx, item: &MergeItem) -> Result<Option<usize>, AppError> {
     let id = &item.issue_id;
     if !review_wanted(ctx, id)? {
         return Ok(None);
     }
     let rounds = changes_rounds(ctx, id)?;
-    let spent = rounds >= ctx.config.review.max_rounds as usize && approved_patch(ctx, item)?.is_none();
+    let spent = rounds >= round_limit(ctx, id)?.rounds && approved_patch(ctx, item)?.is_none();
     Ok(spent.then_some(rounds))
 }
 
-/// The command a BLOCKER ends with: the retry, after the raise it needs when the rounds are used up.
+/// The command a BLOCKER ends with: the retry, after what it needs when the rounds are used up.
 fn retry_step(ctx: &Ctx, item: &MergeItem) -> Result<String, AppError> {
     let retry = format!("`klobuk merge retry {}`", item.issue_id);
     Ok(match spent_rounds(ctx, item)? {
-        Some(rounds) => format!(
-            "`klobuk config set review.max_rounds {}`, then {retry}",
-            rounds + 1
-        ),
+        Some(rounds) => format!("{}, then {retry}", more_rounds(ctx, &item.issue_id, rounds)?),
         None => retry,
     })
+}
+
+#[derive(Serialize)]
+struct ExtraRound {
+    issue_id: IssueId,
+    /// The review round that was given.
+    round: usize,
+    max_rounds: u32,
+    /// Extra rounds of this issue, this one included.
+    extra: usize,
+    /// Whether the worker got the findings.
+    sent: bool,
+    message: String,
+}
+
+/// `klobuk merge extra-round <id>`: one more review round for one issue whose rounds are used up and
+/// whose last verdict is `changes`, and the findings back to its worker at once. Like `run permit` it
+/// is taken only from the repository outside its worktrees. A worker that cannot be reached leaves
+/// the round given: nothing is sent twice and nothing is taken back.
+fn extra_round(ctx: &Ctx, id: &IssueId) -> Result<Rendered, AppError> {
+    if !matches!(ctx.lane.as_str(), LANE_HUMAN | LANE_ORCHESTRATOR) || !super::run::in_the_owners_place(ctx) {
+        return Err(AppError::forbidden(format!(
+            "an extra review round is the owner's to give, from the repository and outside its \
+             worktrees directory; this call is elsewhere or speaks as `{}`",
+            ctx.lane
+        )));
+    }
+    let item = find(ctx, id)?;
+    if !matches!(item.state, MergeState::Failed | MergeState::Blocked) {
+        return Err(AppError::conflict(format!(
+            "{id} has no failed or blocked merge item (#{} is {}); nothing waits for another round",
+            item.id, item.state
+        )));
+    }
+    if !review_wanted(ctx, id)? {
+        return Err(AppError::conflict(format!("no review is asked for {id}")));
+    }
+    let Some((_, Verdict::Changes(findings))) = verdicts(ctx, id)?.pop() else {
+        return Err(AppError::conflict(format!(
+            "the last review of {id} did not ask for changes, so there are no findings to send back"
+        )));
+    };
+    let rounds = changes_rounds(ctx, id)?;
+    let limit = round_limit(ctx, id)?;
+    if rounds < limit.rounds {
+        return Err(AppError::conflict(format!(
+            "{id}: review rounds are not used up: {rounds} of {limit} review rounds ended in `changes`. \
+             After a fix, `klobuk merge retry {id}` takes it to the next one"
+        )));
+    }
+    let max = ctx.config.review.max_rounds;
+    let before = events_of(ctx, id, &[EXTRA_ROUND])?.len();
+    let given = NewEvent {
+        kind: EXTRA_ROUND.into(),
+        issue_id: Some(id.clone()),
+        run_id: item.run_id.clone(),
+        actor: Some(LANE_HUMAN.into()),
+        payload: serde_json::json!({ "round": rounds + 1, "max_rounds": max }),
+    };
+    if !ctx.store.append_nth_event(&given, before)? {
+        return Err(AppError::conflict(format!(
+            "{id}: another call has just given the extra round"
+        )));
+    }
+    let limit = round_limit(ctx, id)?;
+    let given = format!("round {} of {limit}", rounds + 1);
+    ctx.store.add_comment(&NewComment {
+        issue_id: id.clone(),
+        author: LANE_HUMAN.to_string(),
+        kind: CommentType::Status,
+        to_lane: LANE_ALL.to_string(),
+        body: format!("one extra review round for this task: {given}"),
+        reply_to: None,
+    })?;
+    let list = bullets(&findings);
+    let msg = format!("review asks for changes on {}:\n{list}", item.branch);
+    let running = ctx.store.runs(Some(id), true)?.pop().is_some();
+    let sent = if running {
+        Err("its worker is still running".to_string())
+    } else {
+        // the grant is written: whatever fails from here on is reported and costs no round
+        send_back(ctx, &item, &list, rounds, &msg).unwrap_or_else(|e| Err(e.message))
+    };
+    let message = match &sent {
+        Ok(_) => format!("{id}: {given}; the findings of round {rounds} were sent to the worker"),
+        Err(why) => {
+            let worktree = format!("{}/{id}", ctx.config.repo.worktrees_dir);
+            let message = format!(
+                "{id}: {given} is kept, but the findings were not sent ({why}). Fix them in {worktree}, \
+                 commit, then `klobuk merge retry {id}`"
+            );
+            comment(ctx, id, CommentType::Blocker, LANE_HUMAN, message.clone())?;
+            message
+        }
+    };
+    let result = ExtraRound {
+        issue_id: id.clone(),
+        round: rounds + 1,
+        max_rounds: max,
+        extra: limit.extra,
+        sent: sent.is_ok(),
+        message: message.clone(),
+    };
+    Rendered::new(&result, message)
 }
 
 /// Processes queued items in FIFO order (`once` = at most one), looking at every item waiting for
@@ -1833,7 +1997,7 @@ fn waits_for_reviewer(ctx: &Ctx, item: &MergeItem) -> Result<bool, AppError> {
     if super::run::active_run_counts(ctx)?.reviewers < limit && ctx.may_start_session()? {
         return Ok(false);
     }
-    if changes_rounds(ctx, &item.issue_id)? >= ctx.config.review.max_rounds as usize {
+    if changes_rounds(ctx, &item.issue_id)? >= round_limit(ctx, &item.issue_id)?.rounds {
         return Ok(false); // `enter_review` asks the human; no reviewer is needed for that
     }
     Ok(approved_patch(ctx, item)?.is_none())
@@ -1906,29 +2070,31 @@ fn enter_review(ctx: &Ctx, item: &MergeItem, run: &Option<Run>) -> Result<MergeI
             None,
         );
     };
-    let max = ctx.config.review.max_rounds as usize;
+    let limit = round_limit(ctx, &issue.id)?;
     let rounds = changes_rounds(ctx, &issue.id)?;
-    if rounds >= max {
+    if rounds >= limit.rounds {
         let msg = format!(
-            "{rounds} review round(s) ended in `changes` and [review] max_rounds is {max}; no further reviewer is started"
+            "{rounds} review round(s) ended in `changes` and [review] max_rounds is {limit}; no further reviewer is started"
         );
         let updated = fail(ctx, item, MergeState::Blocked, msg.clone(), None)?;
         let _ = ctx
             .store
             .set_status(&item.issue_id, Status::Blocked, LANE_ORCHESTRATOR);
+        let id = &item.issue_id;
+        let way = if last_verdict_changes(ctx, id)? {
+            format!("`klobuk merge extra-round {id}` (one more round, the findings go back to the worker)")
+        } else {
+            format!(
+                "fix the findings in the worktree, then {}",
+                retry_step(ctx, item)?
+            )
+        };
         comment(
             ctx,
-            &item.issue_id,
+            id,
             CommentType::Blocker,
             LANE_HUMAN,
-            format!(
-                "{msg}.\n\nPlease decide: fix the findings in the worktree and raise `review.max_rounds` \
-                 (`klobuk config set review.max_rounds {}`) before `klobuk merge retry {}`, or merge by hand, or \
-                 `klobuk merge skip {}`.",
-                rounds + 1,
-                item.issue_id,
-                item.issue_id
-            ),
+            format!("{msg}.\n\nPlease decide: {way}, or merge by hand, or `klobuk merge skip {id}`."),
         )?;
         return Ok(updated);
     }
@@ -2200,7 +2366,7 @@ pub(crate) fn review_prompt(id: &IssueId, round: usize, file_rel: &str, self_tes
 pub(crate) fn review_file_text(ctx: &Ctx, id: &IssueId, round: usize, list: &str) -> String {
     let klobuk = klobuk_cmd();
     let report = format!("{FACTORY_DIR}/{RUNS_DIR}/{id}/report.md");
-    let max = ctx.config.review.max_rounds;
+    let max = round_limit(ctx, id).map_or(ctx.config.review.max_rounds as usize, |l| l.rounds);
     // a finding must not end the block it stands in
     let list = list.replace("</findings>", "<\\/findings>");
     let decisions = decisions_of(ctx, id);
@@ -2325,7 +2491,7 @@ fn request_changes(ctx: &Ctx, item: &MergeItem, findings: &[String]) -> Result<M
         .is_some();
     let round = changes_rounds(ctx, &item.issue_id)?;
     let mut unreachable = None;
-    if !alive && round < ctx.config.review.max_rounds as usize {
+    if !alive && round < round_limit(ctx, &item.issue_id)?.rounds {
         match send_back(ctx, item, &list, round, &msg)? {
             Ok(updated) => return Ok(updated),
             Err(reason) => unreachable = Some(reason),
