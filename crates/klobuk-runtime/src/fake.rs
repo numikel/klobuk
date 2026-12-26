@@ -51,6 +51,14 @@ use klobuk_core::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// Herdr starts PowerShell with a script of its own that wraps the prompt.
+const IDLE_SHELL: [&str; 4] = [
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    "-NoExit",
+    "-Command",
+    "if ($null -eq $global:__HerdrOriginalPrompt) { $global:__HerdrOriginalPrompt = $function:prompt }",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogEntry {
     pub op: String,
@@ -590,7 +598,8 @@ impl AgentRuntime for FakeRuntime {
             let Some(a) = st.agents.values().find(|a| a.pane_id == h.pane_id) else {
                 // a pane without an agent holds its shell; a closed one is not there at all
                 return if st.workspaces.values().any(|p| *p == h.pane_id) {
-                    let shell = || vec!["pwsh".to_string()];
+                    // the argv Herdr 0.9.5 reports for an idle pane on Windows
+                    let shell = || IDLE_SHELL.map(str::to_string).to_vec();
                     Ok(vec![st.foreground.get(&h.pane_id).cloned().unwrap_or_else(shell)])
                 } else {
                     Err(RuntimeError::NotFound(format!("pane {} not found", h.pane_id)))

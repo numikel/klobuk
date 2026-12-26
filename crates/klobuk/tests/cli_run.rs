@@ -4737,3 +4737,24 @@ fn a_cut_off_start_closes_only_its_own_workspaces_that_run_nothing_but_a_shell()
         .collect();
     assert_eq!(left, [busy.workspace_id, script.workspace_id]);
 }
+
+#[test]
+fn a_cut_off_start_whose_agent_is_up_waits_until_its_session_can_be_closed() {
+    let f = setup();
+    long_start_window(&f);
+    drop(Starter::spawn(&f, &["run", "start", &f.issue], 1));
+    fake(&f)
+        .script(serde_json::json!({ "close_workspace": [{ "error": "no answer" }] }))
+        .unwrap();
+
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(active_run(&f).state, RunState::Starting, "its claude still runs");
+    assert_eq!(status(&f, &f.issue), Status::InProgress);
+    assert_eq!(store(&f).active_claims().unwrap().len(), 1);
+    assert_eq!(fake(&f).open_workspaces().len(), 1);
+
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(active_run(&f).state, RunState::Failed);
+    assert_eq!(status(&f, &f.issue), Status::Ready);
+    assert!(fake(&f).open_workspaces().is_empty());
+}

@@ -20,7 +20,11 @@ pub(crate) const START_CUT_OFF: &str = "start.cut_off";
 
 pub(crate) const CUT_OFF_EARLY: &str = "a start was cut off before it had a run; the issue is free again";
 
-/// Whether the pane runs a shell and nothing else: no program, and no script or command of the shell.
+/// How the script begins that Herdr 0.9.5 starts an idle PowerShell pane with, to wrap its prompt.
+const HERDR_PROMPT: &str = "if ($null -eq $global:__HerdrOriginalPrompt)";
+
+/// Whether the pane runs a shell and nothing else: no program, and no script or command of the shell
+/// but the one Herdr puts there itself.
 /// A runtime that names no process says nothing, so that is no.
 fn only_a_shell(lines: &[Vec<String>]) -> bool {
     const SHELLS: [&str; 8] = ["pwsh", "powershell", "cmd", "bash", "zsh", "sh", "fish", "nu"];
@@ -30,7 +34,16 @@ fn only_a_shell(lines: &[Vec<String>]) -> bool {
         let name = program.as_deref().and_then(|p| p.rsplit('/').next());
         // a login shell is named `-bash`
         let name = name.map(|n| n.trim_start_matches('-').trim_end_matches(".exe"));
-        name.is_some_and(|n| SHELLS.contains(&n)) && args.all(|a| a.starts_with('-'))
+        let Some(name) = name.filter(|n| SHELLS.contains(n)) else {
+            return false;
+        };
+        let args: Vec<&str> = args.map(String::as_str).collect();
+        match args[..] {
+            ["-NoExit", "-Command", script] if matches!(name, "pwsh" | "powershell") => {
+                script.starts_with(HERDR_PROMPT)
+            }
+            _ => args.iter().all(|a| a.starts_with('-')),
+        }
     };
     !lines.is_empty() && lines.iter().all(shell)
 }
@@ -83,9 +96,9 @@ impl Worker<'_> {
     }
 
     /// Closes what the start of `run` opened and left to a shell, its ids recorded or not: a workspace
-    /// labelled as this start labels it, standing in the worktree, that runs nothing else. The run's
-    /// own session is [`Worker::lose_run`]'s to close. `false` when the runtime cannot say or do it:
-    /// the run is left for the next pass, so that no second agent joins a session that may be there.
+    /// labelled as this start labels it, standing in the worktree, that runs nothing else, and the one
+    /// that holds the run's own session. `false` when the runtime cannot say or do it: the run is left
+    /// for the next pass, so that no second agent joins a session that may be there.
     fn close_cut_off(&self, run: &Run, issue: &Issue) -> bool {
         let cwd = self.ctx.root.join(&run.worktree);
         let label = workspace_label(issue);
@@ -107,12 +120,21 @@ impl Worker<'_> {
                         Err(e) => return Err(e),
                     }
                 } else if run.workspace_id.as_ref() != Some(&workspace) {
-                    // the recorded one is judged again by `lose_run`, which records it too
+                    // the recorded one is judged below and by `lose_run`, which records it
                     let payload = json!({ "workspace_id": workspace, "reason": NOT_THE_SESSION });
                     record_workspace(self.ctx, WORKSPACE_LEFT_OPEN, run, payload);
                 }
             }
-            Ok(())
+            // `lose_run` gives a run up whatever becomes of its workspace, so a session that is up is
+            // closed here, where a failure still holds the run
+            match look_at_workspace(self.ctx, &*self.rt, run) {
+                Stored::Own(own) => match self.rt.close_workspace(&own.workspace_id) {
+                    Ok(()) | Err(RuntimeError::NotFound(_)) => Ok(()),
+                    Err(e) => Err(e),
+                },
+                Stored::Unknown(e) => Err(e),
+                Stored::NotOwn | Stored::Gone => Ok(()),
+            }
         });
         if let Err(e) = &closed {
             telemetry::warn(&format!(
@@ -162,5 +184,31 @@ impl Worker<'_> {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_a_shell;
+
+    fn idle(argv: &[&str]) -> bool {
+        only_a_shell(&[argv.iter().map(ToString::to_string).collect()])
+    }
+
+    #[test]
+    fn a_shell_with_nothing_but_herdrs_own_prompt_script_is_idle() {
+        let exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        // as `herdr pane process-info` reports an idle pane (0.9.5, Windows), the script shortened
+        let herdr = "if ($null -eq $global:__HerdrOriginalPrompt) { function global:prompt { } }";
+        assert!(idle(&[exe, "-NoExit", "-Command", herdr]));
+        assert!(idle(&["pwsh.exe", "-NoExit", "-Command", herdr]));
+        assert!(idle(&["-bash"]));
+        assert!(idle(&["/usr/bin/zsh", "-l"]));
+
+        assert!(!idle(&[exe, "-NoExit", "-Command", "./watch.ps1"]));
+        assert!(!idle(&["pwsh", "-File", "watch.ps1"]));
+        assert!(!idle(&["bash", "-c", herdr]));
+        assert!(!idle(&["vim", "notes.txt"]));
+        assert!(!only_a_shell(&[]));
     }
 }

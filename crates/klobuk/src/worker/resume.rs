@@ -1,5 +1,6 @@
 //! Going on with a run: reopening a restored session, and sending a finished worker back to work.
 
+use super::launch::workspace_label;
 use super::*;
 
 /// Event for a worker sent back to fix a reviewer's findings. The TUI Log shows it as a review
@@ -439,7 +440,7 @@ impl<'a> Worker<'a> {
         let launch = Launch {
             run,
             wt_abs: &wt_abs,
-            label: format!("{} {}", issue.id, issue.title),
+            label: workspace_label(&issue),
             session_name: name,
             settings_path,
             model: if reviewer {
