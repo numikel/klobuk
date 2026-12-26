@@ -51,6 +51,8 @@ use klobuk_core::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::herdr::same_folder;
+
 /// Herdr starts PowerShell with a script of its own that wraps the prompt.
 const IDLE_SHELL: [&str; 4] = [
     r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -577,7 +579,8 @@ impl AgentRuntime for FakeRuntime {
             Ok(st
                 .opened_as
                 .iter()
-                .filter(|(_, (l, dir))| l == label && dir == cwd)
+                // as Herdr: one folder can be spelled in two ways (`RUNNER~1` on Windows)
+                .filter(|(_, (l, dir))| l == label && (dir == cwd || same_folder(dir, cwd)))
                 .filter_map(|(id, _)| {
                     Some(WorkspaceRef {
                         workspace_id: id.clone(),

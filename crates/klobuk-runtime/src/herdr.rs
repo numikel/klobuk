@@ -489,7 +489,7 @@ impl<E: Exec> LoopHost for HerdrRuntime<E> {
 }
 
 /// Whether two paths name one folder, however each is spelled; a folder that is gone names none.
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
