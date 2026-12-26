@@ -250,6 +250,14 @@ pub(crate) fn reword_step(main: &str) -> String {
     )
 }
 
+/// The decisions of the owner for the file a sent-back worker reads. A store that cannot be read costs
+/// the list, not the send-back.
+pub(crate) fn decisions_of(ctx: &Ctx, id: &IssueId) -> String {
+    ctx.store
+        .comments(id)
+        .map_or_else(|_| String::new(), |c| worker_decisions(&c))
+}
+
 /// What a worker sent back to fix a gate or a conflict reads first: the evidence as data, then the way
 /// back to `klobuk issue finish`. UTF-8, LF.
 fn fix_file_text(ctx: &Ctx, id: &IssueId, round: usize, failure: &Failure) -> String {
@@ -285,11 +293,7 @@ fn fix_file_text(ctx: &Ctx, id: &IssueId, round: usize, failure: &Failure) -> St
             ),
         ),
     };
-    // a store that cannot be read costs the list, not the send-back: the brief's task stays the same
-    let decisions = ctx
-        .store
-        .comments(id)
-        .map_or_else(|_| String::new(), |c| worker_decisions(&c));
+    let decisions = decisions_of(ctx, id);
     let evidence = failure.evidence.trim_end();
     let fence = fence_for(evidence);
     format!(
@@ -1108,6 +1112,13 @@ mod tests {
             .join(format!("{FACTORY_DIR}/{RUNS_DIR}/{}/gate-1.md", fx.issue.id));
         let text = std::fs::read_to_string(file).unwrap();
         assert!(text.contains("## Decisions of the owner"), "{text}");
+        assert!(text.contains("Coffee: one black cup"), "{text}");
+        // and the file of a review's findings carries the same list
+        let text = crate::commands::merge::review_file_text(&fx.ctx, &fx.issue.id, 1, "- a finding");
+        assert!(
+            text.contains("</findings>\n\n## Decisions of the owner\n"),
+            "{text}"
+        );
         assert!(text.contains("Coffee: one black cup"), "{text}");
     }
 

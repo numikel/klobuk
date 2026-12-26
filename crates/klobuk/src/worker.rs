@@ -60,8 +60,8 @@ pub(crate) use screen::{
 pub use launch::start_json;
 pub(crate) use recover::{limit_stop, waits_to_be_sent};
 pub(crate) use resume::{
-    is_unfinished, recheck, restored_session, reword_step, COST_OFFSET, GO_ON, REOPENED, REOPENING,
-    REOPEN_FAILED,
+    decisions_of, is_unfinished, recheck, restored_session, reword_step, COST_OFFSET, GO_ON, REOPENED,
+    REOPENING, REOPEN_FAILED,
 };
 pub use resume::{Failure, Fix, FIX_SENT_BACK, SENT_BACK};
 pub use submit::{PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT};

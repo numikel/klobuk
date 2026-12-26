@@ -19,9 +19,9 @@ use crate::ctx::{Ctx, FACTORY_DIR};
 use crate::output::{AppError, ErrorCode, Rendered};
 use crate::telemetry::{self, Level};
 use crate::worker::{
-    close_run_workspaces, cut_output, events_of, gate_note, is_environmental, klobuk_cmd, recheck,
-    record_validation, rerun_payload, stop_reason, Failure, Finished, Fix, GateMode, GateSlot, Job, MainJob,
-    MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
+    close_run_workspaces, cut_output, decisions_of, events_of, gate_note, is_environmental, klobuk_cmd,
+    recheck, record_validation, rerun_payload, stop_reason, Failure, Finished, Fix, GateMode, GateSlot, Job,
+    MainJob, MergeJob, Worker, RUNS_DIR, RUN_VERIFIED, SENT_BACK,
 };
 
 use super::lane;
@@ -2203,6 +2203,7 @@ pub(crate) fn review_file_text(ctx: &Ctx, id: &IssueId, round: usize, list: &str
     let max = ctx.config.review.max_rounds;
     // a finding must not end the block it stands in
     let list = list.replace("</findings>", "<\\/findings>");
+    let decisions = decisions_of(ctx, id);
     format!(
         "# Review round {round} of {max} for {id}: changes requested\n\
          \n\
@@ -2213,6 +2214,7 @@ pub(crate) fn review_file_text(ctx: &Ctx, id: &IssueId, round: usize, list: &str
          <findings>\n\
          {list}\n\
          </findings>\n\
+         {decisions}\
          \n\
          ## What to do\n\
          \n\
