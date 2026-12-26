@@ -716,6 +716,7 @@ impl<'a> Worker<'a> {
         std::fs::create_dir_all(&runs_dir)?;
         let brief = klobuk_core::brief::render_review_brief(&klobuk_core::brief::ReviewInput {
             issue,
+            comments: &self.ctx.store.comments(&issue.id)?,
             gates_reused,
             base_sha: &base_sha,
             worktree: &review.worktree,
@@ -1065,6 +1066,28 @@ mod tests {
             )
             .unwrap();
 
+        let say = |kind: CommentType, author: &str, to: &str, body: &str, reply_to: Option<i64>| {
+            fx.ctx
+                .store
+                .add_comment(&NewComment {
+                    issue_id: fx.issue.id.clone(),
+                    author: author.into(),
+                    kind,
+                    to_lane: to.into(),
+                    body: body.into(),
+                    reply_to,
+                })
+                .unwrap()
+        };
+        let asked = say(
+            CommentType::Question,
+            "agent:asf-1",
+            "human",
+            "Which drink?",
+            None,
+        );
+        say(CommentType::Answer, "human", "asf-1", "coffee", Some(asked.id));
+
         let first = w.start_review(&fx.issue, &fx.run).unwrap();
         let review = first.run.issue_id.clone();
         assert_eq!(first.run.state, RunState::Working);
@@ -1109,6 +1132,10 @@ mod tests {
         assert!(
             brief.contains(&format!("base_sha: `{}`", fx.run.base_sha)),
             "without a rebase the reviewer diffs against the worker's start:\n{brief}"
+        );
+        assert!(
+            brief.contains("## Decisions of the owner") && brief.contains("Which drink?"),
+            "{brief}"
         );
         let settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(runs_dir.join("settings.json")).unwrap()).unwrap();

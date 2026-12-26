@@ -2,6 +2,7 @@
 
 use super::launch::workspace_label;
 use super::*;
+use klobuk_core::brief::{fence_for, worker_decisions};
 
 /// Event for a worker sent back to fix a reviewer's findings. The TUI Log shows it as a review
 /// verdict. Its payload has the `kind` (`review`), the `round`, the `file` that tells the worker what to
@@ -227,12 +228,6 @@ pub(super) fn fix_prompt(
     }
 }
 
-/// A code fence that no run of backticks in `text` closes early.
-fn fence_for(text: &str) -> String {
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    "`".repeat((longest + 1).max(3))
-}
-
 /// How a sent-back worker sorts out a failed gate: whose failure it is and what follows from that.
 fn gate_step(main: &str) -> String {
     format!(
@@ -290,6 +285,11 @@ fn fix_file_text(ctx: &Ctx, id: &IssueId, round: usize, failure: &Failure) -> St
             ),
         ),
     };
+    // a store that cannot be read costs the list, not the send-back: the brief's task stays the same
+    let decisions = ctx
+        .store
+        .comments(id)
+        .map_or_else(|_| String::new(), |c| worker_decisions(&c));
     let evidence = failure.evidence.trim_end();
     let fence = fence_for(evidence);
     format!(
@@ -300,6 +300,7 @@ fn fix_file_text(ctx: &Ctx, id: &IssueId, round: usize, failure: &Failure) -> St
          ## {what}\n\
          \n\
          {fence}\n{evidence}\n{fence}\n\
+         {decisions}\
          \n\
          ## What to do\n\
          \n\
@@ -1059,6 +1060,55 @@ mod tests {
         agent_is(&fx, "idle");
         tick_watch(&fx);
         assert!(!waits_to_be_sent(&fx.ctx, &now_run(&fx)).unwrap(), "sent");
+    }
+
+    #[test]
+    fn a_worker_sent_back_for_a_gate_gets_the_decisions_of_the_owner() {
+        let fx = fixture();
+        parked(&fx, "idle");
+        let say = |author: &str, kind: CommentType, to: &str, body: &str, reply_to: Option<i64>| {
+            fx.ctx
+                .store
+                .add_comment(&NewComment {
+                    issue_id: fx.issue.id.clone(),
+                    author: author.into(),
+                    kind,
+                    to_lane: to.into(),
+                    body: body.into(),
+                    reply_to,
+                })
+                .unwrap()
+        };
+        let asked = say(
+            "agent:asf-1",
+            CommentType::Question,
+            "human",
+            "Which drink?\n\nOptions:\n- Tea: a pot of green tea\n- Coffee: one black cup",
+            None,
+        );
+        say("human", CommentType::Answer, "asf-1", "Coffee", Some(asked.id));
+        let verifying = RunPatch {
+            state: Some(RunState::Verifying),
+            ..RunPatch::default()
+        };
+        fx.ctx.store.update_run(&fx.run.id, &verifying).unwrap();
+        let failure = Failure {
+            fix: Fix::Gate,
+            headline: "the gate `fmt` failed".into(),
+            evidence: "diff".into(),
+        };
+        worker(&fx)
+            .send_back_fix(&fx.issue.id, &failure)
+            .unwrap()
+            .unwrap();
+        let file = fx
+            .ctx
+            .root
+            .join(&fx.run.worktree)
+            .join(format!("{FACTORY_DIR}/{RUNS_DIR}/{}/gate-1.md", fx.issue.id));
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains("## Decisions of the owner"), "{text}");
+        assert!(text.contains("Coffee: one black cup"), "{text}");
     }
 
     fn go_ons(fx: &Fx) -> Vec<String> {
