@@ -354,7 +354,6 @@ fn gate_steps(snap: &Snapshot, item: &MergeItem, stage: &Stage) -> Vec<Step> {
             continue;
         }
         let result = item.gate_results.iter().find(|g| g.name == name);
-        // the gate run in flight lists only the gates it runs
         let left_out = result.is_some_and(|g| g.skipped.is_some());
         let step = match stage {
             Stage::Done(_) | Stage::Failed(_) if left_out => {
@@ -387,6 +386,7 @@ fn gate_steps(snap: &Snapshot, item: &MergeItem, stage: &Stage) -> Vec<Step> {
                     None if l.gate == name => Step::new(kind, StepMark::Running, label)
                         .note("running")
                         .since(Some(l.gate_started_at.clone())),
+                    // the gate run in flight lists only the gates it runs
                     None if !l.gates.contains(&name) => {
                         Step::new(kind, StepMark::Skipped, label).note(PATHS_SKIPPED)
                     }
