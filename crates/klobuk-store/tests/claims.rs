@@ -128,7 +128,10 @@ fn an_update_that_widens_the_scope_records_the_added_files() {
         file_scope: Some(globs.iter().map(ToString::to_string).collect()),
         ..IssuePatch::default()
     };
-    assert_eq!(update(scope(&["src/**"]))["scope_added"], serde_json::json!(["src/**"]));
+    assert_eq!(
+        update(scope(&["src/**"]))["scope_added"],
+        serde_json::json!(["src/**"])
+    );
     assert_eq!(
         update(scope(&["src/**", "Cargo.toml"]))["scope_added"],
         serde_json::json!(["Cargo.toml"])
