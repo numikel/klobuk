@@ -343,3 +343,16 @@ fn the_key_runs_merge_extra_round_and_says_whether_the_worker_got_the_findings()
         ["--repo", "repo", "merge", "extra-round", "asf-2", "--json"]
     );
 }
+
+#[test]
+fn the_log_tells_of_the_given_round() {
+    let mut s = spent_after_changes();
+    s.events = vec![event(
+        9,
+        "merge.extra_round",
+        serde_json::json!({ "round": 3, "max_rounds": 2 }),
+    )];
+    let (_, t) = shown(s, View::Log);
+    assert!(t.contains("one extra review round given by you"), "{t}");
+    assert!(t.contains("round 3"), "{t}");
+}

@@ -1195,39 +1195,34 @@ your own". The folder `.worktrees/tet-4` holds the copy of the project in which 
 | `over_budget` | The agent used up its cost limit and stands still. | Ask the helper whether to raise the limit or split the task. | Raise the limit of this task, for example to 8 USD: press `b`, clear the old number with `Ctrl+U`, type 8 and press `Enter`. Or type `klobuk run budget tet-4 8`. |
 | `merge failed` | The tests failed after joining with the rest, and the rounds of fixes ran out, or the reviewer could not be run. | Paste the prompt above. | See the reason: `klobuk merge history tet-4`. Fix the code in `.worktrees/tet-4`, commit there and type `klobuk merge retry tet-4`. |
 | `merge blocked` | Two changes touched the same place and the agent could not sort it out. | Paste the prompt above. | In `.worktrees/tet-4` type `git rebase main`, fix the files it names, then `git add` them and `git rebase --continue`. At the end, in the folder of the game: `klobuk merge retry tet-4`. |
-| `raise limit` | The reviewer rejected the change as many times as allowed. | Read the findings: Board, the task, `v`. Then allow one more round, as below, or make the task more precise. | The same. |
+| `e extra round` | The reviewer rejected the change as many times as allowed. | Read the findings: Board, the task, `v`. Then give one more round, as below, or make the task more precise. | The same. |
 | `main has uncommitted changes` | An approved change is waiting, because the project has changes that are not committed. | Ask the helper to commit or undo them. | See them: `git status`. Commit them or put them aside: `git stash`. |
 
 ### Allow one more round of review
 
 When the reviewer has rejected a change as many times as the limit allows, Klobuk stops and waits for
-you. The Now view shows `raise limit`. The example is about task `tet-4`:
+you. The Now view shows `e extra round`, and under it how the round would count, for example
+`round 4 of 3+1`. The example is about task `tet-4`:
 
 1. **Read the findings.** Press `2` (Board), select the task, press `v`. If the findings are small
    and concrete, another round makes sense. If new ones keep coming, it is better to simplify or
    split the task.
-2. **Raise the limit by one.** Press `7` (Config), go down to the row `Review rounds` with `j` and
-   press `Enter`. The field opens with the current number in it. Clear it with `Ctrl+U`, type a number
-   one higher and press `Enter`.
-3. **Send the agent back to fix them.** Press `4` (Inbox), select the row of the task, press `r`,
-   paste the text below and press `Enter`. The rest happens by itself: the fixes, the tests and a new
-   review.
-4. **After the merge, put the old limit back** the same way, because it applies to every task.
+2. **Give one more round.** Press `1` (Now), select the row of the task, press `e`, then `y`. Klobuk
+   sends the findings back to the agent. The rest happens by itself: the fixes, the tests and a new
+   review. The limit of the other tasks does not change, and there is nothing to put back.
 
-```text
-The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4 --dossier), fix all of them with tests, then finish again.
-```
-
-The same from the terminal, with 3 as the new limit:
+The same from the terminal, in the folder of the project:
 
 ```powershell
-klobuk config set review.max_rounds 3
-klobuk run reply tet-4 "The last review asked for changes. Read the findings in the newest DECISION comment (klobuk issue show tet-4 --dossier), fix all of them with tests, then finish again."
+klobuk merge extra-round tet-4
 ```
 
-> **Warning:** do not press `r` in the Queue view and do not type `klobuk merge retry` before the
-> agent has finished the fixes. In those places they send the same unfixed code to the reviewer, and
-> the round is wasted.
+If Klobuk says that the round is kept but the findings were not sent, the agent's window is gone.
+Fix the findings in `.worktrees/tet-4`, commit there and type `klobuk merge retry tet-4`.
+
+> **Warning:** do not retry the merge before the findings are fixed: not with `klobuk merge retry`,
+> not with `r` in the Queue view, not with `r` on the merge row in the Now view and not with `v` in
+> the Inbox. Each of them sends the same unfixed code to the reviewer, and the round is wasted.
 
 ## The most useful keys in the Klobuk window
 
@@ -1238,6 +1233,7 @@ klobuk run reply tet-4 "The last review asked for changes. Read the findings in 
 | `a` | Answer a question or open a permission request |
 | `y` `s` `n` | In an open permission request: once, until this run of the task ends, refuse |
 | `v` | On the Board: the review of the selected task; again shows the one before |
+| `e` | In Now, Queue or Inbox: one more round of review for a task that used them all |
 | `f` | Go to the agent's window and watch it work |
 | `S` `X` | Start and stop the loop |
 | `?` | All the keys |

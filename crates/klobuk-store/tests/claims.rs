@@ -218,3 +218,25 @@ fn events_appended_for_mutations() {
     assert_eq!(s.events_since(ev[1].seq, 100).unwrap().len(), 3);
     assert_eq!(s.events_since(0, 1).unwrap().len(), 1);
 }
+
+/// Two callers that read the same history: only one of them may write the next event of its kind.
+#[test]
+fn an_nth_event_is_appended_only_while_the_count_still_holds() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    let b = ready_issue(&s, "b");
+    let event = |id: &IssueId| NewEvent {
+        kind: "merge.extra_round".into(),
+        issue_id: Some(id.clone()),
+        run_id: None,
+        actor: Some("human".into()),
+        payload: serde_json::json!({ "round": 3 }),
+    };
+    assert!(s.append_nth_event(&event(&a.id), 0).unwrap());
+    let before = s.events_since(0, 100).unwrap().len();
+    assert!(!s.append_nth_event(&event(&a.id), 0).unwrap());
+    assert_eq!(s.events_since(0, 100).unwrap().len(), before);
+    // another issue has its own count, and the next one follows the first
+    assert!(s.append_nth_event(&event(&b.id), 0).unwrap());
+    assert!(s.append_nth_event(&event(&a.id), 1).unwrap());
+}

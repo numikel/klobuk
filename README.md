@@ -986,8 +986,18 @@ reviewers run at once. An approved branch whose fast-forward fails only because 
 back to `queued`; after the rebase and the gates the review is skipped when the patch fingerprint
 (`git patch-id --verbatim`) is unchanged. After `[review] max_rounds` rounds of `changes` the queue
 stops and asks you to decide. From then on `klobuk merge retry <id>` (and `r` in the TUI) is refused
-at once, before a rebase or a gate runs, unless that exact patch was already approved. To allow one
-more round, raise the limit with `klobuk config set review.max_rounds <n>` and retry.
+at once, before a rebase or a gate runs, unless that exact patch was already approved.
+
+To give one task one more round, run `klobuk merge extra-round <id>` or press `e` on its row in the
+Now, Queue or Inbox view (the TUI asks `y` first). Klobuk sends the findings of the last review back
+to the worker at once, and `[review] max_rounds` stays as it is. The command is yours alone: it is
+refused inside a worker or reviewer session and from a worktree. It works only when the item is
+`failed` or `blocked`, the rounds are used up and the last verdict is `changes`, so two presses never
+give two rounds. The consent is kept in the history of the task, and the views count it, for example
+`round 3 of 2+1`. When the worker cannot be resumed, the round is kept and a BLOCKER tells you to fix
+the findings in the worktree, commit and `klobuk merge retry <id>`. After a newest verdict of
+`approve` there are no findings to send back: there, raise the limit with
+`klobuk config set review.max_rounds <n>` and retry.
 
 At a merge klobuk closes the Herdr workspace of every run of the issue, earlier and aborted ones
 included, and of its review runs. When `klobuk serve` starts, it also closes the workspaces that
