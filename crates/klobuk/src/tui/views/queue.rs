@@ -417,11 +417,14 @@ pub(super) fn gates_reused(snap: &Snapshot, item: &MergeItem) -> bool {
 }
 
 fn gates_done(snap: &Snapshot, item: &MergeItem) -> Stage {
-    if gates_reused(snap, item) {
-        return Stage::Done("reused".into());
-    }
     let all = item.gate_results.len();
     let skipped = item.gate_results.iter().filter(|g| g.skipped.is_some()).count();
+    if gates_reused(snap, item) {
+        return Stage::Done(match skipped {
+            0 => "reused".into(),
+            s => format!("reused, {s} skip"),
+        });
+    }
     match (all, skipped) {
         (0, _) => Stage::Done("done".into()),
         (n, 0) => Stage::Done(format!("{n} of {n}")),
@@ -1537,6 +1540,11 @@ fn finished_gate_output(snap: &Snapshot, item: &MergeItem, name: &str) -> Option
         .map(gate_section)
 }
 
+/// What the status line says of a skipped step that has no recorded reason to show yet.
+fn skipped_text(id: &IssueId, name: &str) -> String {
+    format!("{id}: gate {name} skipped, no changed file matches its paths")
+}
+
 /// What `Enter` does on a step of the open item.
 fn activate_step(snap: &Snapshot, item: &MergeItem, step: &Step) -> Action {
     let id = &item.issue_id;
@@ -1556,9 +1564,7 @@ fn activate_step(snap: &Snapshot, item: &MergeItem, step: &Step) -> Action {
                 .find(|g| &g.name == name && g.skipped.is_some() && item.state != MergeState::Gating);
             match skipped {
                 Some(g) => open_text(item, gate_section(g)),
-                None => Action::Status(format!(
-                    "{id}: gate {name} skipped, no changed file matches its paths"
-                )),
+                None => Action::Status(skipped_text(id, name)),
             }
         }
         (StepKind::Review, _) => match snap.verdicts.get(id) {
@@ -1625,6 +1631,23 @@ fn activate_verification(snap: &Snapshot, v: &Verification, i: usize) -> Action 
     };
     if step.mark == StepMark::Running {
         return Action::OpenGate(id.clone());
+    }
+    if step.mark == StepMark::Skipped {
+        // while the gates run, the recorded verification is an earlier one
+        let running = snap
+            .gate_live
+            .as_ref()
+            .is_some_and(|l| l.kind == "verify" && &l.issue == id);
+        let recorded = v.last.filter(|_| !running).and_then(|l| {
+            Some((
+                l,
+                l.gates.iter().find(|g| &g.name == name && g.skipped.is_some())?,
+            ))
+        });
+        return match recorded {
+            Some((last, g)) => window(last.id, id, &last.finished_at, gate_section(g)),
+            None => Action::Status(skipped_text(id, name)),
+        };
     }
     if let Some(last) = v.last {
         if let Some(g) = last.gates.iter().find(|g| &g.name == name) {

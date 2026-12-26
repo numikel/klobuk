@@ -851,3 +851,91 @@ fn a_gate_the_run_in_flight_left_out_is_skipped_and_not_waiting() {
         );
     }
 }
+
+#[test]
+fn a_reused_run_still_counts_its_skipped_gates_in_the_cell_at_80_columns() {
+    let mut s = with_results(
+        MergeState::Reviewing,
+        vec![
+            ran("fmt", true),
+            GateResult::skipped("web", UNMATCHED),
+            GateResult::skipped("test", UNMATCHED),
+        ],
+    );
+    s.events.push(event(
+        20,
+        "2026-11-06T11:55:00Z",
+        crate::commands::merge::GATES_REUSED,
+        "asf-134",
+        serde_json::json!({ "merge_id": 7, "attempt": 2, "head": "abc", "gates": ["fmt"] }),
+    ));
+    let t = render_to_text(&queue_app(s), 80, 40);
+    assert!(present(&t, &["asf-134", "✓ reused, 2 skip"]), "{t}");
+}
+
+/// The window or the status line that `Enter` on the step of the gate `web` of a verification gives.
+fn enter_on_web_of_a_verification(s: Snapshot) -> (Option<String>, String) {
+    let mut a = queue_app(s);
+    for _ in 0..10 {
+        if a.selected_issue().is_some_and(|i| i.as_str() == "asf-134") {
+            break;
+        }
+        a.handle_key(key('j'));
+    }
+    a.handle_key(key('l'));
+    // the gates are fmt, web, test
+    a.handle_key(key('j'));
+    a.handle_key(key('j'));
+    a.status = None;
+    a.handle_key(code(KeyCode::Enter));
+    let window = match a.mode() {
+        Mode::Comment { comment, .. } => Some(comment.body.clone()),
+        _ => None,
+    };
+    (window, a.status.clone().unwrap_or_default())
+}
+
+#[test]
+fn enter_on_a_skipped_gate_of_a_verification_says_why_and_never_shows_an_older_result() {
+    let validation = |gates| klobuk_core::Validation {
+        id: 1,
+        issue_id: id("asf-134"),
+        run_id: Some("run-asf-134".into()),
+        kind: klobuk_core::ValidationKind::Verify,
+        attempt: 1,
+        head: None,
+        started_at: "2026-11-06T11:40:00Z".into(),
+        finished_at: "2026-11-06T11:41:00Z".into(),
+        ok: false,
+        note: None,
+        gates,
+    };
+    let desk_with = |gates, running: bool| {
+        let mut s = gating_desk();
+        s.queue.clear();
+        s.events.clear();
+        s.gates = ["fmt", "web", "test"]
+            .iter()
+            .map(|n| gate_cfg(n, &GateWhen::ALL))
+            .collect();
+        s.issues[0].status = Status::Validating;
+        let run = run_at("asf-134", RunState::Verifying, "2026-11-06T11:00:00Z");
+        s.runs.push(run.clone());
+        s.all_runs.push(run);
+        s.validations.insert(id("asf-134"), vec![validation(gates)]);
+        s.gate_live = running.then(|| {
+            let mut live = run_live("verify", "asf-134", "test", "2026-11-06T11:53:48Z", vec![], "");
+            live.gates = vec!["fmt".into(), "test".into()];
+            live
+        });
+        s.derive();
+        s
+    };
+    // a run in flight leaves `web` out; the earlier verification ran it
+    let (window, said) = enter_on_web_of_a_verification(desk_with(vec![ran("web", false)], true));
+    assert_eq!(window, None, "{said}");
+    assert!(
+        said.contains("gate web skipped, no changed file matches its paths"),
+        "{said}"
+    );
+}

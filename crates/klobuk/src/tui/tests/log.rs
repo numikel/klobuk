@@ -1508,3 +1508,35 @@ fn the_log_says_which_gates_a_merge_skipped() {
         assert!(!lines[0].contains("failed"), "{lines:?}");
     }
 }
+
+#[test]
+fn the_log_line_of_reused_gates_names_the_skipped_ones() {
+    let mut s = desk(vec![]);
+    s.events = vec![
+        ev(
+            2,
+            NOW,
+            crate::commands::merge::GATES_REUSED,
+            Some("asf-25"),
+            serde_json::json!({"merge_id":4,"attempt":1,"head":"abc1234","gates":["fmt"]}),
+        ),
+        ev(
+            1,
+            NOW,
+            "merge.state",
+            Some("asf-25"),
+            serde_json::json!({"merge_id":4,"from":"rebasing","to":"gating"}),
+        ),
+    ];
+    let mut item = merge_item(4, "asf-25", MergeState::Reviewing, None, NOW);
+    item.attempts = 1;
+    item.gate_results = vec![
+        gate("fmt", true),
+        GateResult::skipped("web", "no changed file matches its paths: web/**"),
+    ];
+    s.queue = vec![item];
+    assert_eq!(
+        lines(&s),
+        ["✓ gates reused from verification · abc1234 · web skipped"]
+    );
+}

@@ -406,7 +406,18 @@ fn merge_state(snap: &Snapshot, idx: usize, e: &Event) -> Option<Said> {
             let head = newer_reuse(snap, idx, merge_id)
                 .and_then(|e| text(e, "head"))
                 .map(|h| h.chars().take(7).collect::<String>());
-            said(Sym::Done, GATES_REUSED_TEXT, &[head])
+            // the item keeps the results of its latest attempt only
+            let skipped: Vec<&str> = item
+                .filter(|m| {
+                    newer_reuse(snap, idx, merge_id).is_some_and(|e| e.payload["attempt"] == m.attempts)
+                })
+                .iter()
+                .flat_map(|m| &m.gate_results)
+                .filter(|g| g.skipped.is_some())
+                .map(|g| g.name.as_str())
+                .collect();
+            let skipped = (!skipped.is_empty()).then(|| format!("{} skipped", skipped.join(", ")));
+            said(Sym::Done, GATES_REUSED_TEXT, &[head, skipped])
         }
         // rebasing is folded into the gate line that follows it
         "gating" => match gates_after(snap, idx, merge_id) {
