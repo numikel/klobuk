@@ -674,11 +674,11 @@ fn tui_once_queue_prints_the_first_item_expanded_with_the_gates_of_the_config_an
     for part in [
         "attempt 1",
         "rebase onto main",
-        "✓ gate alpha",
-        "● gate beta",
+        "[x] gate alpha",
+        "[>] gate beta",
         "running",
-        "○ gate gamma",
-        "○ merge",
+        "[ ] gate gamma",
+        "[ ] merge",
     ] {
         assert!(text.contains(part), "{part:?} missing:\n{text}");
     }
