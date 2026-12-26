@@ -14,13 +14,35 @@ call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budg
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
 
 == one tick of a new loop
-run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+event workspace.left_open issue=asf-1 run=<run1> actor=orchestrator {"reason":"it does not hold the Claude session of the run","workspace_id":"f:w1"}
+event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":"the start was cut off before the session was up; it can be started again from its branch","to":"failed"}
+event run.lost issue=asf-1 run=<run1> actor=orchestrator {"reason":"the start was cut off before the session was up; it can be started again from its branch"}
+event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event issue.status issue=asf-1 run=- actor=asf-1 {"from":"in-progress","to":"ready"}
+event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event run.created issue=asf-1 run=<run2> actor=- {"attempt":2,"runtime":"fake"}
+event run.state issue=asf-1 run=<run2> actor=- {"from":"starting","reason":null,"to":"working"}
+run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="the start was cut off before the session was up; it can be started again from its branch"
+run <run2> issue=asf-1 attempt=2 state=working workspace=f:w2 pane=f:p2 exit_reason="-"
 issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p1"}
+call health {}
+call open_workspace {"cwd":"<repo>/.worktrees/asf-1","env":[["KLOBUK_ISSUE","asf-1"],["KLOBUK_RUN","<run2>"],["OTEL_EXPORTER_OTLP_HEADERS",""],["OTEL_EXPORTER_OTLP_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_LOGS_HEADERS",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_METRICS_HEADERS",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",""],["OTEL_EXPORTER_OTLP_TRACES_HEADERS",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",""],["OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",""]],"label":"asf-1 add greeting"}
+call report {"pane_id":"f:p2","title":"asf-1","tokens":[["issue","asf-1"],["budget","5.00"]]}
+call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session2>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p2"}
+call prompt {"name":"asf-1","text":"Start asf-1: read .factory/runs/asf-1/brief.md and follow it.","until":["working"]}
+call read_visible {"name":"asf-1"}
 
 == a loop, killed after its first tick
-run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="the start was cut off before the session was up; it can be started again from its branch"
+run <run2> issue=asf-1 attempt=2 state=working workspace=f:w2 pane=f:p2 exit_reason="-"
 issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p2"}
+call info {"name":"asf-1"}
 
 == the loop started again
-run <run1> issue=asf-1 attempt=1 state=starting workspace=f:w1 pane=f:p1 exit_reason="-"
+run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="the start was cut off before the session was up; it can be started again from its branch"
+run <run2> issue=asf-1 attempt=2 state=working workspace=f:w2 pane=f:p2 exit_reason="-"
 issue asf-1 status=in-progress scope=src/**
+call command_lines {"pane_id":"f:p2"}
+call info {"name":"asf-1"}

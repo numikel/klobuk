@@ -1,0 +1,95 @@
+//! A start that was cut off: the process starting a session holds a lock of the operating system on a
+//! file of the issue until the start is over. The system frees it when the process ends, however it
+//! ends, so a run that is still `starting` with the lock free has nobody left to start it. No process id
+//! is kept, so one that is used again cannot make a dead start look alive.
+
+use std::fs::{File, TryLockError};
+
+use super::*;
+
+/// The note of the claim a worker's start takes: a claim with it and no run is a start cut off early.
+pub(super) const START_NOTE: &str = "klobuk run start";
+
+const CUT_OFF: &str =
+    "the start was cut off before the session was up; it can be started again from its branch";
+
+const CUT_OFF_EARLY: &str = "a start was cut off before it had a run; the issue is free again";
+
+/// Held while a start of its issue goes on; dropping it, or the end of the process, frees the lock.
+pub(super) struct StartLock(#[allow(dead_code)] File);
+
+impl Worker<'_> {
+    /// Takes the start lock of `id`; `None` while another start of it (or its clean-up) holds it.
+    pub(super) fn start_lock(&self, id: &IssueId) -> Result<Option<StartLock>, AppError> {
+        let dir = self.ctx.root.join(FACTORY_DIR).join(RUNS_DIR);
+        std::fs::create_dir_all(&dir)?;
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("start-{id}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(StartLock(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Ends every start that no process carries out any more: its run fails and its issue is free, so
+    /// that a new attempt can start. Going on with it instead would mean typing into a pane without
+    /// knowing whether the prompt already reached the agent.
+    pub(super) fn end_cut_off_starts(&self) -> Result<Vec<Transition>, AppError> {
+        let store = &self.ctx.store;
+        let mut ended = Vec::new();
+        for run in store.runs(None, true)? {
+            if run.state != RunState::Starting {
+                continue;
+            }
+            let Some(_lock) = self.start_lock(&run.issue_id)? else {
+                continue;
+            };
+            // the start may have ended between the listing and the lock
+            let Some(run) = store.get_run(&run.id)?.filter(|r| r.state == RunState::Starting) else {
+                continue;
+            };
+            if let Some(issue) = store.get_issue(&run.issue_id)? {
+                ended.push(self.lose_run(&run, &issue, CUT_OFF)?);
+            }
+        }
+        self.free_claims_without_a_run()?;
+        Ok(ended)
+    }
+
+    /// The claim a start takes before it has a run: left behind when the start is cut off that early.
+    fn free_claims_without_a_run(&self) -> Result<(), AppError> {
+        let store = &self.ctx.store;
+        let left = |id: Option<&IssueId>| -> Result<Vec<IssueId>, AppError> {
+            Ok(store
+                .active_claims()?
+                .into_iter()
+                .filter(|c| c.run_id.is_none() && c.note.as_deref() == Some(START_NOTE))
+                .filter(|c| id.is_none_or(|id| &c.issue_id == id))
+                .map(|c| c.issue_id)
+                .collect())
+        };
+        for id in left(None)? {
+            let Some(_lock) = self.start_lock(&id)? else {
+                continue;
+            };
+            // a run without its claim yet is a cut-off start too, and was ended above
+            if left(Some(&id))?.is_empty() || !store.runs(Some(&id), true)?.is_empty() {
+                continue;
+            }
+            store.release(&id)?;
+            store.add_comment(&NewComment {
+                issue_id: id,
+                author: LANE_ORCHESTRATOR.to_string(),
+                kind: CommentType::Status,
+                to_lane: LANE_ALL.to_string(),
+                body: CUT_OFF_EARLY.into(),
+                reply_to: None,
+            })?;
+        }
+        Ok(())
+    }
+}

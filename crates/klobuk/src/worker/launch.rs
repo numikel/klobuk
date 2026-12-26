@@ -1,5 +1,6 @@
 //! Starting a session: a worker on its issue, a reviewer on a finished branch, and their brief files.
 
+use super::startup::START_NOTE;
 use super::*;
 
 const TRUST_MARKERS: [&str; 2] = ["trust this folder", "Yes, I trust"];
@@ -136,6 +137,10 @@ pub(super) fn kickoff_text(id: &IssueId) -> String {
     format!("Start {id}: read {FACTORY_DIR}/{RUNS_DIR}/{id}/brief.md and follow it.")
 }
 
+fn starting_elsewhere(id: &IssueId) -> AppError {
+    AppError::conflict(format!("another process is starting {id}"))
+}
+
 pub fn start_json(s: &StartResult) -> serde_json::Value {
     json!({ "run": s.run, "workspace_id": s.workspace_id, "pane_id": s.pane_id, "agent": s.agent, "trusted": s.trusted })
 }
@@ -234,6 +239,7 @@ impl<'a> Worker<'a> {
         }
         let worktree_rel = self.worktree_rel(id);
         let branch = format!("feat/{id}");
+        let _starting = self.start_lock(id)?.ok_or_else(|| starting_elsewhere(id))?;
         store.claim(
             id,
             &NewClaim {
@@ -241,7 +247,7 @@ impl<'a> Worker<'a> {
                 run_id: None,
                 worktree: Some(worktree_rel.clone()),
                 branch: Some(branch.clone()),
-                note: Some("klobuk run start".into()),
+                note: Some(START_NOTE.into()),
             },
         )?;
         let release = |e: AppError| -> AppError {
@@ -808,6 +814,7 @@ impl<'a> Worker<'a> {
         let wt_abs = self.ctx.root.join(&wt_rel);
         self.detached_worktree(&wt_abs, &sha)?;
 
+        let _starting = self.start_lock(&rid)?.ok_or_else(|| starting_elsewhere(&rid))?;
         // A claim left over from a crashed review is dropped; the claim itself moves the issue to in-progress.
         if store.active_claims()?.iter().any(|c| c.issue_id == rid) {
             store.release(&rid)?;

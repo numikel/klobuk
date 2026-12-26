@@ -62,7 +62,7 @@ comment #2 on asf-1 by human ANSWER to all reply_to=Some(1) resolved=false
    | Grant Cargo.toml
 
 == a loop, killed after its first tick
-event issue.updated issue=asf-1 run=- actor=- {}
+event issue.updated issue=asf-1 run=- actor=- {"scope_added":["Cargo.toml"]}
 event run.answer_sent issue=asf-1 run=<run1> actor=orchestrator {"comment_id":2}
 event run.state issue=asf-1 run=<run1> actor=- {"from":"blocked","reason":"resumed after the owner answered","to":"working"}
 run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="resumed after the owner answered"

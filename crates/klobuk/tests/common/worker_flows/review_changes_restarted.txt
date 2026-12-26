@@ -86,6 +86,7 @@ merge #1 issue=asf-1 state=reviewing error="-"
 == the findings go to the worker
 event run.state issue=asf-2 run=<run2> actor=- {"from":"working","reason":"review verdict read: changes","to":"succeeded"}
 event claim.released issue=asf-2 run=- actor=asf-2 {"worker":"asf-2"}
+event issue.status issue=asf-2 run=- actor=asf-2 {"from":"in-progress","to":"ready"}
 event issue.status issue=asf-2 run=- actor=orchestrator {"from":"ready","to":"done"}
 event run.state issue=asf-1 run=<run1> actor=- {"from":"succeeded","reason":"sent back to the worker: review round 1 asked for changes","to":"working"}
 event issue.status issue=asf-1 run=- actor=orchestrator {"from":"validating","to":"in-progress"}
@@ -215,6 +216,7 @@ merge #1 issue=asf-1 state=reviewing error="-"
 == the loop merges
 event run.state issue=asf-3 run=<run3> actor=- {"from":"working","reason":"review verdict read: approve","to":"succeeded"}
 event claim.released issue=asf-3 run=- actor=asf-3 {"worker":"asf-3"}
+event issue.status issue=asf-3 run=- actor=asf-3 {"from":"in-progress","to":"ready"}
 event issue.status issue=asf-3 run=- actor=orchestrator {"from":"ready","to":"done"}
 event merge.review_approved issue=asf-1 run=<run1> actor=orchestrator {"branch":"feat/asf-1","patch_id":"<hash3>"}
 event merge.state issue=asf-1 run=<run1> actor=- {"from":"reviewing","merge_id":1,"to":"merging"}

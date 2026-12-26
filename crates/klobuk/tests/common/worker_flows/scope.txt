@@ -69,7 +69,7 @@ call notify {"body":"SCOPE: Cargo.toml because the greeting needs a new dependen
 == the hook has ended
 event comment.added issue=asf-1 run=- actor=human {"comment_id":2,"to":"all","type":"ANSWER"}
 event dialog.returned issue=asf-1 run=<run1> actor=hook {"tool_use_id":"t1"}
-event issue.updated issue=asf-1 run=- actor=- {}
+event issue.updated issue=asf-1 run=- actor=- {"scope_added":["Cargo.toml"]}
 event run.answer_sent issue=asf-1 run=<run1> actor=hook {"comment_id":2}
 event run.state issue=asf-1 run=<run1> actor=- {"from":"blocked","reason":"resumed after the owner answered","to":"working"}
 run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="resumed after the owner answered"

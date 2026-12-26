@@ -16,6 +16,7 @@ event claim.taken issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
 event run.created issue=asf-1 run=<run1> actor=- {"attempt":1,"runtime":"fake"}
 event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":"io: no room for a workspace (fake)","to":"failed"}
 event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event issue.status issue=asf-1 run=- actor=asf-1 {"from":"in-progress","to":"ready"}
 run <run1> issue=asf-1 attempt=1 state=failed workspace=- pane=- exit_reason="io: no room for a workspace (fake)"
 issue asf-1 status=ready scope=src/**
 call health {}

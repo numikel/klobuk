@@ -739,7 +739,7 @@ fn a_run_that_never_started_stays_blocked_across_a_restart_of_the_loop() {
 }
 
 #[test]
-fn a_loop_killed_while_it_starts_an_agent_leaves_the_run_starting() {
+fn a_loop_killed_while_it_starts_an_agent_is_followed_by_one_that_starts_again() {
     let mut f = setup();
     f.config(|s| {
         let long = s.replace("start_timeout_ms = 180000", "start_timeout_ms = 600000");
@@ -772,6 +772,8 @@ fn a_loop_killed_while_it_starts_an_agent_leaves_the_run_starting() {
     drop(l);
     f.rec
         .step("a loop that dispatches, killed while it starts the agent");
+    // the shell of the next pane is ready
+    f.fake().script(json!({ "start_agent": [{}] })).unwrap();
     f.ok(&["serve", "--once", "--dispatch"]);
     f.rec.step("one tick of a new loop");
     f.restart();

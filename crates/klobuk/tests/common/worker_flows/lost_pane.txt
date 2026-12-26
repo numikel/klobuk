@@ -26,6 +26,7 @@ call info {"name":"asf-1"}
 event run.state issue=asf-1 run=<run1> actor=- {"from":"working","reason":"the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch","to":"failed"}
 event run.lost issue=asf-1 run=<run1> actor=orchestrator {"reason":"the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch"}
 event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}
+event issue.status issue=asf-1 run=- actor=asf-1 {"from":"in-progress","to":"ready"}
 event attention.reminded issue=asf-1 run=- actor=orchestrator {"age_minutes":0,"immediate":true,"keys":["run:<run1>:failed@<time>"],"kind":"run_failed"}
 run <run1> issue=asf-1 attempt=1 state=failed workspace=f:w1 pane=f:p1 exit_reason="the worker pane is gone (closed, or lost with a restart); start the issue again to go on from its branch"
 issue asf-1 status=ready scope=src/**

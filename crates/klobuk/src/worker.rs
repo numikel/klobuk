@@ -36,6 +36,7 @@ mod questions;
 mod recover;
 mod resume;
 mod screen;
+mod startup;
 mod submit;
 
 #[cfg(test)]
@@ -934,8 +935,9 @@ impl<'a> Worker<'a> {
     /// run and the tick must not wait for one. `start_verification` hands them to the gate slot.
     pub fn watch_in(&self, mode: GateMode) -> Result<WatchResult, AppError> {
         let store = &self.ctx.store;
+        let mut transitions = self.end_cut_off_starts()?;
+        let cut_off = transitions.len();
         let active = store.runs(None, true)?;
-        let mut transitions = Vec::new();
         for run in &active {
             if run.state == RunState::Starting {
                 continue; // another process is still in `start`
@@ -1091,7 +1093,7 @@ impl<'a> Worker<'a> {
             transitions.extend(self.verify(run, issue)?);
         }
         Ok(WatchResult {
-            checked: active.len() + again.len(),
+            checked: active.len() + again.len() + cut_off,
             transitions,
         })
     }

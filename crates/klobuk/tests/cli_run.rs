@@ -2,6 +2,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use common::{git, Repo};
 use klobuk_core::*;
@@ -4516,4 +4517,157 @@ fn without_both_switches_a_session_gets_no_telemetry_and_no_key() {
         assert_eq!(rest, ["KLOBUK_ISSUE", "KLOBUK_RUN"], "enabled: {enabled}");
         assert!(settings_env(&f, &f.issue).is_empty(), "enabled: {enabled}");
     }
+}
+
+// ---- a start that was cut off ----------------------------------------------------------------------
+
+/// A process of `klobuk` that waits for an agent which never comes up; killed when dropped.
+struct Starter(std::process::Child);
+
+impl Starter {
+    /// Spawns `args` and returns once it has asked for the agent, its `calls`th such call of the test.
+    fn spawn(f: &F, args: &[&str], calls: usize) -> Starter {
+        fake(f)
+            .script(serde_json::json!({ "start_agent": [{ "error": "timeout" }] }))
+            .unwrap();
+        let child = f
+            .repo
+            .klobuk()
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let starter = Starter(child);
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while ops(f).iter().filter(|op| *op == "start_agent").count() < calls {
+            assert!(Instant::now() < deadline, "timed out waiting for the start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        starter
+    }
+}
+
+impl Drop for Starter {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A start window no test waits out.
+fn long_start_window(f: &F) {
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    let long = s.replace(
+        "auto_trust = true",
+        "start_timeout_ms = 600000\nauto_trust = true",
+    );
+    assert_ne!(long, s, "the config template has the trust switch");
+    std::fs::write(&cfg, long).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "config"]);
+}
+
+fn status(f: &F, id: &str) -> Status {
+    store(f).get_issue(&id.parse().unwrap()).unwrap().unwrap().status
+}
+
+const CUT_OFF: &str =
+    "the start was cut off before the session was up; it can be started again from its branch";
+
+#[test]
+fn a_start_of_a_living_process_is_left_alone_and_one_of_a_dead_process_is_ended() {
+    let f = setup();
+    long_start_window(&f);
+    let starter = Starter::spawn(&f, &["run", "start", &f.issue], 1);
+
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(active_run(&f).state, RunState::Starting, "its starter lives");
+    assert_eq!(status(&f, &f.issue), Status::InProgress);
+    let (code, _, msg) = f.repo.err(&["run", "start", &f.issue]);
+    assert_eq!(code, 3, "{msg}");
+
+    drop(starter);
+    // nothing written in the file counts, so the id of a living process (the one of the dead starter,
+    // given out again) does not make the start look alive
+    let lock = f
+        .repo
+        .path()
+        .join(".factory/runs")
+        .join(format!("start-{}.lock", f.issue));
+    std::fs::write(&lock, std::process::id().to_string()).unwrap();
+    f.repo.ok(&["run", "watch"]);
+
+    let run = active_run(&f);
+    assert_eq!(run.state, RunState::Failed);
+    assert_eq!(run.exit_reason.as_deref(), Some(CUT_OFF));
+    assert_eq!(status(&f, &f.issue), Status::Ready);
+    assert!(store(&f).active_claims().unwrap().is_empty());
+
+    // and a new attempt starts
+    fake(&f)
+        .script(serde_json::json!({ "start_agent": [{}] }))
+        .unwrap();
+    let again = f.repo.ok(&["run", "start", &f.issue]);
+    assert_eq!(again["run"]["state"], "working");
+    assert_eq!(again["run"]["attempt"], 2);
+}
+
+#[test]
+fn a_claim_of_a_start_that_never_made_its_run_is_released_and_a_claim_by_hand_is_not() {
+    let f = setup();
+    let claim = |note: Option<&str>| {
+        store(&f)
+            .claim(
+                &f.issue.parse().unwrap(),
+                &NewClaim {
+                    worker: f.issue.clone(),
+                    run_id: None,
+                    worktree: None,
+                    branch: None,
+                    note: note.map(str::to_string),
+                },
+            )
+            .unwrap();
+    };
+    claim(None);
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(status(&f, &f.issue), Status::InProgress, "claimed by hand");
+
+    store(&f).release(&f.issue.parse().unwrap()).unwrap();
+    claim(Some("klobuk run start"));
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(status(&f, &f.issue), Status::Ready);
+    assert!(store(&f).active_claims().unwrap().is_empty());
+}
+
+#[test]
+fn a_reviewer_whose_start_was_cut_off_is_replaced_by_a_fresh_one() {
+    let f = setup();
+    long_start_window(&f);
+    let cfg = f.repo.path().join(".factory/config.toml");
+    let s = std::fs::read_to_string(&cfg).unwrap();
+    let on = s.replacen("[review]\nrequired = false", "[review]\nrequired = true", 1);
+    assert_ne!(on, s, "the config template has the review switch");
+    std::fs::write(&cfg, on).unwrap();
+    git(f.repo.path(), &["add", ".factory/config.toml"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "review"]);
+    f.repo.ok(&["run", "start", &f.issue]);
+    worker_finishes(&f);
+
+    let starter = Starter::spawn(&f, &["serve", "--once"], 2);
+    drop(starter);
+    fake(&f)
+        .script(serde_json::json!({ "start_agent": [{}] }))
+        .unwrap();
+    f.repo.ok(&["serve", "--once"]);
+
+    let runs = store(&f).runs(None, false).unwrap();
+    let reviewers: Vec<RunState> = runs
+        .iter()
+        .filter(|r| r.issue_id.to_string() != f.issue)
+        .map(|r| r.state)
+        .collect();
+    assert_eq!(reviewers, [RunState::Failed, RunState::Working]);
 }
