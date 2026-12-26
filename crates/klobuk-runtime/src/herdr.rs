@@ -342,7 +342,7 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
     }
 
     /// `workspace list` has the labels, `pane list` the folders (Herdr 0.9.5).
-    fn workspaces_of(&self, name: &str, cwd: &Path) -> Result<Vec<String>, RuntimeError> {
+    fn workspaces_of(&self, label: &str, cwd: &Path) -> Result<Vec<WorkspaceRef>, RuntimeError> {
         let list = |group: &str, key: &str| -> Result<Vec<Value>, RuntimeError> {
             let res = self.call(&[s(group), s("list")])?;
             res.get(key)
@@ -350,23 +350,34 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
                 .cloned()
                 .ok_or_else(|| RuntimeError::Protocol(format!("{group} list: no {key} in {res}")))
         };
-        let label = format!("{name} ");
-        let mut ids: Vec<String> = list("workspace", "workspaces")?
+        let labelled: Vec<String> = list("workspace", "workspaces")?
             .iter()
-            .filter(|w| w["label"].as_str().is_some_and(|l| l.starts_with(&label)))
+            .filter(|w| w["label"].as_str() == Some(label))
             .filter_map(|w| w["workspace_id"].as_str().map(str::to_string))
             .collect();
-        if ids.is_empty() {
-            return Ok(ids);
+        if labelled.is_empty() {
+            return Ok(Vec::new());
         }
         let panes = list("pane", "panes")?;
-        ids.retain(|id| {
-            panes.iter().any(|p| {
-                p["workspace_id"].as_str() == Some(id.as_str())
-                    && p["cwd"].as_str().is_some_and(|c| same_folder(Path::new(c), cwd))
-            })
-        });
-        Ok(ids)
+        let mut found = Vec::new();
+        for workspace_id in labelled {
+            let of_it: Vec<&Value> = panes
+                .iter()
+                .filter(|p| p["workspace_id"].as_str() == Some(workspace_id.as_str()))
+                .collect();
+            let all_there = of_it
+                .iter()
+                .all(|p| p["cwd"].as_str().is_some_and(|c| same_folder(Path::new(c), cwd)));
+            if all_there {
+                found.extend(of_it.iter().filter_map(|p| {
+                    Some(WorkspaceRef {
+                        workspace_id: workspace_id.clone(),
+                        pane_id: p["pane_id"].as_str()?.to_string(),
+                    })
+                }));
+            }
+        }
+        Ok(found)
     }
 
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError> {

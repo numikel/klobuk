@@ -134,9 +134,9 @@ pub trait AgentRuntime {
     fn command_lines(&self, _h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
         Ok(Vec::new())
     }
-    /// The ids of the workspaces whose label starts with `name` and a space and that have a pane in
-    /// the folder `cwd`: those `open_workspace` made for it, also one whose ids were never recorded.
-    fn workspaces_of(&self, _name: &str, _cwd: &Path) -> Result<Vec<String>, RuntimeError> {
+    /// Every pane of the workspaces labelled exactly `label` whose panes all stand in the folder
+    /// `cwd`: what `open_workspace` made so, also a workspace whose ids were never recorded.
+    fn workspaces_of(&self, _label: &str, _cwd: &Path) -> Result<Vec<WorkspaceRef>, RuntimeError> {
         Ok(Vec::new())
     }
     /// Recent unwrapped screen text. A runtime may refuse it while the agent works.

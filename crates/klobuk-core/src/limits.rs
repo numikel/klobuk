@@ -631,6 +631,25 @@ mod tests {
     const NOW: i64 = 1_900_000_000;
     const RESET: i64 = NOW + 400_000;
 
+    #[test]
+    fn the_detail_of_a_pause_is_its_line_without_the_beginning() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let pause = |until_resumed| Pause {
+            window: WindowKind::FiveHour,
+            used_percentage: 93.0,
+            resets_at: 3_660,
+            until_resumed,
+        };
+        assert_eq!(
+            pause_detail(&pause(false), now),
+            "5-hour window 93% used, resumes at 01:01"
+        );
+        assert_eq!(
+            pause_detail(&pause(true), now),
+            "until you resume (5-hour window 93% used)"
+        );
+    }
+
     /// A status line run of `session` with the weekly use it last received.
     fn run(session: &str, api_ms: u64, used: f64) -> Value {
         json!({

@@ -124,6 +124,9 @@ struct State {
     /// The label and folder each workspace was opened with.
     #[serde(default)]
     opened_as: BTreeMap<String, (String, PathBuf)>,
+    /// What a pane without an agent runs in place of its idle shell.
+    #[serde(default)]
+    foreground: BTreeMap<String, Vec<String>>,
     agents: BTreeMap<String, Agent>,
     log: Vec<LogEntry>,
 }
@@ -207,6 +210,14 @@ impl FakeRuntime {
         a.info.state = AgentState::Idle;
         self.save(&st)?;
         self.forget_name(name)
+    }
+
+    /// The pane without an agent runs `argv` from now on.
+    pub fn run_in(&self, pane_id: &str, argv: &[&str]) -> Result<(), RuntimeError> {
+        let mut st = self.load()?;
+        let argv = argv.iter().map(ToString::to_string).collect();
+        st.foreground.insert(pane_id.to_string(), argv);
+        self.save(&st)
     }
 
     /// Seeds scripted responses (merged over the current script).
@@ -548,21 +559,23 @@ impl AgentRuntime for FakeRuntime {
         })
     }
 
-    fn workspaces_of(&self, name: &str, cwd: &Path) -> Result<Vec<String>, RuntimeError> {
-        let args = json!({ "name": name, "cwd": cwd.to_string_lossy() });
+    fn workspaces_of(&self, label: &str, cwd: &Path) -> Result<Vec<WorkspaceRef>, RuntimeError> {
+        let args = json!({ "label": label, "cwd": cwd.to_string_lossy() });
         self.with("workspaces_of", args, |st| {
             let scripted = st.script.workspaces_of.pop_front();
             if let Some(why) = scripted.as_ref().and_then(|v| v["error"].as_str()) {
                 return Err(RuntimeError::Io(format!("{why} (fake)")));
             }
-            let label = format!("{name} ");
             Ok(st
                 .opened_as
                 .iter()
-                .filter(|(id, (l, dir))| {
-                    st.workspaces.contains_key(*id) && l.starts_with(&label) && dir == cwd
+                .filter(|(_, (l, dir))| l == label && dir == cwd)
+                .filter_map(|(id, _)| {
+                    Some(WorkspaceRef {
+                        workspace_id: id.clone(),
+                        pane_id: st.workspaces.get(id)?.clone(),
+                    })
                 })
-                .map(|(id, _)| id.clone())
                 .collect())
         })
     }
@@ -577,7 +590,8 @@ impl AgentRuntime for FakeRuntime {
             let Some(a) = st.agents.values().find(|a| a.pane_id == h.pane_id) else {
                 // a pane without an agent holds its shell; a closed one is not there at all
                 return if st.workspaces.values().any(|p| *p == h.pane_id) {
-                    Ok(vec![vec!["pwsh".to_string()]])
+                    let shell = || vec!["pwsh".to_string()];
+                    Ok(vec![st.foreground.get(&h.pane_id).cloned().unwrap_or_else(shell)])
                 } else {
                     Err(RuntimeError::NotFound(format!("pane {} not found", h.pane_id)))
                 };

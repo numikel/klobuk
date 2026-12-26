@@ -3,8 +3,10 @@
 //! ends, so a run that is still `starting` with the lock free has nobody left to start it. No process id
 //! is kept, so one that is used again cannot make a dead start look alive.
 
+use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 
+use super::launch::workspace_label;
 use super::*;
 
 /// The note of the claim a worker's start takes: a claim with it and no run is a start cut off early.
@@ -17,6 +19,21 @@ const CUT_OFF: &str =
 pub(crate) const START_CUT_OFF: &str = "start.cut_off";
 
 pub(crate) const CUT_OFF_EARLY: &str = "a start was cut off before it had a run; the issue is free again";
+
+/// Whether the pane runs a shell and nothing else: no program, and no script or command of the shell.
+/// A runtime that names no process says nothing, so that is no.
+fn only_a_shell(lines: &[Vec<String>]) -> bool {
+    const SHELLS: [&str; 8] = ["pwsh", "powershell", "cmd", "bash", "zsh", "sh", "fish", "nu"];
+    let shell = |argv: &Vec<String>| {
+        let mut args = argv.iter();
+        let program = args.next().map(|p| p.replace('\\', "/").to_lowercase());
+        let name = program.as_deref().and_then(|p| p.rsplit('/').next());
+        // a login shell is named `-bash`
+        let name = name.map(|n| n.trim_start_matches('-').trim_end_matches(".exe"));
+        name.is_some_and(|n| SHELLS.contains(&n)) && args.all(|a| a.starts_with('-'))
+    };
+    !lines.is_empty() && lines.iter().all(shell)
+}
 
 /// Held while a start of its issue goes on; dropping it, or the end of the process, frees the lock.
 pub(super) struct StartLock(#[allow(dead_code)] File);
@@ -55,35 +72,48 @@ impl Worker<'_> {
             let Some(run) = store.get_run(&run.id)?.filter(|r| r.state == RunState::Starting) else {
                 continue;
             };
-            if !self.close_cut_off(&run) {
-                continue;
-            }
             if let Some(issue) = store.get_issue(&run.issue_id)? {
-                ended.push(self.lose_run(&run, &issue, CUT_OFF)?);
+                if self.close_cut_off(&run, &issue) {
+                    ended.push(self.lose_run(&run, &issue, CUT_OFF)?);
+                }
             }
         }
         self.free_claims_without_a_run()?;
         Ok(ended)
     }
 
-    /// Closes what the start of `run` opened, its ids recorded or not. `false` when the runtime cannot
-    /// say or do it: the run is left for the next pass, so that no second agent joins a session that
-    /// may still be there.
-    fn close_cut_off(&self, run: &Run) -> bool {
+    /// Closes what the start of `run` opened and left to a shell, its ids recorded or not: a workspace
+    /// labelled as this start labels it, standing in the worktree, that runs nothing else. The run's
+    /// own session is [`Worker::lose_run`]'s to close. `false` when the runtime cannot say or do it:
+    /// the run is left for the next pass, so that no second agent joins a session that may be there.
+    fn close_cut_off(&self, run: &Run, issue: &Issue) -> bool {
         let cwd = self.ctx.root.join(&run.worktree);
-        let closed = self
-            .rt
-            .workspaces_of(run.issue_id.as_str(), &cwd)
-            .and_then(|found| {
-                for workspace in found {
+        let label = workspace_label(issue);
+        let closed = self.rt.workspaces_of(&label, &cwd).and_then(|panes| {
+            let mut idle: BTreeMap<String, bool> = BTreeMap::new();
+            for pane in panes {
+                let handle = AgentHandle {
+                    name: pane.pane_id.clone(),
+                    pane_id: pane.pane_id,
+                    workspace_id: pane.workspace_id.clone(),
+                };
+                let shell = only_a_shell(&self.rt.command_lines(&handle)?);
+                *idle.entry(pane.workspace_id).or_insert(true) &= shell;
+            }
+            for (workspace, idle) in idle {
+                if idle {
                     match self.rt.close_workspace(&workspace) {
-                        Ok(()) => {}
-                        Err(RuntimeError::NotFound(_)) => {}
+                        Ok(()) | Err(RuntimeError::NotFound(_)) => {}
                         Err(e) => return Err(e),
                     }
+                } else if run.workspace_id.as_ref() != Some(&workspace) {
+                    // the recorded one is judged again by `lose_run`, which records it too
+                    let payload = json!({ "workspace_id": workspace, "reason": NOT_THE_SESSION });
+                    record_workspace(self.ctx, WORKSPACE_LEFT_OPEN, run, payload);
                 }
-                Ok(())
-            });
+            }
+            Ok(())
+        });
         if let Err(e) = &closed {
             telemetry::warn(&format!(
                 "klobuk: the cut-off start of {} is left for later: {e}",

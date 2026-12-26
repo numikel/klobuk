@@ -4589,19 +4589,6 @@ fn a_start_of_a_living_process_is_left_alone_and_one_of_a_dead_process_is_ended(
     assert_eq!(code, 3, "{msg}");
 
     drop(starter);
-    // a workspace whose ids never reached the run, and one of the owner's with a like label
-    let open = |label: &str, cwd: PathBuf| {
-        fake(&f)
-            .open_workspace(&OpenWorkspace {
-                cwd,
-                label: label.into(),
-                env: Vec::new(),
-            })
-            .unwrap()
-            .workspace_id
-    };
-    open(&format!("{} add greeting", f.issue), wt(&f));
-    let owners = open(&format!("{} notes", f.issue), f.repo.path().to_path_buf());
     // nothing written in the file counts, so the id of a living process (the one of the dead starter,
     // given out again) does not make the start look alive
     let lock = f
@@ -4617,7 +4604,7 @@ fn a_start_of_a_living_process_is_left_alone_and_one_of_a_dead_process_is_ended(
     assert_eq!(run.exit_reason.as_deref(), Some(CUT_OFF));
     assert_eq!(status(&f, &f.issue), Status::Ready);
     assert!(store(&f).active_claims().unwrap().is_empty());
-    assert_eq!(fake(&f).open_workspaces(), [owners]);
+    assert!(fake(&f).open_workspaces().is_empty());
 
     // and a new attempt starts
     fake(&f)
@@ -4708,4 +4695,45 @@ fn a_cut_off_start_waits_for_a_runtime_that_can_tell_its_workspaces() {
     f.repo.ok(&["run", "watch"]);
     assert_eq!(active_run(&f).state, RunState::Failed);
     assert!(fake(&f).open_workspaces().is_empty());
+}
+
+#[test]
+fn a_cut_off_start_closes_only_its_own_workspaces_that_run_nothing_but_a_shell() {
+    let f = setup();
+    long_start_window(&f);
+    drop(Starter::spawn(&f, &["run", "start", &f.issue], 1));
+    let open = |label: &str, cwd: PathBuf| {
+        fake(&f)
+            .open_workspace(&OpenWorkspace {
+                cwd,
+                label: label.into(),
+                env: Vec::new(),
+            })
+            .unwrap()
+    };
+    let own = format!("{} add greeting", f.issue);
+    // one whose ids never reached the run
+    open(&own, wt(&f));
+    let other_label = open(&format!("{} notes", f.issue), wt(&f));
+    let other_folder = open(&own, f.repo.path().to_path_buf());
+    let busy = open(&own, wt(&f));
+    fake(&f).run_in(&busy.pane_id, &["vim", "notes.txt"]).unwrap();
+    let script = open(&own, wt(&f));
+    fake(&f)
+        .run_in(&script.pane_id, &["pwsh", "-File", "watch.ps1"])
+        .unwrap();
+
+    f.repo.ok(&["run", "watch"]);
+
+    assert_eq!(active_run(&f).state, RunState::Failed);
+    let kept = [other_label, other_folder, busy.clone(), script.clone()].map(|w| w.workspace_id);
+    assert_eq!(fake(&f).open_workspaces(), kept);
+    let left: Vec<String> = store(&f)
+        .events_since(0, 1_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "workspace.left_open")
+        .map(|e| e.payload["workspace_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(left, [busy.workspace_id, script.workspace_id]);
 }

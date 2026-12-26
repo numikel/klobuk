@@ -137,6 +137,11 @@ pub(super) fn kickoff_text(id: &IssueId) -> String {
     format!("Start {id}: read {FACTORY_DIR}/{RUNS_DIR}/{id}/brief.md and follow it.")
 }
 
+/// The label of the workspace a session of `issue` is started in.
+pub(super) fn workspace_label(issue: &Issue) -> String {
+    format!("{} {}", issue.id, issue.title)
+}
+
 fn starting_elsewhere(id: &IssueId) -> AppError {
     AppError::conflict(format!("another process is starting {id}"))
 }
@@ -296,7 +301,7 @@ impl<'a> Worker<'a> {
             &Launch {
                 run: &run,
                 wt_abs: &wt_abs,
-                label: format!("{id} {}", issue.title),
+                label: workspace_label(&issue),
                 session_name: session_name(id.as_str(), &issue.title),
                 settings_path,
                 model: self.ctx.config.worker.model.clone(),
@@ -860,7 +865,7 @@ impl<'a> Worker<'a> {
             &Launch {
                 run: &rrun,
                 wt_abs: &wt_abs,
-                label: format!("{rid} {}", review.title),
+                label: workspace_label(&review),
                 session_name: session_name(&format!("review-{}", issue.id), &issue.title),
                 settings_path,
                 model: Some(self.ctx.config.review.model.clone()),
