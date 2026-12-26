@@ -587,7 +587,7 @@ fn gate_paths_check(ctx: &Ctx) -> Option<Check> {
         ok: problems.is_empty(),
         required: false,
         detail: if problems.is_empty() {
-            "every pattern matches a file, and all the gates run on main".to_string()
+            "every pattern matches a file, and the gates with `paths` run on main".to_string()
         } else {
             // the continuation lines sit under the detail column
             problems.join("\n                ")

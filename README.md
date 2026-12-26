@@ -306,8 +306,8 @@ paths = ["web/**", "api/schemas/**"]
 - Verification and the merge queue run a gate with `paths` only when the branch changed a matching
   file (a moved file counts with its old and its new path). Otherwise the gate is skipped: the Queue
   view marks it `[-]` `skipped`, and the reviewer is told it did not run.
-- The run on the default branch (`[merge] verify_main_after = true`) skips nothing. Without it no step
-  runs all the gates together.
+- The run on the default branch (`[merge] verify_main_after = true`) skips no gate for its `paths`; it
+  runs the gates whose `when` includes `main`. Without it no step runs all the gates together.
 - `klobuk repo doctor` warns about a pattern that matches no tracked file, about `paths` while
   `verify_main_after` is off and about a gate with `paths` whose `when` leaves out `main`.
 

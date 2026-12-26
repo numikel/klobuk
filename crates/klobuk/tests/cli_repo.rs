@@ -1472,3 +1472,21 @@ fn the_readme_example_of_gates_with_paths_parses_and_runs_what_it_says() {
     assert!(runs("notes/todo.txt").is_empty());
     assert!(config.merge.verify_main_after);
 }
+
+#[test]
+fn doctor_says_only_what_it_checked_about_the_gates_on_main() {
+    // the second gate has no `paths` and never runs on main; this row does not look at it
+    let gates = [
+        python_gate("web", "paths = [\"web/**\"]"),
+        python_gate("ci", "when = [\"merge\"]"),
+    ]
+    .concat();
+    let r = gate_paths_repo(&gates);
+    r.set_config("merge.verify_main_after", "true");
+    let c = doctor_gate_paths(&r).expect("a gate_paths row");
+    assert_eq!(c["ok"], true, "{c}");
+    assert_eq!(
+        c["detail"], "every pattern matches a file, and the gates with `paths` run on main",
+        "{c}"
+    );
+}

@@ -919,8 +919,16 @@ fn enter_on_a_skipped_gate_of_a_verification_says_why_and_never_shows_an_older_r
             .map(|n| gate_cfg(n, &GateWhen::ALL))
             .collect();
         s.issues[0].status = Status::Validating;
-        let run = run_at("asf-134", RunState::Verifying, "2026-11-06T11:00:00Z");
-        s.runs.push(run.clone());
+        // a run whose verification is over and red has failed
+        let state = if running {
+            RunState::Verifying
+        } else {
+            RunState::Failed
+        };
+        let run = run_at("asf-134", state, "2026-11-06T11:00:00Z");
+        if !run.state.is_terminal() {
+            s.runs.push(run.clone());
+        }
         s.all_runs.push(run);
         s.validations.insert(id("asf-134"), vec![validation(gates)]);
         s.gate_live = running.then(|| {
@@ -938,4 +946,15 @@ fn enter_on_a_skipped_gate_of_a_verification_says_why_and_never_shows_an_older_r
         said.contains("gate web skipped, no changed file matches its paths"),
         "{said}"
     );
+    // over: the recorded verification gives its reason
+    let (window, said) = enter_on_web_of_a_verification(desk_with(
+        vec![
+            ran("fmt", true),
+            GateResult::skipped("web", UNMATCHED),
+            ran("test", false),
+        ],
+        false,
+    ));
+    let window = window.unwrap_or_else(|| panic!("no window: {said}"));
+    assert!(window.contains(UNMATCHED), "{window}");
 }
