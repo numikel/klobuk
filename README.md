@@ -579,12 +579,14 @@ middle of an agent's turn. With `[serve] min_battery_percent = 30`
 (`klobuk config set serve.min_battery_percent 30` or the Config view, no restart; `0`, the default, is
 off) `klobuk serve` on battery below 30% starts no new agent, gate or review. What is under way is
 finished: an agent that works keeps working and still gets answers and findings to fix, and a gate run
-in flight is concluded. Merges that need a gate run or would start from the queue wait. When the charger
-is connected the loop goes on by itself.
+in flight is concluded. Nothing new is taken from the merge queue meanwhile; an item whose reviewer
+approves it, or a pull request that is ready, is still merged. When the charger is connected the loop
+goes on by itself.
 
 `serve` prints `waiting for the charger: battery at 23%, below serve.min_battery_percent = 30`, and the
 Now view and the TUI header say the same. The wait is not a stop: the loop keeps watching its runs, and
-`--until-done` does not end because of it (`--max-ticks` still does). `klobuk serve --once` follows the
+`--until-done` does not end because of it. `--max-ticks` still ends the loop, except while a check of
+`main` after a merge (`merge.verify_main_after`) is still to run. `klobuk serve --once` follows the
 setting too.
 
 It works on Windows only. A computer without a battery, or a battery level or power source the system
