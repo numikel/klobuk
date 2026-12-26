@@ -17,6 +17,7 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::cli::Cli;
 use crate::commands::hook::ENV_RUN;
 use crate::git;
+use crate::keep_awake;
 use crate::output::AppError;
 use crate::telemetry;
 use crate::usage_probe::Probe;
@@ -188,8 +189,12 @@ impl Ctx {
         self.brake().pause()
     }
 
-    /// Whether the loop may start one more session (a worker or a reviewer) now.
+    /// Whether the loop may start one more session (a worker or a reviewer) now: not on a low battery
+    /// (see `keep_awake::battery_wait`), and as the usage limits allow.
     pub fn may_start_session(&self) -> Result<bool, AppError> {
+        if keep_awake::battery_wait().is_some() {
+            return Ok(false);
+        }
         self.refresh_reading();
         let brake = self.brake();
         if brake == Brake::Open {

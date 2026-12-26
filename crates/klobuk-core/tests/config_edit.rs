@@ -235,6 +235,11 @@ fn fields_carry_the_labels_and_groups_of_the_view() {
         ("serve.interval_s", "Loop interval (s)", ConfigGroup::Flow),
         ("serve.max_ticks", "Loop tick limit", ConfigGroup::Flow),
         ("serve.keep_awake", "Keep awake", ConfigGroup::Flow),
+        (
+            "serve.min_battery_percent",
+            "Battery floor (%)",
+            ConfigGroup::Flow,
+        ),
         ("gate.slow_tests", "Slow tests to stop", ConfigGroup::Flow),
         ("gate.slow_after_s", "Slow test wait (s)", ConfigGroup::Flow),
         ("commits.max_subject_chars", "Subject limit", ConfigGroup::Flow),
@@ -993,4 +998,17 @@ fn telemetry_is_off_by_default_and_its_switches_can_be_set() {
         );
     }
     assert!(Config::default_toml().contains("[telemetry]"));
+}
+
+#[test]
+fn min_battery_percent_is_off_by_default_and_a_running_loop_picks_it_up() {
+    assert_eq!(Config::from_toml("").unwrap().serve.min_battery_percent, 0);
+    let out = set_key("", "serve.min_battery_percent", "30").unwrap();
+    assert_eq!(Config::from_toml(&out).unwrap().serve.min_battery_percent, 30);
+    assert_eq!(
+        klobuk_core::config_edit::applies("serve.min_battery_percent"),
+        klobuk_core::config_edit::Applies::NextTick
+    );
+    assert!(set_key("", "serve.min_battery_percent", "101").is_err());
+    assert!(set_key("", "serve.min_battery_percent", "-1").is_err());
 }

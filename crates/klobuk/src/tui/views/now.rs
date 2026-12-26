@@ -23,6 +23,7 @@ use super::steps::run_gate_text;
 use crate::commands::repo::{
     all_changes_commands, blocked_merge, listed, listed_first, BlockedMerge, Blocks, Uncommitted,
 };
+use crate::keep_awake::CHARGER_WAIT;
 use crate::tui::app::{Action, View};
 use crate::tui::bindings::*;
 use crate::tui::overlays::InputTarget;
@@ -421,8 +422,11 @@ fn loop_line(info: &LoopInfo) -> Option<String> {
     } else {
         let what = match &info.stopping {
             Some(reason) => format!("stopping: {reason}"),
-            None if info.state.pause_line().is_some() => format!("{mode}, paused for usage limits"),
-            None => mode.to_string(),
+            None => match info.state.pause_line() {
+                Some(line) if line.starts_with(CHARGER_WAIT) => format!("{mode}, {CHARGER_WAIT}"),
+                Some(_) => format!("{mode}, paused for usage limits"),
+                None => mode.to_string(),
+            },
         };
         let place = place
             .clone()

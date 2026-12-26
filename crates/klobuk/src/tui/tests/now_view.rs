@@ -1,5 +1,6 @@
 use super::*;
-use crate::tui::snapshot::PlanView;
+use crate::tui::snapshot::{LoopInfo, PlanView};
+use klobuk_store::serve_pulse::{LoopState, ServeMode};
 
 #[test]
 fn every_needs_you_source_has_its_row_with_label_first_line_age_and_key() {
@@ -1271,4 +1272,34 @@ fn a_long_step_keeps_its_whole_time_apart_from_its_name_and_cost() {
     ] {
         assert!(t.contains(part), "{part:?} missing: {t}");
     }
+}
+
+#[test]
+fn a_loop_that_waits_for_the_charger_says_so_without_the_age_of_a_usage_reading() {
+    let why = "waiting for the charger: battery at 23%, below serve.min_battery_percent = 30";
+    let mut snap = desk(Vec::new());
+    snap.limits = Some(crate::ctx::LimitsLine {
+        text: "limits: 5-hour 42% · read 40 s ago (session)".into(),
+        shorter: Vec::new(),
+        age: Some("40 s".into()),
+        source: Some(klobuk_core::limits::Source::Session),
+    });
+    let mut info = LoopInfo::new(
+        LoopState::Running {
+            mode: ServeMode::Dispatch,
+            age_s: 4,
+            waiting: Vec::new(),
+            paused: Some(why.into()),
+        },
+        ServeMode::Dispatch,
+    );
+    info.pid = Some(4242);
+    snap.set_loop(Some(info));
+    snap.derive();
+    let text = render_to_text(&App::new(snap), 120, 30);
+    assert_eq!(line_of(&text, 1).trim(), why, "{text}");
+    assert!(
+        text.contains("LOOP  dispatch, waiting for the charger · "),
+        "{text}"
+    );
 }

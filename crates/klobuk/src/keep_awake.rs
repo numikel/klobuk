@@ -15,6 +15,7 @@
 //! [`SetThreadExecutionState`]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate
 //! [`PowerSetRequest`]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 
 use klobuk_core::limits::{Pause, WindowKind};
@@ -119,7 +120,45 @@ impl Power {
     }
 }
 
-pub use system::power;
+thread_local! {
+    /// `[serve] min_battery_percent` of the loop on this thread; `0` everywhere else, so that no
+    /// other command is held back.
+    static FLOOR: Cell<u32> = const { Cell::new(0) };
+    #[cfg(test)]
+    static FAKE_POWER: Cell<Option<Power>> = const { Cell::new(None) };
+}
+
+/// What the system says about the power now.
+pub fn power() -> Power {
+    #[cfg(test)]
+    if let Some(power) = FAKE_POWER.get() {
+        return power;
+    }
+    system::power()
+}
+
+/// Stands in for the system on this thread.
+#[cfg(test)]
+pub fn fake_power(power: Power) {
+    FAKE_POWER.set(Some(power));
+}
+
+/// Where the line about the loop waiting on the battery starts.
+pub const CHARGER_WAIT: &str = "waiting for the charger";
+
+/// The loop on this thread starts no agent, gate or review on battery below `floor` percent from now on.
+pub fn guard_battery(floor: u32) {
+    FLOOR.set(floor);
+}
+
+/// Why nothing new starts on this thread right now, read from the system at every call; `None` when
+/// the battery holds nothing back.
+pub fn battery_wait() -> Option<String> {
+    let floor = FLOOR.get();
+    battery_low(power(), floor).map(|percent| {
+        format!("{CHARGER_WAIT}: battery at {percent}%, below serve.min_battery_percent = {floor}")
+    })
+}
 
 /// The battery level that holds back new agents, gates and reviews: on battery, below `floor` percent
 /// (`[serve] min_battery_percent`, `0` is off). `None` when nothing is held.
@@ -345,6 +384,25 @@ mod tests {
                 percent: None
             }
         );
+    }
+
+    #[test]
+    fn the_wait_names_the_level_and_the_floor_and_only_a_guarded_thread_waits() {
+        fake_power(Power {
+            on_battery: true,
+            percent: Some(23),
+        });
+        assert_eq!(battery_wait(), None, "no floor on this thread");
+        guard_battery(30);
+        assert_eq!(
+            battery_wait().as_deref(),
+            Some("waiting for the charger: battery at 23%, below serve.min_battery_percent = 30")
+        );
+        fake_power(Power {
+            on_battery: false,
+            percent: Some(23),
+        });
+        assert_eq!(battery_wait(), None, "the charger is connected");
     }
 
     #[test]

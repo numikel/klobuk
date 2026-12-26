@@ -26,6 +26,7 @@ use crate::commands::merge::{PARKED, PARKED_ERROR};
 use crate::commands::remind::{one_wait_per_ask, owner_asks, waiting_runs, Ask};
 use crate::commands::repo::{listed_first, uncommitted, Uncommitted};
 use crate::ctx::{limits_line, limits_path, read_limits, Ctx, LimitsLine, CONFIG_FILE, FACTORY_DIR};
+use crate::keep_awake::CHARGER_WAIT;
 use crate::output::AppError;
 use crate::update_check::{self, Newer};
 use crate::usage_probe::last_failure;
@@ -295,6 +296,16 @@ impl LoopInfo {
 }
 
 impl Snapshot {
+    /// Takes what is known about the loop. While it waits for the charger the usage limits are left
+    /// out: the header would add the age of their reading to the line about the battery.
+    pub(crate) fn set_loop(&mut self, serve: Option<LoopInfo>) {
+        let waits = serve.as_ref().and_then(|i| i.state.pause_line());
+        if waits.is_some_and(|line| line.starts_with(CHARGER_WAIT)) {
+            self.limits = None;
+        }
+        self.serve = serve;
+    }
+
     /// Whether the QUESTION `comment` asks for a wider file scope.
     fn is_scope_request(&self, comment: i64) -> bool {
         self.questions
@@ -1563,7 +1574,7 @@ pub fn load_snapshot(
     // the lock of the loop, or for a pulse without it the age only: a process lookup is a child process on
     // Windows and the snapshot refreshes every few seconds
     let pulse = serve_pulse::read(&ctx.root).ok().flatten();
-    snap.serve = parse_time(&snap.now).map(|now| {
+    let serve = parse_time(&snap.now).map(|now| {
         let state = serve_pulse::liveness(&ctx.root, pulse.as_ref(), now, None);
         let mode = pulse.as_ref().map_or(ServeMode::Dispatch, |p| p.mode);
         LoopInfo {
@@ -1574,6 +1585,7 @@ pub fn load_snapshot(
             ..LoopInfo::new(state, mode)
         }
     });
+    snap.set_loop(serve);
     snap.merged_today = merged_today(&snap, merge_all);
     // only the tasks the Queue view can show: the history is never pruned, so not all of it is loaded
     let shown: BTreeSet<IssueId> = snap

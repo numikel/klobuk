@@ -139,6 +139,10 @@ const EDITABLE: &[(&str, &str)] = &[
         "Windows only: `klobuk serve` holds off sleep while an agent, a gate or a review works, or work waits for the 5-hour limit reset, on AC power (the screen may turn off)",
     ),
     (
+        "serve.min_battery_percent",
+        "Windows only: on battery below this percentage `klobuk serve` starts no agent, gate or review until the charger is connected (0 to 100; 0: off)",
+    ),
+    (
         "gate.slow_tests",
         "stop the `test` gate once this many tests print `has been running for over 60 seconds` (unset: never; set per [[gate]] in config.toml, here for the one named `test`)",
     ),
@@ -274,6 +278,8 @@ const APPLIES: &[(&str, Applies)] = &[
     ("serve.max_ticks", Applies::NextTick),
     // `serve::serve_loop` asks the refreshed config after every tick
     ("serve.keep_awake", Applies::NextTick),
+    // `serve::tick` hands the refreshed value to the battery guard before anything can start
+    ("serve.min_battery_percent", Applies::NextTick),
     // `stage_specs` builds the gate specs from the refreshed config for every run
     ("gate.slow_tests", Applies::NextTick),
     ("gate.slow_after_s", Applies::NextTick),
@@ -600,6 +606,13 @@ const FIELDS: &[ConfigField] = &[
         group: ConfigGroup::Flow,
         kind: FieldKind::Bool,
         help: "Windows: no sleep while work runs (AC power)",
+    },
+    ConfigField {
+        key: "serve.min_battery_percent",
+        label: "Battery floor (%)",
+        group: ConfigGroup::Flow,
+        kind: FieldKind::Number,
+        help: "Windows: on battery below it, no start (0: off)",
     },
     ConfigField {
         key: "gate.slow_tests",

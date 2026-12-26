@@ -37,6 +37,11 @@
 //! works and while the loop has a move of its own to make, in its next tick or when a pause for the 5-hour
 //! window ends; judged after every tick and around every worker start. `--once` holds nothing.
 //!
+//! With `[serve] min_battery_percent` the loop, on battery below that level, starts no agent, gate or
+//! review (`keep_awake::battery_wait`). It goes on watching its runs, what already works is finished and
+//! concluded, and it goes on by itself once the charger is connected; for `--until-done` the wait is
+//! never `stuck`.
+//!
 //! The config is re-read at the start of every tick (see `ConfigWatch`), so edits take effect
 //! without restarting the loop. Tick reports and the summary carry `questions_waiting`: the
 //! unanswered QUESTIONs to the human plus the runs in `blocked`, i.e. what waits for the operator.
@@ -113,6 +118,9 @@ pub struct TickReport {
     pub reminders: Vec<remind::Sent>,
     /// Why nothing starts and nothing is sent, while a usage limit holds the loop; `null` otherwise.
     pub paused: Option<String>,
+    /// Why no agent, gate or review starts, while the battery is below `[serve] min_battery_percent`;
+    /// `null` otherwise.
+    pub battery_wait: Option<String>,
     /// During a pause: seconds since the newest API response behind the usage reading.
     pub reading_age_s: Option<i64>,
     /// The notification sent in this tick about a pause or its end.
@@ -331,6 +339,7 @@ fn tick(
     beat: &mut dyn FnMut(),
     halted: &dyn Fn() -> bool,
 ) -> Result<TickReport, AppError> {
+    keep_awake::guard_battery(ctx.config.serve.min_battery_percent);
     match gate {
         None => tick_inline(ctx, dispatch, reminders, beat),
         Some(slot) => tick_background(ctx, dispatch, reminders, slot, beat, halted),
@@ -405,15 +414,22 @@ fn tick_inline(
     beat: &mut dyn FnMut(),
 ) -> Result<TickReport, AppError> {
     let worker = Worker::new(ctx)?;
-    // paused for the usage limits: no verification
-    let watch = if ctx.brake().pause().is_some() {
+    let held = keep_awake::battery_wait().is_some();
+    // paused for the usage limits or on a low battery: no verification
+    let watch = if held || ctx.brake().pause().is_some() {
         worker.watch_in(GateMode::Background)?
     } else {
         worker.watch()?
     };
     // the queue goes on during a pause: gates and merges use no account usage, and what they would
     // start or send is held where it is started or sent
-    let merge = tick_all(ctx, false)?;
+    let merge = if held {
+        // no gate runs here: verdicts and pull requests are still looked at
+        merge::retry_removals(ctx)?;
+        merge::poll(ctx, merge::main_check_owed(ctx)?)?
+    } else {
+        tick_all(ctx, false)?
+    };
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat, &|| false)?;
     let limits = limits_news(ctx, &worker, reminders)?;
     // Last, so the notifications see the state this tick has just produced.
@@ -433,6 +449,7 @@ fn tick_inline(
         alerts,
         reminders,
         paused: limits.paused,
+        battery_wait: keep_awake::battery_wait(),
         reading_age_s: limits.reading_age_s,
         limit_notice: limits.notice,
         uncommitted,
@@ -503,13 +520,15 @@ fn tick_background(
     let mut watch = worker.watch_in(GateMode::Background)?;
     transitions.append(&mut watch.transitions);
     watch.transitions = transitions;
-    // a merge would change the tree that a running check of main is testing (or that just came back red)
-    let polled = merge::poll(ctx, main_red || slot.checks_main())?;
+    // a merge would change the tree that a running check of main is testing (or that just came back red),
+    // or one that is still owed while the battery holds the gates back
+    let owed_and_held = keep_awake::battery_wait().is_some() && merge::main_check_owed(ctx)?;
+    let polled = merge::poll(ctx, main_red || slot.checks_main() || owed_and_held)?;
     items.extend(polled.items);
     cleanup.append(polled.cleanup);
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat, halted)?;
 
-    if !main_red && !halted() {
+    if !main_red && !halted() && keep_awake::battery_wait().is_none() {
         let next = merge::start_next(ctx, slot)?;
         items.extend(next.items);
         cleanup.append(next.cleanup);
@@ -541,6 +560,7 @@ fn tick_background(
         alerts,
         reminders,
         paused: limits.paused,
+        battery_wait: keep_awake::battery_wait(),
         reading_age_s: limits.reading_age_s,
         limit_notice: limits.notice,
         uncommitted,
@@ -623,6 +643,9 @@ fn text(t: &TickReport) -> String {
     if let Some(line) = &t.limit_notice {
         s.push_str(&format!("\nnotified: {line}"));
     }
+    if let Some(line) = &t.battery_wait {
+        s.push_str(&format!("\n{line}"));
+    }
     if let Some(line) = &t.paused {
         s.push_str(&format!("\n{line}"));
         if let Some(age) = t.reading_age_s {
@@ -693,7 +716,7 @@ fn work_counts(runs: impl Iterator<Item = RunState>, queue: impl Iterator<Item =
 }
 
 /// What a tick report says that no event does: the JSON output has the events in its place.
-fn log_report(t: &TickReport, checkout_changed: bool, pause_changed: bool) {
+fn log_report(t: &TickReport, checkout_changed: bool, pause_changed: bool, wait_changed: bool) {
     for e in &t.start_errors {
         let issue = e["issue"].as_str().and_then(|s| s.parse::<IssueId>().ok());
         let why = e["message"].as_str().unwrap_or_default();
@@ -712,6 +735,9 @@ fn log_report(t: &TickReport, checkout_changed: bool, pause_changed: bool) {
         telemetry::info(&format!("notified: {line}"));
     }
     if let Some(line) = t.paused.as_ref().filter(|_| pause_changed) {
+        telemetry::warn(line);
+    }
+    if let Some(line) = t.battery_wait.as_ref().filter(|_| wait_changed) {
         telemetry::warn(line);
     }
     if let Some(u) = &t.uncommitted {
@@ -769,7 +795,8 @@ struct Assessment {
     /// This serve will start a worker next tick: `--dispatch` is on, the allocation plan has a slot
     /// and the one-session rule lets it start (a pause is `paused`). Without `--dispatch` nothing here ever starts work, so a plan slot is no progress.
     can_start: bool,
-    /// The loop is paused for the usage limits: that it starts nothing is no dead end.
+    /// The loop is paused for the usage limits or waits for the charger: that it starts nothing is no
+    /// dead end.
     paused: bool,
     /// See `questions_waiting`.
     questions_waiting: usize,
@@ -829,7 +856,7 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
                         .as_deref()
                         .is_some_and(|e| !e.starts_with(PARKED_ERROR))
         });
-    let paused = ctx.brake().pause().is_some();
+    let paused = ctx.brake().pause().is_some() || keep_awake::battery_wait().is_some();
     // The plan shells out to git, so only ask for it when its answer decides "stuck". A slot is not
     // enough: without a usage reading a waiting worker holds back the next start. A pause is left out,
     // `decide` judges it by itself.
@@ -1363,7 +1390,7 @@ pub fn run(cli: &Cli, a: &ServeArgs) -> Result<Rendered, AppError> {
         let t = t?;
         if a.log_format == LogFormat::Json {
             // the warning above already listed the uncommitted files; a pause is news to this one tick
-            log_report(&t, false, true);
+            log_report(&t, false, true, true);
             return Rendered::new(&t, "");
         }
         let report = text(&t);
@@ -1477,6 +1504,8 @@ fn serve_loop(
     let mut ticks: u64 = 0;
     // whether the last tick found the loop paused for the usage limits
     let mut was_paused = false;
+    // whether the last tick found the battery too low to start anything
+    let mut was_waiting = false;
     // what the last printed notice said the loop waits for; empty while it does not wait
     let mut announced: Vec<(IssueId, WaitKind)> = Vec::new();
     let root = ctx.root.clone();
@@ -1511,7 +1540,10 @@ fn serve_loop(
         let tick_ok = match ticked {
             Ok(t) => {
                 moved = frees_work(&t.merge.items, &t.closed_epics);
-                hb.set_paused(t.paused.as_deref());
+                // the battery holds back more than a usage pause (gates too), so its line goes first
+                hb.set_paused(t.battery_wait.as_deref().or(t.paused.as_deref()));
+                let wait_changed = t.battery_wait.is_some() != was_waiting;
+                was_waiting = t.battery_wait.is_some();
                 let pause_changed = t.paused.is_some() != was_paused;
                 was_paused = t.paused.is_some();
                 // a file that turns uncommitted while the loop runs is said at once
@@ -1519,8 +1551,9 @@ fn serve_loop(
                 warned = t.uncommitted.clone();
                 if a.log_format == LogFormat::Json {
                     drain(&mut hb.events, ctx);
-                    log_report(&t, checkout_changed, pause_changed);
+                    log_report(&t, checkout_changed, pause_changed, wait_changed);
                 } else if pause_changed
+                    || wait_changed
                     || t.limit_notice.is_some()
                     || !t.promoted.is_empty()
                     || !t.closed_epics.is_empty()
@@ -2065,6 +2098,115 @@ mod tests {
                 .unwrap()
                 .busy
         );
+    }
+
+    /// A loop with a floor of 30 percent, on the battery at `percent` or on the charger.
+    fn power(on_battery: bool, percent: u8) {
+        crate::keep_awake::fake_power(crate::keep_awake::Power {
+            on_battery,
+            percent: Some(percent),
+        });
+    }
+
+    /// A repository with one ready task and one queued merge item of another.
+    fn floor_fixture(dir: &std::path::Path) -> (Ctx, IssueId) {
+        use klobuk_core::{NewIssue, LANE_HUMAN};
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let task = |title: &str, status| {
+            store
+                .create_issue(&NewIssue {
+                    title: title.into(),
+                    status,
+                    file_scope: vec![format!("{title}/**")],
+                    ..NewIssue::default()
+                })
+                .unwrap()
+                .id
+        };
+        task("greeting", klobuk_core::Status::Ready);
+        let queued = task("farewell", klobuk_core::Status::InReview);
+        store.enqueue_merge(&queued, None, "feat/farewell").unwrap();
+        let mut config = klobuk_core::Config::default();
+        config.worker.runtime = "fake".into();
+        config.serve.min_battery_percent = 30;
+        let ctx = Ctx {
+            root: dir.to_path_buf(),
+            config,
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        };
+        (ctx, queued)
+    }
+
+    fn one_tick(ctx: &Ctx, slot: Option<&mut GateSlot>) -> TickReport {
+        tick(ctx, true, &mut RemindState::new(), slot, &mut || {}, &|| false).unwrap()
+    }
+
+    #[test]
+    fn on_a_low_battery_a_tick_starts_nothing_and_says_why_until_the_charger_is_back() {
+        for background in [true, false] {
+            let dir = tempfile::Builder::new()
+                .prefix("klobuk-serve-")
+                .tempdir()
+                .unwrap();
+            let (ctx, queued) = floor_fixture(dir.path());
+            let mut slot = background.then(|| GateSlot::reporting_to(&ctx.root));
+            let queued_state = |ctx: &Ctx| ctx.store.merge_queue().unwrap()[0].state;
+
+            power(true, 12);
+            let held = one_tick(&ctx, slot.as_mut());
+            assert!(
+                held.started.is_empty() && held.start_errors.is_empty(),
+                "no worker"
+            );
+            assert_eq!(queued_state(&ctx), MergeState::Queued, "no gate and no review");
+            assert!(!ctx.may_start_session().unwrap());
+            let why = "waiting for the charger: battery at 12%, below serve.min_battery_percent = 30";
+            assert_eq!(held.battery_wait.as_deref(), Some(why));
+            assert!(text(&held).contains(why), "{}", text(&held));
+
+            power(false, 12);
+            let back = one_tick(&ctx, slot.as_mut());
+            assert_eq!(back.battery_wait, None);
+            assert!(
+                !back.started.is_empty() || !back.start_errors.is_empty(),
+                "the ready task is tried ({queued})"
+            );
+            assert_ne!(queued_state(&ctx), MergeState::Queued, "the queue goes on");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_waits_for_the_charger_is_not_stuck() {
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let (ctx, _) = floor_fixture(dir.path());
+        let gate = GateSlot::reporting_to(&ctx.root);
+        crate::keep_awake::guard_battery(30);
+        power(true, 12);
+        // without --dispatch a ready task and nothing running is otherwise a dead end
+        let item = ctx.store.merge_queue().unwrap()[0].id;
+        let parked = klobuk_core::MergePatch {
+            state: Some(MergeState::Failed),
+            ..klobuk_core::MergePatch::default()
+        };
+        ctx.store.update_merge(item, &parked).unwrap();
+        let held = assess(&ctx, false, &gate).unwrap();
+        assert!(held.paused);
+        assert_eq!(decide(&held, 5, None, true, true), None);
+        power(false, 12);
+        let back = assess(&ctx, false, &gate).unwrap();
+        assert_eq!(decide(&back, 5, None, true, true), Some(StopReason::Stuck));
     }
 
     /// `decide` as the loop runs by default (it waits for the owner).
