@@ -387,6 +387,26 @@ fn keep_awake_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// The `[serve] min_battery_percent` in force. Advisory like `keep_awake`: every value is a choice.
+fn min_battery_check(ctx: &Ctx) -> Check {
+    let floor = ctx.config.serve.min_battery_percent;
+    let mut detail = match floor {
+        0 => "off (Windows only): the loop starts work at any battery level \
+              (`klobuk config set serve.min_battery_percent 30`)"
+            .to_string(),
+        n => format!("{n}% (Windows only): on battery below it the loop starts no agent, gate or review"),
+    };
+    if !cfg!(windows) {
+        detail.push_str("; it does nothing on this system: only Windows is supported");
+    }
+    Check {
+        name: "min_battery",
+        ok: true,
+        required: false,
+        detail,
+    }
+}
+
 /// A newer release of klobuk, asked for here when the daily request is due. No row without one and
 /// none with `[updates] check = false`; advisory (`required: false`).
 fn update_row(ctx: &Ctx) -> Option<Check> {
@@ -703,6 +723,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(private_check());
     checks.push(loop_check(&ctx));
     checks.push(keep_awake_check(&ctx));
+    checks.push(min_battery_check(&ctx));
     checks.push(telemetry_check(&ctx));
     checks.extend(update_row(&ctx));
     let ok = checks.iter().filter(|c| c.required).all(|c| c.ok);

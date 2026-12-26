@@ -1082,6 +1082,15 @@ on Windows while the computer is on the charger or mains power.
 klobuk config set serve.keep_awake true
 ```
 
+A laptop that may lose its charger can be told to start nothing new on a low battery. With the command
+below the loop, on battery below 30%, starts no agent, gate or review, finishes what is under way, shows
+`waiting for the charger` and goes on by itself when the charger is back. This works on Windows only; on
+Linux and macOS the setting does nothing.
+
+```powershell
+klobuk config set serve.min_battery_percent 30
+```
+
 If another loop already runs in this project, stop it first with `X`. Then type in Herdr:
 
 ```powershell

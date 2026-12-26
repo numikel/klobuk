@@ -495,6 +495,29 @@ fn doctor_says_whether_keep_awake_is_on_and_where_it_works() {
 }
 
 #[test]
+fn doctor_says_what_the_battery_floor_is_and_that_it_works_on_windows_only() {
+    let r = Repo::initialised();
+    for floor in ["0", "30"] {
+        r.klobuk()
+            .args(["config", "set", "serve.min_battery_percent", floor])
+            .assert()
+            .success();
+        let out = r.klobuk().args(["repo", "doctor", "--json"]).output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let c = check(&v["result"], "min_battery").clone();
+        assert_eq!(
+            (c["ok"].clone(), c["required"].clone()),
+            (true.into(), false.into()),
+            "{c}"
+        );
+        let d = c["detail"].as_str().unwrap();
+        assert!(d.starts_with(if floor == "0" { "off" } else { "30%" }), "{d}");
+        assert!(d.contains("Windows"), "{d}");
+        assert_eq!(d.contains("does nothing on this system"), !cfg!(windows), "{d}");
+    }
+}
+
+#[test]
 fn doctor_reports_a_loop_that_never_ran() {
     let r = Repo::initialised();
     let c = doctor_loop(&r);

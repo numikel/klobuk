@@ -53,7 +53,7 @@ fn the_view_has_one_row_per_field_and_the_old_names_are_kept() {
 #[test]
 fn it_lists_the_groups_with_labels_instead_of_dotted_keys_at_120_columns() {
     let a = view(BUDGETS);
-    let t = render_to_text(&a, 120, 57);
+    let t = render_to_text(&a, 120, 58);
     for title in ["MODELS", "BUDGETS", "FLOW", "NOTIFICATIONS"] {
         assert!(t.contains(&format!(" {title}")), "{title}:\n{t}");
     }
@@ -204,7 +204,7 @@ fn the_note_says_where_the_value_is_saved_and_when_it_applies() {
     // the first row (Planning) is selected: only `klobuk plan` reads it
     let t = render_to_text(&view(BUDGETS), 120, 30);
     assert!(t.contains(PLAN_NOTE), "{t}");
-    let t = render_to_text(&view(BUDGETS), 120, 57);
+    let t = render_to_text(&view(BUDGETS), 120, 58);
     let note_at = t.lines().position(|l| l.contains(PLAN_NOTE)).unwrap();
     let last_row = t.lines().position(|l| l.contains("Telemetry sessions")).unwrap();
     assert_eq!(
@@ -908,6 +908,26 @@ fn the_gates_and_their_paths_are_listed_under_the_settings_at_80_columns() {
     assert!(t.contains("tools/codegen/**"), "{t}");
     assert!(t.contains(fields().last().unwrap().label), "{t}");
     // no gates, no section
-    let t = render_to_text(&view(Config::default_toml()), 120, 57);
+    let t = render_to_text(&view(Config::default_toml()), 120, 58);
     assert!(!t.contains(" GATES"), "{t}");
+}
+
+#[test]
+fn the_battery_floor_is_typed_in_the_view() {
+    let mut a = config_app(Config::default_toml(), "serve.min_battery_percent");
+    let t = render_to_text(&a, 120, 30);
+    assert!(t.contains("Battery floor (%)"), "{t}");
+    assert!(
+        t.contains("Windows: on battery below it, no start (0: off)"),
+        "{t}"
+    );
+    a.handle_key(code(KeyCode::Enter));
+    a.handle_key(code(KeyCode::Backspace));
+    a.handle_key(key('3'));
+    a.handle_key(key('0'));
+    let action = a.handle_key(code(KeyCode::Enter));
+    assert!(
+        matches!(action, Action::SetConfig(ref k, ref v) if k == "serve.min_battery_percent" && v == "30"),
+        "{action:?}"
+    );
 }

@@ -836,3 +836,21 @@ fn the_commit_rules_are_listed_off_and_set_like_the_other_keys() {
     }
     assert_eq!(config_bytes(&r), before);
 }
+
+#[test]
+fn the_battery_floor_is_off_by_default_and_is_set_within_0_to_100() {
+    let r = Repo::initialised();
+    let shown = r.ok(&["config", "show"]);
+    let rows = shown.as_array().unwrap();
+    assert_eq!(entry(rows, "serve.min_battery_percent")["value"], 0);
+    let set = r.ok(&["config", "set", "serve.min_battery_percent", "30"]);
+    assert_eq!(set["note"], NEXT_TICK, "{set}");
+    let before = config_bytes(&r);
+    let refused = r
+        .klobuk()
+        .args(["config", "set", "serve.min_battery_percent", "101"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(config_bytes(&r), before);
+}
