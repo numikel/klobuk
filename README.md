@@ -266,6 +266,51 @@ Gates are the commands that must pass before anything is merged: formatter, lint
 build. Put the same commands your CI runs. The full annotated template is in
 [Configuration](#configuration).
 
+#### Gates that run only for some files
+
+In a repository with two parts, the tests of one part need not run for a change in the other. `paths`
+lists the files a gate is about, as the globs of a `file_scope`. A repository with a Python backend in
+`api/` and a React frontend in `web/`:
+
+```toml
+[merge]
+verify_main_after = true          # run every gate on the default branch after each merge
+
+[[gate]]
+name = "api-lint"
+cmd = ["python", "-m", "ruff", "check", "api"]
+paths = ["api/**"]
+
+[[gate]]
+name = "api-test"
+cmd = ["python", "-m", "pytest", "api"]
+paths = ["api/**"]
+
+[[gate]]
+name = "web-install"              # a worktree starts without node_modules
+cmd = ["npm.cmd", "--prefix", "web", "ci"]        # "npm" on Linux and macOS
+paths = ["web/**", "api/schemas/**"]
+
+[[gate]]
+name = "web-test"
+cmd = ["npm.cmd", "--prefix", "web", "test"]
+paths = ["web/**", "api/schemas/**"]
+```
+
+> **Warning:** when the backend changes data the frontend uses, name those files in both gates.
+> Here `api/schemas/**` holds the shapes of the responses, so the web gates list it too. Without it,
+> a branch that renames a field passes the backend tests, is merged, and breaks the frontend without
+> a frontend test ever running.
+
+- A gate without `paths` always runs.
+- Verification and the merge queue run a gate with `paths` only when the branch changed a matching
+  file (a moved file counts with its old and its new path). Otherwise the gate is skipped: the Queue
+  view marks it `[-]` `skipped`, and the reviewer is told it did not run.
+- The run on the default branch (`[merge] verify_main_after = true`) skips nothing. Without it no step
+  runs all the gates together.
+- `klobuk repo doctor` warns about a pattern that matches no tracked file, about `paths` while
+  `verify_main_after` is off and about a gate with `paths` whose `when` leaves out `main`.
+
 ### 2. Plan the work
 
 Write the idea down as Markdown, then let the planner turn it into a PRD and issues:
@@ -1111,6 +1156,7 @@ pre_trust = false         # write hasTrustDialogAccepted into ~/.claude.json bef
 
 # Gates run in order; first failure stops. `when` picks the stages: verify (worker verification),
 # merge (after the rebase in the queue), main (repo root after the merge). Default: all three.
+# `paths` (globs) runs a gate in verify and merge only for a branch that changed a matching file.
 # [[gate]]
 # name = "fmt"
 # cmd = ["cargo", "fmt", "--all", "--", "--check"]
@@ -1118,6 +1164,7 @@ pre_trust = false         # write hasTrustDialogAccepted into ~/.claude.json bef
 # name = "test"
 # cmd = ["cargo", "test", "--workspace"]
 # timeout_s = 900
+# paths = ["crates/**", "Cargo.*"]
 # [[gate]]
 # name = "ci"
 # cmd = ["bash", "scripts/ci-local.sh"]   # e.g. the same job your CI runs
@@ -1244,7 +1291,7 @@ reported and never fatal.
 | Command | Purpose |
 | --- | --- |
 | `klobuk repo init [--prefix p]` | Create `.factory/` (config + database); idempotent, adopts a committed config |
-| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, worktrees, private, and a newer release when one is out); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it |
+| `klobuk repo status` / `klobuk repo doctor` | Counts per status, claims and the latest usage-limit reading / environment and store health (git, config, database, herdr, claude, gates, github, gitignore, worktrees, private, and a newer release when one is out); `gates` warns about a gate whose program (or cargo subcommand) is not installed and says how to get it; `gate_paths` warns about [gates with `paths`](#gates-that-run-only-for-some-files) |
 | `klobuk config show` / `klobuk config set <key> <value>` | Read and change the editable settings in `.factory/config.toml` (validated, comments kept) |
 | `klobuk issue list [--status s] [--type t] [--label l] [--ready]` | List issues |
 | `klobuk issue show <id> [--dossier]` | One issue with dependencies; `--dossier` adds comments and hand-offs |

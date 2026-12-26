@@ -344,7 +344,7 @@ running yet.
 | `hotspots` | Files that two agents never change at the same time. |
 | `budget_usd` | The cost limit of one task. Past it the agent stops and asks you. |
 | `allowed_tools` | What an agent may always do without asking. For the rest Claude Code decides whether to ask you. |
-| `[[gate]]` | A gate: a command that must succeed before a change joins the project. |
+| `[[gate]]` | A gate: a command that must succeed before a change joins the project. With `paths` it runs only when the task changed [one of those files](#i-already-have-a-project-and-want-to-add-klobuk-to-it). |
 | `[review]` | A second agent, the reviewer, reads every change and edits nothing. It costs money but catches mistakes the tests do not see. |
 
 ### 3. Describe the idea
@@ -968,6 +968,22 @@ timeout_s = 600
 Add the same commands to `allowed_tools`, for example `"Bash(npm *)"`, and the dependency file and
 the lock file to `hotspots`. Every agent works in its own copy of the repository, which has no
 `node_modules` folder. If the project needs it, add a gate with `npm.cmd ci` at the beginning.
+
+A project with two separate parts, for example a server and a web page, can run each gate only for
+its own part. Add `paths` to the gate:
+
+```text
+[[gate]]
+name = "web-test"
+cmd = ["npm.cmd", "--prefix", "web", "test"]
+paths = ["web/**", "api/schemas/**"]
+```
+
+This gate runs only when a task changed a file in `web` or in `api/schemas`. Otherwise the Queue
+window marks it `[-]` `skipped`. When one part changes data the other part uses, name those files in
+both gates. Then type `klobuk config set merge.verify_main_after true`, so that all the gates still run
+together after each change joins the project. There is a fuller example in the
+[README](../README.md#gates-that-run-only-for-some-files).
 
 ```powershell
 klobuk repo doctor

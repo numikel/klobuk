@@ -1,5 +1,7 @@
 mod common;
 
+use std::path::Path;
+
 use assert_cmd::prelude::*;
 use common::Repo;
 use predicates::prelude::*;
@@ -1436,4 +1438,37 @@ fn doctor_names_a_gate_with_paths_that_main_would_not_run_either() {
             "{detail}"
         );
     }
+}
+
+/// The config block under the README heading about gates and `paths`, read as the program reads it.
+#[test]
+fn the_readme_example_of_gates_with_paths_parses_and_runs_what_it_says() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let (_, section) = readme
+        .split_once("#### Gates that run only for some files")
+        .expect("the section");
+    let block = section.split("```").nth(1).expect("a fenced block");
+    let toml = block.strip_prefix("toml\n").expect("a toml block");
+    let config = klobuk_core::config::Config::from_toml(toml).unwrap();
+
+    let runs = |changed: &str| -> Vec<&str> {
+        let changed = vec![changed.to_string()];
+        config
+            .gates
+            .iter()
+            .filter(|g| g.skip_reason(Some(&changed)).is_none())
+            .map(|g| g.name.as_str())
+            .collect()
+    };
+    assert_eq!(runs("api/views.py"), ["api-lint", "api-test"]);
+    assert_eq!(runs("web/src/App.tsx"), ["web-install", "web-test"]);
+    // data both sides use: every gate
+    assert_eq!(
+        runs("api/schemas/order.py"),
+        ["api-lint", "api-test", "web-install", "web-test"]
+    );
+    assert!(runs("notes/todo.txt").is_empty());
+    assert!(config.merge.verify_main_after);
 }
