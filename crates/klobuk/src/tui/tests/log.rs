@@ -1214,6 +1214,23 @@ fn a_lost_session_reads_as_lost_not_as_a_failed_verification() {
 }
 
 #[test]
+fn a_start_cut_off_before_its_run_says_what_happened() {
+    let s = log_desk(vec![ev(
+        1,
+        "2026-11-06T11:50:00Z",
+        "start.cut_off",
+        Some("asf-24"),
+        serde_json::json!({}),
+    )]);
+    let shown = lines(&s);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(
+        shown[0].contains("a start was cut off before it had a run; the issue is free again"),
+        "{shown:?}"
+    );
+}
+
+#[test]
 fn a_reviewer_that_was_lost_says_so() {
     let payload = serde_json::json!({ "lost_reviewer": "asf-31" });
     let s = log_desk(vec![ev(

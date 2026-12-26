@@ -14,7 +14,6 @@ call report {"pane_id":"f:p1","title":"asf-1","tokens":[["issue","asf-1"],["budg
 call start_agent {"args":["--permission-mode","auto","--settings","<repo>/.worktrees/asf-1/.factory/runs/asf-1/settings.json","--session-id","<session1>","--name","asf-1-add-greeting"],"name":"asf-1","pane_id":"f:p1"}
 
 == one tick of a new loop
-event workspace.closed issue=asf-1 run=<run1> actor=orchestrator {"workspace_id":"f:w1"}
 event run.state issue=asf-1 run=<run1> actor=- {"from":"starting","reason":"the start was cut off before the session was up; it can be started again from its branch","to":"failed"}
 event run.lost issue=asf-1 run=<run1> actor=orchestrator {"reason":"the start was cut off before the session was up; it can be started again from its branch"}
 event claim.released issue=asf-1 run=- actor=asf-1 {"worker":"asf-1"}

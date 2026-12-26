@@ -30,8 +30,10 @@ use crate::tui::theme::{Mark, Theme};
 use crate::tui::views::agents;
 use crate::tui::views::queue::GATES_REUSED_TEXT;
 use crate::worker::{COST_OFFSET, GO_ON, REOPENED, REOPENING, REOPEN_FAILED};
+use crate::worker::{
+    CUT_OFF_EARLY, START_CUT_OFF, VERIFY_RERUN, WORKSPACE_CLOSED, WORKSPACE_CLOSE_FAILED, WORKSPACE_LEFT_OPEN,
+};
 use crate::worker::{DIALOG_RETURNED, PROMPT_RESUBMITTED, PROMPT_UNCONFIRMED, PROMPT_UNSENT, RUN_VERIFIED};
-use crate::worker::{VERIFY_RERUN, WORKSPACE_CLOSED, WORKSPACE_CLOSE_FAILED, WORKSPACE_LEFT_OPEN};
 
 /// The sentence of an empty log.
 pub const EMPTY: &str = "Nothing has happened yet. Events appear here as the factory works.";
@@ -773,6 +775,7 @@ fn describe(snap: &Snapshot, idx: usize) -> Option<Said> {
             let sha = text(e, "head").map(|h| h.chars().take(7).collect::<String>());
             said(Sym::Done, format!("merged into {}", snap.branch), &[sha])
         }
+        START_CUT_OFF => said(Sym::Failed, CUT_OFF_EARLY, &[]),
         WORKSPACE_CLOSED => said(
             Sym::Done,
             format!(

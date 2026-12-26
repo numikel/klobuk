@@ -34,6 +34,8 @@
 //! A scripted `open_workspace` entry `{"error":"…"}` is a runtime that cannot be reached: no workspace
 //! is made.
 //!
+//! A scripted `workspaces_of` entry `{"error":"…"}` makes that call fail.
+//!
 //! `restart_computer` turns an agent into the session Herdr reopens after a restart, as
 //! `command_lines` then shows.
 //!

@@ -4654,6 +4654,8 @@ fn a_claim_of_a_start_that_never_made_its_run_is_released_and_a_claim_by_hand_is
     f.repo.ok(&["run", "watch"]);
     assert_eq!(status(&f, &f.issue), Status::Ready);
     assert!(store(&f).active_claims().unwrap().is_empty());
+    let events = store(&f).events_since(0, 1_000).unwrap();
+    assert_eq!(events.iter().filter(|e| e.kind == "start.cut_off").count(), 1);
 }
 
 #[test]

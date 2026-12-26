@@ -93,6 +93,7 @@ pub(super) const ALLOWED: &[(&str, Level, &[&str])] = &[
     ("run.turn_held", Info, &["tool_calls"]),
     ("run.verified", Info, &["head"]),
     ("run.verify_rerun", Info, &["head", "gate", "reason", "limit_s"]),
+    ("start.cut_off", Warn, &[]),
     ("store.imported", Info, &["issues_created", "issues_updated", "deps", "comments", "skipped"]),
     ("validation.recorded", Info, &["id", "kind", "attempt", "ok"]),
     ("workspace.close_failed", Warn, &["workspace_id"]),

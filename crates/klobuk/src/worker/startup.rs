@@ -13,7 +13,10 @@ pub(super) const START_NOTE: &str = "klobuk run start";
 const CUT_OFF: &str =
     "the start was cut off before the session was up; it can be started again from its branch";
 
-const CUT_OFF_EARLY: &str = "a start was cut off before it had a run; the issue is free again";
+/// Event for an issue freed after a start that was cut off before it had a run.
+pub(crate) const START_CUT_OFF: &str = "start.cut_off";
+
+pub(crate) const CUT_OFF_EARLY: &str = "a start was cut off before it had a run; the issue is free again";
 
 /// Held while a start of its issue goes on; dropping it, or the end of the process, frees the lock.
 pub(super) struct StartLock(#[allow(dead_code)] File);
@@ -74,10 +77,7 @@ impl Worker<'_> {
             .and_then(|found| {
                 for workspace in found {
                     match self.rt.close_workspace(&workspace) {
-                        Ok(()) => {
-                            let payload = json!({ "workspace_id": workspace });
-                            record_workspace(self.ctx, WORKSPACE_CLOSED, run, payload);
-                        }
+                        Ok(()) => {}
                         Err(RuntimeError::NotFound(_)) => {}
                         Err(e) => return Err(e),
                     }
@@ -114,6 +114,14 @@ impl Worker<'_> {
                 continue;
             }
             store.release(&id)?;
+            // the Log leaves STATUS comments out, so the event is what it shows
+            store.append_event(&NewEvent {
+                kind: START_CUT_OFF.into(),
+                issue_id: Some(id.clone()),
+                run_id: None,
+                actor: Some(LANE_ORCHESTRATOR.into()),
+                payload: json!({}),
+            })?;
             store.add_comment(&NewComment {
                 issue_id: id,
                 author: LANE_ORCHESTRATOR.to_string(),
