@@ -124,6 +124,8 @@ thread_local! {
     /// `[serve] min_battery_percent` of the loop on this thread; `0` everywhere else, so that no
     /// other command is held back.
     static FLOOR: Cell<u32> = const { Cell::new(0) };
+    /// Whether [`battery_wait`] has held something back since the last [`guard_battery`].
+    static WAITED: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static FAKE_POWER: Cell<Option<Power>> = const { Cell::new(None) };
 }
@@ -149,6 +151,14 @@ pub const CHARGER_WAIT: &str = "waiting for the charger";
 /// The loop on this thread starts no agent, gate or review on battery below `floor` percent from now on.
 pub fn guard_battery(floor: u32) {
     FLOOR.set(floor);
+    WAITED.set(false);
+}
+
+/// Whether the battery holds something back now, or has held it since the last [`guard_battery`]: what a
+/// tick left undone stays undone until the next one, although the charger may be connected by now.
+pub fn waited_for_charger() -> bool {
+    let now = battery_wait().is_some();
+    now || WAITED.get()
 }
 
 /// Why nothing new starts on this thread right now, read from the system at every call; `None` when
@@ -156,6 +166,7 @@ pub fn guard_battery(floor: u32) {
 pub fn battery_wait() -> Option<String> {
     let floor = FLOOR.get();
     battery_low(power(), floor).map(|percent| {
+        WAITED.set(true);
         format!("{CHARGER_WAIT}: battery at {percent}%, below serve.min_battery_percent = {floor}")
     })
 }

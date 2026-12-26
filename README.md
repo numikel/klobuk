@@ -580,11 +580,13 @@ middle of an agent's turn. With `[serve] min_battery_percent = 30`
 off) `klobuk serve` on battery below 30% starts no new agent, gate or review. What is under way is
 finished: an agent that works keeps working and still gets answers and findings to fix, and a gate run
 in flight is concluded. Nothing new is taken from the merge queue meanwhile; an item whose reviewer
-approves it, or a pull request that is ready, is still merged. When the charger is connected the loop
-goes on by itself.
+approves it, or a pull request that is ready, is still merged, except with `merge.verify_main_after`:
+each merge then needs a check of `main`, so merges wait too. When the charger is connected the loop goes
+on by itself.
 
 `serve` prints `waiting for the charger: battery at 23%, below serve.min_battery_percent = 30`, and the
-Now view and the TUI header say the same. The wait is not a stop: the loop keeps watching its runs, and
+TUI shows the same line under its header; the Now view adds `waiting for the charger` to the loop's line.
+The wait is not a stop: the loop keeps watching its runs, and
 `--until-done` does not end because of it. `--max-ticks` still ends the loop, except while a check of
 `main` after a merge (`merge.verify_main_after`) is still to run. `klobuk serve --once` follows the
 setting too.

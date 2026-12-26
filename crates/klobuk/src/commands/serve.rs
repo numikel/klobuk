@@ -423,10 +423,11 @@ fn tick_inline(
     };
     // the queue goes on during a pause: gates and merges use no account usage, and what they would
     // start or send is held where it is started or sent
-    let merge = if held {
+    // asked again: a verification above can take long enough for the battery to fall below the floor
+    let merge = if keep_awake::battery_wait().is_some() {
         // no gate runs here: verdicts and pull requests are still looked at
         merge::retry_removals(ctx)?;
-        merge::poll(ctx, merge::main_check_owed(ctx)?)?
+        merge::poll(ctx, holds_main(ctx))?
     } else {
         tick_all(ctx, false)?
     };
@@ -520,10 +521,9 @@ fn tick_background(
     let mut watch = worker.watch_in(GateMode::Background)?;
     transitions.append(&mut watch.transitions);
     watch.transitions = transitions;
-    // a merge would change the tree that a running check of main is testing (or that just came back red),
-    // or one that is still owed while the battery holds the gates back
-    let owed_and_held = keep_awake::battery_wait().is_some() && merge::main_check_owed(ctx)?;
-    let polled = merge::poll(ctx, main_red || slot.checks_main() || owed_and_held)?;
+    // a merge would change the tree that a running check of main is testing (or that just came back red)
+    let battery_holds = keep_awake::battery_wait().is_some() && holds_main(ctx);
+    let polled = merge::poll(ctx, main_red || slot.checks_main() || battery_holds)?;
     items.extend(polled.items);
     cleanup.append(polled.cleanup);
     let done = promote_and_dispatch(ctx, &worker, dispatch, beat, halted)?;
@@ -566,6 +566,13 @@ fn tick_background(
         uncommitted,
         blocked_merges,
     })
+}
+
+/// Whether nothing may be merged while the battery holds the gates back: with `merge.verify_main_after`
+/// a merge owes a check of the default branch, which only `merge::start_next` runs. `--once` never
+/// calls it, so a check left behind there would not run at all.
+fn holds_main(ctx: &Ctx) -> bool {
+    ctx.config.merge.verify_main_after
 }
 
 /// Records what a finished gate run decided.
@@ -856,7 +863,8 @@ fn assess(ctx: &Ctx, dispatch: bool, gate: &GateSlot) -> Result<Assessment, AppE
                         .as_deref()
                         .is_some_and(|e| !e.starts_with(PARKED_ERROR))
         });
-    let paused = ctx.brake().pause().is_some() || keep_awake::battery_wait().is_some();
+    // the battery counts if the tick waited for it, whatever the charger does since
+    let paused = ctx.brake().pause().is_some() || keep_awake::waited_for_charger();
     // The plan shells out to git, so only ask for it when its answer decides "stuck". A slot is not
     // enough: without a usage reading a waiting worker holds back the next start. A pause is left out,
     // `decide` judges it by itself.
@@ -2205,8 +2213,184 @@ mod tests {
         assert!(held.paused);
         assert_eq!(decide(&held, 5, None, true, true), None);
         power(false, 12);
+        // the next tick starts from a clean sheet
+        crate::keep_awake::guard_battery(30);
         let back = assess(&ctx, false, &gate).unwrap();
         assert_eq!(decide(&back, 5, None, true, true), Some(StopReason::Stuck));
+    }
+
+    /// The charger is connected after the tick has held a reviewer back: the tick still waited.
+    #[test]
+    fn a_held_review_is_not_a_dead_end_when_the_charger_is_connected_after_the_tick() {
+        let dir = tempfile::Builder::new()
+            .prefix("klobuk-serve-")
+            .tempdir()
+            .unwrap();
+        let (mut ctx, queued) = floor_fixture(dir.path());
+        ctx.config.review.required = true;
+        let item = ctx.store.merge_queue().unwrap()[0].id;
+        let reviewing = klobuk_core::MergePatch {
+            state: Some(MergeState::Reviewing),
+            ..klobuk_core::MergePatch::default()
+        };
+        ctx.store.update_merge(item, &reviewing).unwrap();
+        ctx.store
+            .append_event(&klobuk_core::NewEvent {
+                kind: "merge.review_held".into(),
+                issue_id: Some(queued),
+                run_id: None,
+                actor: None,
+                payload: serde_json::json!({ "after_comment": 0, "round": 1 }),
+            })
+            .unwrap();
+        let mut slot = GateSlot::reporting_to(&ctx.root);
+        let mut tick = || {
+            tick(
+                &ctx,
+                false,
+                &mut RemindState::new(),
+                Some(&mut slot),
+                &mut || {},
+                &|| false,
+            )
+            .unwrap()
+        };
+
+        power(true, 12);
+        tick();
+        power(false, 12);
+        let after = assess(&ctx, false, &GateSlot::reporting_to(&ctx.root)).unwrap();
+        assert_eq!(decide(&after, 1, None, true, true), None);
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A branch in its worktree whose reviewer approved it, with a gate that checks main after a merge.
+    fn approved_fixture(dir: &std::path::Path) -> Ctx {
+        use klobuk_core::{MergePatch, NewComment, NewIssue, NewRun, LANE_HUMAN};
+        git(dir, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(dir.join("readme.txt"), "one").unwrap();
+        git(dir, &["add", "readme.txt"]);
+        git(dir, &["commit", "--quiet", "-m", "chore: start"]);
+        git(
+            dir,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                ".worktrees/asf-1",
+                "-b",
+                "feat/asf-1",
+            ],
+        );
+        let wt = dir.join(".worktrees/asf-1");
+        std::fs::write(wt.join("greeting.txt"), "hello").unwrap();
+        git(&wt, &["add", "greeting.txt"]);
+        git(&wt, &["commit", "--quiet", "-m", "feat: greet"]);
+        let config = klobuk_core::Config::from_toml(
+            "[worker]\nruntime = \"fake\"\n[serve]\nmin_battery_percent = 30\n[merge]\n\
+             verify_main_after = true\n[review]\nrequired = true\n[[gate]]\nname = \"ok\"\n\
+             cmd = [\"git\", \"--version\"]\n",
+        )
+        .unwrap();
+        let store = klobuk_store::SqliteStore::open_in_memory().unwrap();
+        store.init_repo("D:/repo", "asf", "main").unwrap();
+        let task = |title: &str, kind, parent| {
+            store
+                .create_issue(&NewIssue {
+                    title: title.into(),
+                    status: klobuk_core::Status::InReview,
+                    kind,
+                    parent_id: parent,
+                    ..NewIssue::default()
+                })
+                .unwrap()
+                .id
+        };
+        let issue = task("add greeting", IssueType::Task, None);
+        let review = task("review", IssueType::Review, Some(issue.clone()));
+        let run = store
+            .create_run(&NewRun {
+                issue_id: issue.clone(),
+                runtime: "fake".into(),
+                worktree: ".worktrees/asf-1".into(),
+                branch: "feat/asf-1".into(),
+                base_sha: git(dir, &["rev-parse", "main"]),
+                budget_usd: None,
+            })
+            .unwrap();
+        let done = klobuk_core::RunPatch {
+            state: Some(RunState::Succeeded),
+            ..klobuk_core::RunPatch::default()
+        };
+        store.update_run(&run.id, &done).unwrap();
+        let item = store.enqueue_merge(&issue, Some(&run.id), "feat/asf-1").unwrap();
+        let reviewing = MergePatch {
+            state: Some(MergeState::Reviewing),
+            head_sha: Some(git(&wt, &["rev-parse", "HEAD"])),
+            rebased_onto: Some(git(dir, &["rev-parse", "main"])),
+            ..MergePatch::default()
+        };
+        store.update_merge(item.id, &reviewing).unwrap();
+        store
+            .add_comment(&NewComment {
+                issue_id: issue,
+                author: format!("agent:{review}"),
+                kind: klobuk_core::CommentType::Decision,
+                to_lane: LANE_HUMAN.into(),
+                body: "approve".into(),
+                reply_to: None,
+            })
+            .unwrap();
+        Ctx {
+            root: dir.to_path_buf(),
+            config,
+            store,
+            lane: LANE_HUMAN.into(),
+            limits_file: None,
+        }
+    }
+
+    /// Only the loop can run a check of main left for later, so nothing that would owe one is merged
+    /// while the battery holds the gates back.
+    #[test]
+    fn on_a_low_battery_nothing_is_merged_that_would_owe_a_check_of_main() {
+        for background in [false, true] {
+            let dir = tempfile::Builder::new()
+                .prefix("klobuk-serve-")
+                .tempdir()
+                .unwrap();
+            let ctx = approved_fixture(dir.path());
+            let mut slot = background.then(|| GateSlot::reporting_to(&ctx.root));
+            let state = |ctx: &Ctx| ctx.store.merge_queue().unwrap()[0].state;
+
+            power(true, 12);
+            one_tick(&ctx, slot.as_mut());
+            assert_eq!(state(&ctx), MergeState::Reviewing);
+            assert!(!merge::main_check_owed(&ctx).unwrap());
+
+            power(false, 12);
+            one_tick(&ctx, slot.as_mut());
+            if let Some(slot) = slot.as_mut() {
+                // the check runs on the slot; the next tick concludes it
+                if slot.is_busy() {
+                    let finished = slot.wait_finished().unwrap();
+                    let worker = Worker::new(&ctx).unwrap();
+                    conclude(&ctx, &worker, finished, &mut Vec::new(), &mut Vec::new()).unwrap();
+                }
+            }
+            assert_eq!(state(&ctx), MergeState::Merged);
+            assert!(!merge::main_check_owed(&ctx).unwrap(), "main was checked");
+        }
     }
 
     /// `decide` as the loop runs by default (it waits for the owner).
