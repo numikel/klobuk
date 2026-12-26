@@ -97,6 +97,51 @@ fn release_restores_ready_and_deletes_claim() {
 }
 
 #[test]
+fn a_release_records_the_change_of_status_it_makes() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    s.claim(&a.id, &claim_by("w")).unwrap();
+    s.release(&a.id).unwrap();
+    let last = s.events_since(0, 100).unwrap().pop().unwrap();
+    assert_eq!(last.kind, "issue.status");
+    assert_eq!(last.actor.as_deref(), Some("w"));
+    assert_eq!(last.payload["from"], "in-progress");
+    assert_eq!(last.payload["to"], "ready");
+
+    // a status the release does not touch is not told again
+    s.claim(&a.id, &claim_by("w")).unwrap();
+    s.set_status(&a.id, Status::Blocked, "w").unwrap();
+    let before = s.events_since(0, 100).unwrap().len();
+    s.release(&a.id).unwrap();
+    assert_eq!(s.events_since(0, 100).unwrap().len(), before + 1);
+}
+
+#[test]
+fn an_update_that_widens_the_scope_records_the_added_files() {
+    let (_d, s) = open();
+    let a = ready_issue(&s, "a");
+    let update = |p: IssuePatch| {
+        s.update_issue(&a.id, &p).unwrap();
+        s.events_since(0, 100).unwrap().pop().unwrap().payload
+    };
+    let scope = |globs: &[&str]| IssuePatch {
+        file_scope: Some(globs.iter().map(ToString::to_string).collect()),
+        ..IssuePatch::default()
+    };
+    assert_eq!(update(scope(&["src/**"]))["scope_added"], serde_json::json!(["src/**"]));
+    assert_eq!(
+        update(scope(&["src/**", "Cargo.toml"]))["scope_added"],
+        serde_json::json!(["Cargo.toml"])
+    );
+    assert_eq!(update(scope(&["src/**"])), serde_json::json!({}));
+    let title = IssuePatch {
+        title: Some("b".into()),
+        ..IssuePatch::default()
+    };
+    assert_eq!(update(title), serde_json::json!({}));
+}
+
+#[test]
 fn release_keeps_non_in_progress_status() {
     let (_d, s) = open();
     let a = ready_issue(&s, "a");
@@ -153,14 +198,20 @@ fn events_appended_for_mutations() {
         reply_to: None,
     })
     .unwrap(); // comment.added
-    s.release(&a.id).unwrap(); // claim.released
+    s.release(&a.id).unwrap(); // claim.released, issue.status
     let ev = s.events_since(0, 100).unwrap();
     let kinds: Vec<&str> = ev.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(
         kinds,
-        ["issue.created", "claim.taken", "comment.added", "claim.released"]
+        [
+            "issue.created",
+            "claim.taken",
+            "comment.added",
+            "claim.released",
+            "issue.status"
+        ]
     );
     assert!(ev.iter().all(|e| e.issue_id.as_ref() == Some(&a.id)));
-    assert_eq!(s.events_since(ev[1].seq, 100).unwrap().len(), 2);
+    assert_eq!(s.events_since(ev[1].seq, 100).unwrap().len(), 3);
     assert_eq!(s.events_since(0, 1).unwrap().len(), 1);
 }

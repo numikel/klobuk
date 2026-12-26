@@ -479,7 +479,16 @@ impl IssueStore for SqliteStore {
                 ],
             )
             .map_err(backend)?;
-            append_event_tx(tx, &event("issue.updated", id, None, serde_json::json!({})))?;
+            // what the change let the issue touch, so that a granted SCOPE request can be read later
+            let added: Vec<&String> = file_scope
+                .iter()
+                .filter(|g| !cur.file_scope.contains(g))
+                .collect();
+            let payload = match added.is_empty() {
+                true => serde_json::json!({}),
+                false => serde_json::json!({ "scope_added": added }),
+            };
+            append_event_tx(tx, &event("issue.updated", id, None, payload))?;
             require_issue(tx, id)
         })
     }
@@ -721,11 +730,12 @@ impl IssueStore for SqliteStore {
             tx.execute("DELETE FROM claims WHERE issue_id=?1", params![id.as_str()])
                 .map_err(backend)?;
             let now = now_rfc3339();
-            tx.execute(
-                "UPDATE issues SET status='ready', updated_at=?2 WHERE id=?1 AND status='in-progress'",
-                params![id.as_str(), now],
-            )
-            .map_err(backend)?;
+            let freed = tx
+                .execute(
+                    "UPDATE issues SET status='ready', updated_at=?2 WHERE id=?1 AND status='in-progress'",
+                    params![id.as_str(), now],
+                )
+                .map_err(backend)?;
             append_event_tx(
                 tx,
                 &event(
@@ -735,6 +745,17 @@ impl IssueStore for SqliteStore {
                     serde_json::json!({ "worker": cur.worker }),
                 ),
             )?;
+            if freed > 0 {
+                append_event_tx(
+                    tx,
+                    &event(
+                        "issue.status",
+                        id,
+                        Some(&cur.worker),
+                        serde_json::json!({ "from": "in-progress", "to": "ready" }),
+                    ),
+                )?;
+            }
             Ok(())
         })
     }
