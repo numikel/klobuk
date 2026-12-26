@@ -110,16 +110,20 @@ fn names(code: &str) -> Vec<(bool, &str)> {
     found
 }
 
-fn constants(sources: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut found = BTreeMap::new();
-    for (_, code) in sources {
+/// The `&str` constants by name, then by file: two files may use one name for different values.
+fn constants(sources: &[(String, String)]) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut found: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (file, code) in sources {
         for declared in code.split("const ").skip(1) {
             let Some((name, rest)) = declared.split_once(": &str = \"") else {
                 continue;
             };
             if name.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
                 let value = rest.split('"').next().unwrap();
-                found.insert(name.to_string(), value.to_string());
+                found
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(file.clone(), value.to_string());
             }
         }
     }
@@ -130,15 +134,24 @@ fn constants(sources: &[(String, String)]) -> BTreeMap<String, String> {
 fn kinds_in_the_code() -> BTreeSet<String> {
     let sources = sources();
     let constants = constants(&sources);
-    let resolve = |(literal, name): (bool, &str)| -> String {
+    // the constant of the file itself, else the only value the other files give that name
+    let resolve = |file: &str, (literal, name): (bool, &str)| -> String {
         if literal {
-            name.to_string()
-        } else {
-            constants
-                .get(name)
-                .unwrap_or_else(|| panic!("no constant `{name}`"))
-                .clone()
+            return name.to_string();
         }
+        let by_file = constants
+            .get(name)
+            .unwrap_or_else(|| panic!("no constant `{name}`"));
+        if let Some(own) = by_file.get(file) {
+            return own.clone();
+        }
+        let values: BTreeSet<&String> = by_file.values().collect();
+        assert_eq!(
+            values.len(),
+            1,
+            "{file}: `{name}` has several values: {by_file:?}"
+        );
+        values.into_iter().next().unwrap().clone()
     };
     let mut kinds = BTreeSet::new();
     let mut inserts = 0;
@@ -156,7 +169,7 @@ fn kinds_in_the_code() -> BTreeSet<String> {
             if named.is_empty() {
                 variables += 1;
             }
-            kinds.extend(named.into_iter().map(resolve));
+            kinds.extend(named.into_iter().map(|n| resolve(file, n)));
         }
         let known = VARIABLE.iter().find(|(f, ..)| f == file);
         assert_eq!(
@@ -167,7 +180,7 @@ fn kinds_in_the_code() -> BTreeSet<String> {
         let Some((_, _, helpers, set_from)) = known else {
             continue;
         };
-        kinds.extend(set_from.iter().map(|name| resolve((false, name))));
+        kinds.extend(set_from.iter().map(|name| resolve(file, (false, name))));
         for helper in *helpers {
             for (at, _) in code.match_indices(&format!("{helper}(")) {
                 let before = &code[..at];
@@ -178,6 +191,7 @@ fn kinds_in_the_code() -> BTreeSet<String> {
                 let arguments = code[at + helper.len() + 1..].split(';').next().unwrap();
                 let first = names(arguments).into_iter().next();
                 kinds.insert(resolve(
+                    file,
                     first.unwrap_or_else(|| panic!("{file}: a call of `{helper}` names no kind")),
                 ));
             }
@@ -186,7 +200,7 @@ fn kinds_in_the_code() -> BTreeSet<String> {
     assert_eq!(inserts, 1, "events are written in one place");
     // a kind that is only ever passed along is still a constant in the namespace of the events
     let namespaces: BTreeSet<&str> = ALLOWED.iter().filter_map(|a| a.0.split('.').next()).collect();
-    for value in constants.values() {
+    for value in constants.values().flat_map(BTreeMap::values) {
         let dotted = value
             .split_once('.')
             .filter(|(space, _)| namespaces.contains(space));
