@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use klobuk_core::config::GateCfg;
+use klobuk_core::config::{GateCfg, GateWhen};
 use klobuk_core::{IssueFilter, IssueStore};
 use klobuk_store::serve_pulse;
 use klobuk_vcs::gates::gate_program;
@@ -539,6 +539,62 @@ fn gates_check(ctx: &Ctx) -> Check {
     }
 }
 
+/// Gates with `paths`: a pattern no tracked file matches, and a gate that nothing is sure to run on the
+/// whole repository, both leave a gate out without a word. No row without `paths`; advisory
+/// (`required: false`).
+fn gate_paths_check(ctx: &Ctx) -> Option<Check> {
+    let gates: Vec<&GateCfg> = ctx.config.gates.iter().filter(|g| g.paths.is_some()).collect();
+    if gates.is_empty() {
+        return None;
+    }
+    let mut problems = Vec::new();
+    match git::tracked_files(&ctx.root) {
+        Ok(files) => {
+            for gate in &gates {
+                for pattern in gate.paths.iter().flatten() {
+                    // the matcher that decides about a skip, asked about one pattern
+                    let alone = GateCfg {
+                        paths: Some(vec![pattern.clone()]),
+                        ..GateCfg::default()
+                    };
+                    if alone.skip_reason(Some(&files)).is_some() {
+                        problems.push(format!(
+                            "gate `{}`: the pattern `{pattern}` matches no tracked file; correct it in \
+                             `paths` in {FACTORY_DIR}/{CONFIG_FILE}, or add its files with `git add`",
+                            gate.name
+                        ));
+                    }
+                }
+            }
+        }
+        Err(e) => problems.push(format!("cannot list the tracked files: {}", e.message)),
+    }
+    if !ctx.config.merge.verify_main_after {
+        problems.push(
+            "gates have `paths` and `merge.verify_main_after` is off, so no step runs all the gates \
+             together; run `klobuk config set merge.verify_main_after true`"
+                .to_string(),
+        );
+    }
+    for gate in gates.iter().filter(|g| !g.runs_in(GateWhen::Main)) {
+        problems.push(format!(
+            "gate `{}`: add \"main\" to its `when`, or the run on main leaves it out",
+            gate.name
+        ));
+    }
+    Some(Check {
+        name: "gate_paths",
+        ok: problems.is_empty(),
+        required: false,
+        detail: if problems.is_empty() {
+            "every pattern matches a file, and all the gates run on main".to_string()
+        } else {
+            // the continuation lines sit under the detail column
+            problems.join("\n                ")
+        },
+    })
+}
+
 /// Whether telemetry is on, and where each kind goes with the variables of this shell. Only the host
 /// of an address is shown: the address and the headers can hold a key.
 fn telemetry_check(ctx: &Ctx) -> Check {
@@ -639,6 +695,7 @@ pub fn run(cli: &Cli) -> Result<Rendered, AppError> {
     checks.push(tool("herdr", "herdr", &["--version"], false));
     checks.push(tool("claude", "claude", &["--version"], false));
     checks.push(gates_check(&ctx));
+    checks.extend(gate_paths_check(&ctx));
     checks.push(github_check(&ctx));
     checks.push(gitignore_check(&ctx));
     checks.push(checkout_check(&ctx));

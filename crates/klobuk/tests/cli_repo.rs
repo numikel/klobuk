@@ -1338,3 +1338,102 @@ fn doctor_warns_when_sessions_would_send_to_an_address_that_needs_a_key() {
     );
     assert!(!detail.contains("sekret"));
 }
+
+/// A repository with the tracked files `api/app.py` and `web/src/App.tsx` whose config ends with
+/// `gates`.
+fn gate_paths_repo(gates: &str) -> Repo {
+    let r = Repo::initialised();
+    for file in ["api/app.py", "web/src/App.tsx"] {
+        let path = r.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "x").unwrap();
+        common::git(r.path(), &["add", file]);
+    }
+    let cfg = r.path().join(".factory/config.toml");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(gates);
+    std::fs::write(&cfg, text).unwrap();
+    r
+}
+
+/// The `gate_paths` row of `repo doctor`, which never fails over it.
+fn doctor_gate_paths(r: &Repo) -> Option<serde_json::Value> {
+    let out = r.klobuk().args(["repo", "doctor", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["result"]["ok"], true, "{v}");
+    v["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "gate_paths")
+        .cloned()
+}
+
+fn python_gate(name: &str, rest: &str) -> String {
+    format!("\n[[gate]]\nname = \"{name}\"\ncmd = [\"git\", \"--version\"]\n{rest}\n")
+}
+
+#[test]
+fn doctor_has_no_gate_paths_row_when_no_gate_has_paths() {
+    let r = gate_paths_repo(&python_gate("api", ""));
+    assert_eq!(doctor_gate_paths(&r), None);
+}
+
+#[test]
+fn doctor_warns_about_a_pattern_that_matches_no_tracked_file() {
+    let r = gate_paths_repo(&python_gate("api", "paths = [\"api/**\", \"backend/**\"]"));
+    r.set_config("merge.verify_main_after", "true");
+    // a file git does not track is not a file of the repository
+    std::fs::create_dir_all(r.path().join("backend")).unwrap();
+    std::fs::write(r.path().join("backend/new.py"), "x").unwrap();
+    let c = doctor_gate_paths(&r).expect("a gate_paths row");
+    assert_eq!((&c["ok"], &c["required"]), (&false.into(), &false.into()), "{c}");
+    let detail = c["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("gate `api`: the pattern `backend/**` matches no tracked file"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("correct it in `paths` in .factory/config.toml"),
+        "{detail}"
+    );
+    assert!(!detail.contains("`api/**`"), "{detail}");
+    assert!(!detail.contains("verify_main_after"), "{detail}");
+}
+
+#[test]
+fn doctor_warns_about_paths_while_the_gates_do_not_run_on_main() {
+    let r = gate_paths_repo(&python_gate("web", "paths = [\"web/**\"]"));
+    let c = doctor_gate_paths(&r).expect("a gate_paths row");
+    assert_eq!(c["ok"], false, "{c}");
+    let detail = c["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("no step runs all the gates together")
+            && detail.contains("`klobuk config set merge.verify_main_after true`"),
+        "{detail}"
+    );
+    assert!(!detail.contains("`when`"), "{detail}");
+
+    // the advice works
+    r.ok(&["config", "set", "merge.verify_main_after", "true"]);
+    let c = doctor_gate_paths(&r).expect("a gate_paths row");
+    assert_eq!(c["ok"], true, "{c}");
+}
+
+#[test]
+fn doctor_names_a_gate_with_paths_that_main_would_not_run_either() {
+    let r = gate_paths_repo(&python_gate(
+        "web",
+        "paths = [\"web/**\"]\nwhen = [\"verify\", \"merge\"]",
+    ));
+    for on in ["false", "true"] {
+        r.set_config("merge.verify_main_after", on);
+        let c = doctor_gate_paths(&r).expect("a gate_paths row");
+        assert_eq!(c["ok"], false, "{c}");
+        let detail = c["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("gate `web`: add \"main\" to its `when`"),
+            "{detail}"
+        );
+    }
+}
