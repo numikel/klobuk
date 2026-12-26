@@ -349,10 +349,6 @@ impl Background {
         if !kind.needs_telemetry_key() {
             klobuk_core::otel::withhold_keys(&mut command);
         }
-        // the command is taken only from inside the repository, wherever the TUI was started
-        if matches!(kind, BgKind::ExtraRound(_)) {
-            command.current_dir(root);
-        }
         let mut child = command
             .args(kind.args(root))
             .stdin(Stdio::null())

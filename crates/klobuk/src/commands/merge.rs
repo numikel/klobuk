@@ -433,10 +433,15 @@ fn extra_round(ctx: &Ctx, id: &IssueId) -> Result<Rendered, AppError> {
         Ok(_) => format!("{id}: {given}; the findings of round {rounds} were sent to the worker"),
         Err(why) => {
             let worktree = format!("{}/{id}", ctx.config.repo.worktrees_dir);
-            let message = format!(
-                "{id}: {given} is kept, but the findings were not sent ({why}). Fix them in {worktree}, \
-                 commit, then `klobuk merge retry {id}`"
-            );
+            let next = if running {
+                // its worktree is in use: a fix by hand would race with it, and a retry is refused
+                format!(
+                    "wait until it has finished, then `klobuk merge retry {id}` if the item is still failed"
+                )
+            } else {
+                format!("Fix them in {worktree}, commit, then `klobuk merge retry {id}`")
+            };
+            let message = format!("{id}: {given} is kept, but the findings were not sent ({why}); {next}");
             comment(ctx, id, CommentType::Blocker, LANE_HUMAN, message.clone())?;
             message
         }

@@ -5383,3 +5383,18 @@ fn an_extra_round_is_kept_when_the_worker_cannot_be_resumed() {
     assert_eq!(res["items"][0]["state"], "reviewing", "{res}");
     assert_eq!(events_of(&f, "merge.extra_round").len(), 1);
 }
+
+#[test]
+fn an_extra_round_for_a_worker_that_still_runs_tells_to_wait_for_it() {
+    let f = rounds_used_up();
+    f.repo.ok(&["run", "reply", &f.issue, "look at the findings"]);
+    assert_eq!(worker_run(&f).state, RunState::Working);
+
+    let res = f.repo.ok(&["merge", "extra-round", &f.issue]);
+    assert_eq!(res["sent"], false, "{res}");
+    let message = res["message"].as_str().unwrap();
+    assert!(message.contains("kept"), "{message}");
+    assert!(message.contains("wait until it has finished"), "{message}");
+    assert!(!message.contains("Fix them in"), "{message}");
+    assert!(send_back_prompts(&f).is_empty());
+}

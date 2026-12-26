@@ -991,7 +991,8 @@ at once, before a rebase or a gate runs, unless that exact patch was already app
 To give one task one more round, run `klobuk merge extra-round <id>` or press `e` on its row in the
 Now, Queue or Inbox view (the TUI asks `y` first). Klobuk sends the findings of the last review back
 to the worker at once, and `[review] max_rounds` stays as it is. The command is yours alone: it is
-refused inside a worker or reviewer session and from a worktree. It works only when the item is
+refused inside a worker or reviewer session, from a worktree and from outside the repository (so is
+the `e` of a TUI started there). It works only when the item is
 `failed` or `blocked`, the rounds are used up and the last verdict is `changes`, so two presses never
 give two rounds. The consent is kept in the history of the task, and the views count it, for example
 `round 3 of 2+1`. When the worker cannot be resumed, the round is kept and a BLOCKER tells you to fix
