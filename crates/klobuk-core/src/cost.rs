@@ -258,7 +258,7 @@ pub fn rollup(issues: &[Issue], runs: &[Run]) -> CostReport {
     report.averages = Averages {
         task_runs: RunStat::of(task_runs),
         review_runs: RunStat::of(review_runs),
-        review_share: (report.total > 0.0).then(|| review_total / report.total),
+        review_share: (report.total > 0.0).then_some(review_total / report.total),
     };
     report
 }
