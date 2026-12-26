@@ -276,7 +276,7 @@ pub(crate) fn agents_at_work(ctx: &Ctx) -> Result<usize, AppError> {
 fn holds_sleep_off(ctx: &Ctx, gate_running: bool, agents: usize, loop_has_next: bool) -> bool {
     should_hold(&Load {
         enabled: ctx.config.serve.keep_awake,
-        on_battery: keep_awake::on_battery(),
+        on_battery: keep_awake::power().on_battery,
         gate_running,
         agents_at_work: agents,
         loop_has_next,

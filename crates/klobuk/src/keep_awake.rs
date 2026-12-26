@@ -9,6 +9,9 @@
 //! Modern Standby would end the request five minutes after the sleep timeout anyway
 //! ([`PowerSetRequest`]), and a computer left alone must not run empty.
 //!
+//! The power source and the battery level are read here only ([`power`]): `keep_awake` and
+//! `[serve] min_battery_percent` ([`battery_low`]) both go by it.
+//!
 //! [`SetThreadExecutionState`]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate
 //! [`PowerSetRequest`]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-powersetrequest
 
@@ -93,7 +96,38 @@ impl Drop for KeepAwake {
     }
 }
 
-pub use system::on_battery;
+/// What the system says about the power of the computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Power {
+    /// Running on the battery; `false` when the system does not tell.
+    pub on_battery: bool,
+    /// The charge left, 0 to 100; `None` when the system does not tell.
+    pub percent: Option<u8>,
+}
+
+impl Power {
+    /// From `ACLineStatus` and `BatteryLifePercent` of [`SYSTEM_POWER_STATUS`], where 255 is unknown.
+    /// Only a reported "offline" (0) counts: an unknown line status is a desktop more often than not.
+    ///
+    /// [`SYSTEM_POWER_STATUS`]: https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-system_power_status
+    #[cfg(any(windows, test))]
+    fn from_status(ac_line_status: u8, battery_life_percent: u8) -> Power {
+        Power {
+            on_battery: ac_line_status == 0,
+            percent: (battery_life_percent <= 100).then_some(battery_life_percent),
+        }
+    }
+}
+
+pub use system::power;
+
+/// The battery level that holds back new agents, gates and reviews: on battery, below `floor` percent
+/// (`[serve] min_battery_percent`, `0` is off). `None` when nothing is held.
+pub fn battery_low(power: Power, floor: u32) -> Option<u8> {
+    power
+        .percent
+        .filter(|&percent| power.on_battery && u32::from(percent) < floor)
+}
 
 #[cfg(windows)]
 mod system {
@@ -129,12 +163,14 @@ mod system {
         unsafe { SetThreadExecutionState(flags) }
     }
 
-    /// Only a reported "offline" counts: an unknown line status is a desktop more often than not.
-    pub fn on_battery() -> bool {
+    pub fn power() -> super::Power {
         let mut status = PowerStatus::default();
         // SAFETY: `status` is a live, writable value laid out as `SYSTEM_POWER_STATUS`.
         let read = unsafe { GetSystemPowerStatus(&mut status) };
-        read != 0 && status.ac_line_status == 0
+        if read == 0 {
+            return super::Power::from_status(255, 255);
+        }
+        super::Power::from_status(status.ac_line_status, status.battery_life_percent)
     }
 }
 
@@ -145,8 +181,11 @@ mod system {
         0
     }
 
-    pub fn on_battery() -> bool {
-        false
+    pub fn power() -> super::Power {
+        super::Power {
+            on_battery: false,
+            percent: None,
+        }
     }
 }
 
@@ -256,6 +295,56 @@ mod tests {
         assert!(held(pause(WindowKind::FiveHour, false)));
         assert!(!held(pause(WindowKind::Weekly, false)));
         assert!(!held(pause(WindowKind::FiveHour, true)), "the owner resumes it");
+    }
+
+    #[test]
+    fn only_a_known_battery_level_below_the_floor_holds_starts() {
+        let at = |on_battery, percent| Power { on_battery, percent };
+        assert_eq!(battery_low(at(true, Some(29)), 30), Some(29));
+        assert_eq!(battery_low(at(true, Some(0)), 1), Some(0));
+        for (power, floor) in [
+            (at(true, Some(30)), 30),
+            (at(true, Some(31)), 30),
+            (at(false, Some(5)), 30),
+            (at(true, None), 30),
+            (at(false, None), 30),
+            (at(true, Some(0)), 0),
+        ] {
+            assert_eq!(battery_low(power, floor), None, "{power:?} floor {floor}");
+        }
+    }
+
+    #[test]
+    fn a_status_the_system_does_not_tell_is_no_battery_and_no_level() {
+        assert_eq!(
+            Power::from_status(0, 40),
+            Power {
+                on_battery: true,
+                percent: Some(40)
+            }
+        );
+        assert_eq!(
+            Power::from_status(1, 100),
+            Power {
+                on_battery: false,
+                percent: Some(100)
+            }
+        );
+        // 255: unknown, for both members of SYSTEM_POWER_STATUS
+        assert_eq!(
+            Power::from_status(255, 255),
+            Power {
+                on_battery: false,
+                percent: None
+            }
+        );
+        assert_eq!(
+            Power::from_status(0, 255),
+            Power {
+                on_battery: true,
+                percent: None
+            }
+        );
     }
 
     #[test]
