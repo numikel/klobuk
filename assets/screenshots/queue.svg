@@ -38,21 +38,21 @@
 <text x="720" y="139" fill="#d7dae0">○</text>
 <text x="824" y="139" fill="#9c9ea1" textLength="40" lengthAdjust="spacing">5 min</text>
 <text x="88" y="157" fill="#8b8e94" textLength="176" lengthAdjust="spacing">attempt 1 · 5 min 20 s</text>
-<text x="104" y="175" fill="#98c379">✓</text>
-<text x="120" y="175" fill="#d7dae0" textLength="208" lengthAdjust="spacing">rebase onto main (a07d3be)</text>
+<text x="104" y="175" fill="#98c379" textLength="24" lengthAdjust="spacing">[x]</text>
+<text x="136" y="175" fill="#d7dae0" textLength="208" lengthAdjust="spacing">rebase onto main (a07d3be)</text>
 <text x="848" y="175" fill="#8b8e94" textLength="32" lengthAdjust="spacing">12 s</text>
-<text x="104" y="193" fill="#98c379">✓</text>
-<text x="120" y="193" fill="#d7dae0" textLength="64" lengthAdjust="spacing">gate fmt</text>
+<text x="104" y="193" fill="#98c379" textLength="24" lengthAdjust="spacing">[x]</text>
+<text x="136" y="193" fill="#d7dae0" textLength="64" lengthAdjust="spacing">gate fmt</text>
 <text x="856" y="193" fill="#8b8e94" textLength="24" lengthAdjust="spacing">3 s</text>
-<text x="104" y="211" fill="#98c379">✓</text>
-<text x="120" y="211" fill="#d7dae0" textLength="88" lengthAdjust="spacing">gate clippy</text>
+<text x="104" y="211" fill="#98c379" textLength="24" lengthAdjust="spacing">[x]</text>
+<text x="136" y="211" fill="#d7dae0" textLength="88" lengthAdjust="spacing">gate clippy</text>
 <text x="848" y="211" fill="#8b8e94" textLength="32" lengthAdjust="spacing">41 s</text>
-<text x="104" y="229" fill="#56b6c2">●</text>
-<text x="120" y="229" fill="#d7dae0" textLength="72" lengthAdjust="spacing">gate test</text>
+<text x="104" y="229" fill="#56b6c2" textLength="24" lengthAdjust="spacing">[&gt;]</text>
+<text x="136" y="229" fill="#d7dae0" textLength="72" lengthAdjust="spacing">gate test</text>
 <text x="728" y="229" fill="#8b8e94" textLength="152" lengthAdjust="spacing">running  2 min 19 s</text>
-<text x="104" y="247" fill="#d7dae0" textLength="120" lengthAdjust="spacing">○ review · opus</text>
-<text x="104" y="265" fill="#d7dae0" textLength="56" lengthAdjust="spacing">○ merge</text>
-<text x="104" y="283" fill="#d7dae0" textLength="120" lengthAdjust="spacing">○ gates on main</text>
+<text x="104" y="247" fill="#d7dae0" textLength="136" lengthAdjust="spacing">[ ] review · opus</text>
+<text x="104" y="265" fill="#d7dae0" textLength="72" lengthAdjust="spacing">[ ] merge</text>
+<text x="104" y="283" fill="#d7dae0" textLength="136" lengthAdjust="spacing">[ ] gates on main</text>
 <text x="8" y="319" fill="#d7dae0" textLength="128" lengthAdjust="spacing" font-weight="700">MERGED TODAY (1)</text>
 <text x="24" y="355" fill="#8b8e94">✓</text>
 <text x="40" y="355" fill="#d7dae0" textLength="32" lengthAdjust="spacing" font-weight="700">nk-4</text>
