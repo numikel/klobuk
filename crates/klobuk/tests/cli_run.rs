@@ -4589,6 +4589,19 @@ fn a_start_of_a_living_process_is_left_alone_and_one_of_a_dead_process_is_ended(
     assert_eq!(code, 3, "{msg}");
 
     drop(starter);
+    // a workspace whose ids never reached the run, and one of the owner's with a like label
+    let open = |label: &str, cwd: PathBuf| {
+        fake(&f)
+            .open_workspace(&OpenWorkspace {
+                cwd,
+                label: label.into(),
+                env: Vec::new(),
+            })
+            .unwrap()
+            .workspace_id
+    };
+    open(&format!("{} add greeting", f.issue), wt(&f));
+    let owners = open(&format!("{} notes", f.issue), f.repo.path().to_path_buf());
     // nothing written in the file counts, so the id of a living process (the one of the dead starter,
     // given out again) does not make the start look alive
     let lock = f
@@ -4604,6 +4617,7 @@ fn a_start_of_a_living_process_is_left_alone_and_one_of_a_dead_process_is_ended(
     assert_eq!(run.exit_reason.as_deref(), Some(CUT_OFF));
     assert_eq!(status(&f, &f.issue), Status::Ready);
     assert!(store(&f).active_claims().unwrap().is_empty());
+    assert_eq!(fake(&f).open_workspaces(), [owners]);
 
     // and a new attempt starts
     fake(&f)
@@ -4670,4 +4684,26 @@ fn a_reviewer_whose_start_was_cut_off_is_replaced_by_a_fresh_one() {
         .map(|r| r.state)
         .collect();
     assert_eq!(reviewers, [RunState::Failed, RunState::Working]);
+}
+
+#[test]
+fn a_cut_off_start_waits_for_a_runtime_that_can_tell_its_workspaces() {
+    let f = setup();
+    long_start_window(&f);
+    drop(Starter::spawn(&f, &["run", "start", &f.issue], 1));
+    fake(&f)
+        .script(serde_json::json!({ "workspaces_of": [{ "error": "no server" }] }))
+        .unwrap();
+
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(
+        active_run(&f).state,
+        RunState::Starting,
+        "its pane may still be there"
+    );
+    assert_eq!(status(&f, &f.issue), Status::InProgress);
+
+    f.repo.ok(&["run", "watch"]);
+    assert_eq!(active_run(&f).state, RunState::Failed);
+    assert!(fake(&f).open_workspaces().is_empty());
 }

@@ -109,6 +109,9 @@ struct Script {
     /// server although `health` is fine.
     #[serde(default)]
     command_lines: VecDeque<Value>,
+    /// One entry per `workspaces_of`; `{"error": …}` makes that call fail.
+    #[serde(default)]
+    workspaces_of: VecDeque<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,6 +119,9 @@ struct State {
     script: Script,
     next_ws: u32,
     workspaces: BTreeMap<String, String>,
+    /// The label and folder each workspace was opened with.
+    #[serde(default)]
+    opened_as: BTreeMap<String, (String, PathBuf)>,
     agents: BTreeMap<String, Agent>,
     log: Vec<LogEntry>,
 }
@@ -232,6 +238,9 @@ impl FakeRuntime {
         if !s.command_lines.is_empty() {
             st.script.command_lines = s.command_lines;
         }
+        if !s.workspaces_of.is_empty() {
+            st.script.workspaces_of = s.workspaces_of;
+        }
         self.save(&st)
     }
 
@@ -346,6 +355,7 @@ impl AgentRuntime for FakeRuntime {
             let ws = format!("f:w{}", st.next_ws);
             let pane = format!("f:p{}", st.next_ws);
             st.workspaces.insert(ws.clone(), pane.clone());
+            st.opened_as.insert(ws.clone(), (r.label.clone(), r.cwd.clone()));
             Ok(WorkspaceRef {
                 workspace_id: ws,
                 pane_id: pane,
@@ -533,6 +543,25 @@ impl AgentRuntime for FakeRuntime {
             }
             settle(a);
             Ok(a.info.clone())
+        })
+    }
+
+    fn workspaces_of(&self, name: &str, cwd: &Path) -> Result<Vec<String>, RuntimeError> {
+        let args = json!({ "name": name, "cwd": cwd.to_string_lossy() });
+        self.with("workspaces_of", args, |st| {
+            let scripted = st.script.workspaces_of.pop_front();
+            if let Some(why) = scripted.as_ref().and_then(|v| v["error"].as_str()) {
+                return Err(RuntimeError::Io(format!("{why} (fake)")));
+            }
+            let label = format!("{name} ");
+            Ok(st
+                .opened_as
+                .iter()
+                .filter(|(id, (l, dir))| {
+                    st.workspaces.contains_key(*id) && l.starts_with(&label) && dir == cwd
+                })
+                .map(|(id, _)| id.clone())
+                .collect())
         })
     }
 

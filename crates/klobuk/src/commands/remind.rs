@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use klobuk_core::limits::{pause_text, Pause};
+use klobuk_core::limits::{pause_detail, pause_text, Pause};
 use klobuk_core::remind::{self, EventIndex, Wait, WaitInput, WaitKind, Waiting, EVENT_REMINDED};
 use klobuk_core::{
     AgentRuntime, Comment, CommentType, IssueFilter, IssueId, IssueStore, NewEvent, Run, RunState,
@@ -203,21 +203,26 @@ pub fn notify_limits(
     if pause.is_some() == state.limits_paused {
         return Ok(None);
     }
-    let (kind, event, title, body) = match pause {
+    let (kind, event, title, body, text) = match pause {
         Some(p) => (
             "limits_paused",
             LIMITS_PAUSED,
             "klobuk paused for usage limits",
-            pause_text(p, now_local),
+            pause_detail(p, now_local),
+            format!("klobuk {}", pause_text(p, now_local)),
         ),
-        None => (
-            "limits_resumed",
-            LIMITS_RESUMED,
-            "klobuk resumed after the usage limits",
-            "the usage limits allow work again: the loop goes on".to_string(),
-        ),
+        None => {
+            let title = "klobuk resumed after the usage limits";
+            let body = "the usage limits allow work again: the loop goes on";
+            (
+                "limits_resumed",
+                LIMITS_RESUMED,
+                title,
+                body.to_string(),
+                format!("{title}: {body}"),
+            )
+        }
     };
-    let text = format!("{title}: {body}");
     let words = Words {
         title,
         body: &body,

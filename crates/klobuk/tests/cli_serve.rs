@@ -2461,6 +2461,15 @@ fn serve_until_done_waits_through_a_pause_notifies_once_and_goes_on_by_itself() 
             .collect()
     };
     assert_eq!(titles(), ["klobuk paused for usage limits"], "once, not per tick");
+    // the title says that the loop is paused: the body and the event do not say it again
+    let body = ops(&repo, "notify")[0]["body"].as_str().unwrap().to_string();
+    assert!(body.starts_with("5-hour window 93% used, resumes at "), "{body}");
+    let events = repo.store().events_since(0, 1_000).unwrap();
+    let event = events.iter().find(|e| e.kind == "limits.paused").unwrap();
+    assert_eq!(
+        event.payload["text"],
+        format!("klobuk paused for usage limits: {body}")
+    );
 
     // the window resets: the loop goes on without being asked
     usage_low(&repo);

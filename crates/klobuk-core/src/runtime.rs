@@ -4,7 +4,7 @@
 //! tests. State names mirror Herdr's `agent_status` so no mapping layer is needed.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,11 @@ pub trait AgentRuntime {
     /// The argument list of each process in the foreground of the agent's pane, program first. Empty
     /// when the runtime cannot tell, which says nothing about the session.
     fn command_lines(&self, _h: &AgentHandle) -> Result<Vec<Vec<String>>, RuntimeError> {
+        Ok(Vec::new())
+    }
+    /// The ids of the workspaces whose label starts with `name` and a space and that have a pane in
+    /// the folder `cwd`: those `open_workspace` made for it, also one whose ids were never recorded.
+    fn workspaces_of(&self, _name: &str, _cwd: &Path) -> Result<Vec<String>, RuntimeError> {
         Ok(Vec::new())
     }
     /// Recent unwrapped screen text. A runtime may refuse it while the agent works.

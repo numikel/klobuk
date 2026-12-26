@@ -341,6 +341,34 @@ impl<E: Exec> AgentRuntime for HerdrRuntime<E> {
             .collect())
     }
 
+    /// `workspace list` has the labels, `pane list` the folders (Herdr 0.9.5).
+    fn workspaces_of(&self, name: &str, cwd: &Path) -> Result<Vec<String>, RuntimeError> {
+        let list = |group: &str, key: &str| -> Result<Vec<Value>, RuntimeError> {
+            let res = self.call(&[s(group), s("list")])?;
+            res.get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| RuntimeError::Protocol(format!("{group} list: no {key} in {res}")))
+        };
+        let label = format!("{name} ");
+        let mut ids: Vec<String> = list("workspace", "workspaces")?
+            .iter()
+            .filter(|w| w["label"].as_str().is_some_and(|l| l.starts_with(&label)))
+            .filter_map(|w| w["workspace_id"].as_str().map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let panes = list("pane", "panes")?;
+        ids.retain(|id| {
+            panes.iter().any(|p| {
+                p["workspace_id"].as_str() == Some(id.as_str())
+                    && p["cwd"].as_str().is_some_and(|c| same_folder(Path::new(c), cwd))
+            })
+        });
+        Ok(ids)
+    }
+
     fn read(&self, h: &AgentHandle, lines: u32) -> Result<String, RuntimeError> {
         self.pane_text(&[
             s("agent"),
@@ -447,6 +475,11 @@ impl<E: Exec> LoopHost for HerdrRuntime<E> {
     fn focus_workspace(&self, workspace_id: &str) -> Result<(), RuntimeError> {
         self.call_quiet(&[s("workspace"), s("focus"), workspace_id.to_string()])
     }
+}
+
+/// Whether two paths name one folder, however each is spelled; a folder that is gone names none.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn path_arg(p: &Path) -> String {

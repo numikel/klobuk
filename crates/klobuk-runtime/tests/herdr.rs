@@ -385,3 +385,37 @@ fn command_lines_are_the_arguments_of_the_foreground_processes_of_the_pane() {
         ["pane", "process-info", "--pane", handle().pane_id.as_str()]
     );
 }
+
+// Shapes of `workspace list` and `pane list` (Herdr 0.9.5), with invented ids, labels and folders.
+#[test]
+fn workspaces_of_takes_those_of_the_label_that_stand_in_the_folder() {
+    let dir = std::env::temp_dir().join(format!("klobuk-herdr-{}", std::process::id()));
+    let worktree = dir.join("asf-1");
+    let elsewhere = dir.join("other");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let workspaces = serde_json::json!({ "result": { "type": "workspace_list", "workspaces": [
+        { "workspace_id": "w1", "label": "asf-1 add greeting" },
+        { "workspace_id": "w2", "label": "asf-1 the same label elsewhere" },
+        { "workspace_id": "w3", "label": "asf-10 another issue" },
+        { "workspace_id": "w4", "label": "shell of the owner" },
+    ] } })
+    .to_string();
+    // Herdr ends a folder with a separator
+    let here = format!("{}{}", worktree.display(), std::path::MAIN_SEPARATOR);
+    let panes = serde_json::json!({ "result": { "type": "pane_list", "panes": [
+        { "pane_id": "w1:p1", "workspace_id": "w1", "cwd": here },
+        { "pane_id": "w2:p1", "workspace_id": "w2", "cwd": elsewhere },
+        { "pane_id": "w3:p1", "workspace_id": "w3", "cwd": here },
+        { "pane_id": "w4:p1", "workspace_id": "w4", "cwd": here },
+    ] } })
+    .to_string();
+    let rec = Recording::new(vec![(0, &workspaces, ""), (0, &panes, "")]);
+    let rt = HerdrRuntime::with_exec("herdr", &rec);
+
+    let found = rt.workspaces_of("asf-1", &worktree).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(found, ["w1"]);
+    assert_eq!(rec.calls(), [["workspace", "list"], ["pane", "list"]]);
+}

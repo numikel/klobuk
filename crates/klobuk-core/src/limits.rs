@@ -569,15 +569,25 @@ pub fn local_time(epoch: i64, now: OffsetDateTime) -> String {
     }
 }
 
+/// How [`pause_text`] begins.
+const PAUSED: &str = "paused for usage limits";
+
+/// [`pause_text`] without its beginning, for a text whose title already says that much.
+pub fn pause_detail(p: &Pause, now: OffsetDateTime) -> String {
+    let line = pause_text(p, now);
+    let rest = line.strip_prefix(PAUSED).unwrap_or(&line);
+    rest.trim_start_matches([':', ' ']).to_string()
+}
+
 /// The one line the TUI header, the `serve` output and the notification share. It says whether the
 /// loop goes on by itself at the reset or waits for the owner.
 pub fn pause_text(p: &Pause, now: OffsetDateTime) -> String {
     let used = format!("{} window {:.0}% used", p.window.label(), p.used_percentage);
     if p.until_resumed {
-        format!("paused for usage limits until you resume ({used})")
+        format!("{PAUSED} until you resume ({used})")
     } else {
         let at = local_time(p.resets_at, now);
-        format!("paused for usage limits: {used}, resumes at {at}")
+        format!("{PAUSED}: {used}, resumes at {at}")
     }
 }
 

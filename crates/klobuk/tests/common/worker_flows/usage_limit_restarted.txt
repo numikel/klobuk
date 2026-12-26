@@ -18,14 +18,14 @@ call read_visible {"name":"asf-1"}
 
 == the loop sees the limit message
 event run.limit_paused issue=asf-1 run=<run1> actor=orchestrator {"message":"You've hit your session limit","resume_at":"<time>","tool_calls":0,"window":"five_hour"}
-event limits.paused issue=- run=- actor=orchestrator {"command_error":null,"notify_error":null,"text":"klobuk paused for usage limits: paused for usage limits: 5-hour window 100% used, resumes at <clock>"}
+event limits.paused issue=- run=- actor=orchestrator {"command_error":null,"notify_error":null,"text":"klobuk paused for usage limits: 5-hour window 100% used, resumes at <clock>"}
 run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
 issue asf-1 status=in-progress scope=src/**
 call command_lines {"pane_id":"f:p1"}
 call info {"name":"asf-1"}
 call command_lines {"pane_id":"f:p1"}
 call read {"lines":30,"name":"asf-1"}
-call notify {"body":"paused for usage limits: 5-hour window 100% used, resumes at <clock>","sound":"request","title":"klobuk paused for usage limits"}
+call notify {"body":"5-hour window 100% used, resumes at <clock>","sound":"request","title":"klobuk paused for usage limits"}
 
 == paused
 run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"

@@ -32,11 +32,11 @@ issue asf-1 status=in-progress scope=src/**
 
 == the wait is over while the loop is paused
 event run.turn_held issue=asf-1 run=<run1> actor=orchestrator {"tool_calls":0}
-event limits.paused issue=- run=- actor=orchestrator {"command_error":null,"notify_error":null,"text":"klobuk paused for usage limits: paused for usage limits: weekly window 100% used, resumes at <clock>"}
+event limits.paused issue=- run=- actor=orchestrator {"command_error":null,"notify_error":null,"text":"klobuk paused for usage limits: weekly window 100% used, resumes at <clock>"}
 run <run1> issue=asf-1 attempt=1 state=working workspace=f:w1 pane=f:p1 exit_reason="-"
 issue asf-1 status=in-progress scope=src/**
 call command_lines {"pane_id":"f:p1"}
 call info {"name":"asf-1"}
 call command_lines {"pane_id":"f:p1"}
 call read {"lines":30,"name":"asf-1"}
-call notify {"body":"paused for usage limits: weekly window 100% used, resumes at <clock>","sound":"request","title":"klobuk paused for usage limits"}
+call notify {"body":"weekly window 100% used, resumes at <clock>","sound":"request","title":"klobuk paused for usage limits"}

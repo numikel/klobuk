@@ -52,12 +52,45 @@ impl Worker<'_> {
             let Some(run) = store.get_run(&run.id)?.filter(|r| r.state == RunState::Starting) else {
                 continue;
             };
+            if !self.close_cut_off(&run) {
+                continue;
+            }
             if let Some(issue) = store.get_issue(&run.issue_id)? {
                 ended.push(self.lose_run(&run, &issue, CUT_OFF)?);
             }
         }
         self.free_claims_without_a_run()?;
         Ok(ended)
+    }
+
+    /// Closes what the start of `run` opened, its ids recorded or not. `false` when the runtime cannot
+    /// say or do it: the run is left for the next pass, so that no second agent joins a session that
+    /// may still be there.
+    fn close_cut_off(&self, run: &Run) -> bool {
+        let cwd = self.ctx.root.join(&run.worktree);
+        let closed = self
+            .rt
+            .workspaces_of(run.issue_id.as_str(), &cwd)
+            .and_then(|found| {
+                for workspace in found {
+                    match self.rt.close_workspace(&workspace) {
+                        Ok(()) => {
+                            let payload = json!({ "workspace_id": workspace });
+                            record_workspace(self.ctx, WORKSPACE_CLOSED, run, payload);
+                        }
+                        Err(RuntimeError::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            });
+        if let Err(e) = &closed {
+            telemetry::warn(&format!(
+                "klobuk: the cut-off start of {} is left for later: {e}",
+                run.issue_id
+            ));
+        }
+        closed.is_ok()
     }
 
     /// The claim a start takes before it has a run: left behind when the start is cut off that early.
